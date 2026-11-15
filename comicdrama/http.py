@@ -48,6 +48,12 @@ class ImportInput(StrictModel):
     doc: dict[str, Any]
 
 
+class DeployInput(StrictModel):
+    """部署级设置。空串 = 清除（回到「没配」）。"""
+
+    public_base_url: str | None = Field(default=None, max_length=512)
+
+
 def _window(days: int) -> int:
     """把 `?days=` 收进 [1, 365]。
 
@@ -119,6 +125,21 @@ def mount_drama_routes(
             )
             out["tts"]["message"] = out["tts"]["message"].replace("文本模型", "配音服务")
         return out
+
+    # ---- 部署级设置（对外地址）：与凭据同属「部署事实」，不走业务 action ----
+    # 为什么不放进 60 个 action：它是服务器自己的身份（别人怎么访问我），
+    # 不属于任何项目的业务状态机；放这里就不会污染动作清单与定价表。
+    @router.get("/deploy")
+    async def get_deploy(identity: identity_dep):
+        svc = service_getter()
+        return await asyncio.to_thread(svc.deploy_view, identity.owner)
+
+    @router.put("/deploy")
+    async def put_deploy(body: DeployInput, identity: identity_dep):
+        svc = service_getter()
+        return await asyncio.to_thread(
+            svc.save_deploy, identity.owner, body.model_dump(exclude_none=True)
+        )
 
     @router.get("/state")
     async def state(identity: identity_dep):

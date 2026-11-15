@@ -9,13 +9,14 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from pydantic import ValidationError
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.staticfiles import StaticFiles
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import obs
 from .accounts import SESSION_COOKIE, AccountStore
@@ -45,6 +46,60 @@ def _admins(settings: Settings) -> frozenset[str]:
     return frozenset(settings.credit_admins) or (
         frozenset({"local"}) if settings.auth_mode == "local" else frozenset()
     )
+
+
+def _hostname(value: str) -> str:
+    """从 `host:port` / `[::1]:port` 里取出主机名（端口不参与白名单比较）。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if text.startswith("["):
+        return text.split("]", 1)[0] + "]"
+    return text.split(":", 1)[0]
+
+
+class HostGate:
+    """Host 白名单，允许列表**可热刷新**。
+
+    为什么不用 Starlette 的 `TrustedHostMiddleware`：它只在启动时读一次列表，
+    而「上游拉首帧用的对外地址」是运行期在页面上填的（隧道域名每次启动都变）。
+    只读一次的话，用户填完地址仍然会从上游那边得到 400 `Invalid host header`，
+    而现象只是「图片不可访问」，几乎无法排查。
+
+    语义与 TrustedHost 保持一致：精确匹配 + 可选 `*.example.com` 通配，
+    不在列表里一律 400（纯文本，和 Starlette 的响应一致）。
+    """
+
+    def __init__(self, app: ASGIApp, allowed) -> None:
+        self.app = app
+        self._allowed = allowed
+
+    def _matches(self, host: str) -> bool:
+        for pattern in self._allowed():
+            if not pattern:
+                continue
+            if pattern.startswith("*."):
+                # 只允许子域，`example.com` 本身不算匹配 "*.example.com"。
+                if host.endswith(pattern[1:]) and host != pattern[2:]:
+                    return True
+            elif host == pattern:
+                return True
+        return False
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        host = ""
+        for key, value in scope.get("headers") or []:
+            if key == b"host":
+                host = _hostname(value.decode("latin-1"))
+                break
+        if not self._matches(host):
+            response = PlainTextResponse("Invalid host header", status_code=400)
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
 
 def _build_service(settings: Settings, admins: frozenset[str]) -> DramaService:
@@ -173,10 +228,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="AI Comic Drama Studio", version="0.1.0", lifespan=lifespan)
     app.add_middleware(BodyLimit, max_bytes=settings.request_bytes)
-    app.add_middleware(
-        TrustedHostMiddleware,
-        allowed_hosts=[settings.host, "127.0.0.1", "localhost", "[::1]", *settings.allowed_hosts],
-    )
+
+    def allowed_hosts() -> set[str]:
+        """启动时固定的本机/配置域名 + 运行期可变的对外地址域名。"""
+        hosts = {settings.host, "127.0.0.1", "localhost", "[::1]", *settings.allowed_hosts}
+        public = drama.effective_public_base_url()
+        if public:
+            # 对外地址形如 https://demo.trycloudflare.com，上游来拉图时 Host 就是它。
+            hosts.add(_hostname(urlsplit(public).netloc))
+        return {host for host in hosts if host}
+
+    app.add_middleware(HostGate, allowed=allowed_hosts)
     rate: dict[str, tuple[int, float]] = {}
 
     async def same_origin(request: Request) -> None:

@@ -23,6 +23,7 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NoReturn
+from urllib.parse import urlsplit
 
 from . import obs
 from .compose import parse_resolution, parse_subtitle_mode
@@ -309,6 +310,31 @@ ASSET_TYPES: tuple[str, ...] = ("characters", "scenes", "props")
 UNSETTLED_TASK_STATES: tuple[str, ...] = ("running", "in_flight", "held")
 UNSETTLED_CHARGE_STATES: tuple[str, ...] = ("in_flight", "pending_review")
 
+# 「自带密钥」按能力分区：一个动作花的是谁的上游账户，就归谁的分区。
+#
+# 为什么不能像原来那样用一个总开关：原来只要填了 Liblib 密钥，**所有**动作都变成
+# 0 积分——包括走文本模型和配音的那几条。于是「自带文本模型、不自带图片密钥」的人
+# 反而要为自己的文本调用付平台积分，而「自带图片密钥」的人免费用别人的文本模型。
+# README 里写的是「用户自带密钥时不扣平台积分」，口径是**按能力**的，代码要跟上。
+#
+# `liblib` 分区额外覆盖关键帧：关键帧不在 ACTION_PRICES 里，它的价来自 pricing.t2i，
+# 由 `_kf_pricing` / `_task_unit_pricing` 单独判 `_byok_liblib`。
+BYOK_SCOPES: dict[str, tuple[str, ...]] = {
+    "liblib": ("image-to-video", "generateAssetCandidates"),
+    "llm": (
+        "script-doctor",
+        "creative-start",
+        "extract-assets",
+        "resplit-shots-v2",
+        "change-voice",
+    ),
+    "tts": ("tts-preview",),
+}
+# 动作 -> 分区。dispatch 与 /config 共用这一张表，避免"界面免费、扣费照收"。
+BYOK_SCOPE_OF: dict[str, str] = {
+    action: scope for scope, actions in BYOK_SCOPES.items() for action in actions
+}
+
 # 这些状态的任务**真的还占着 frozen**。`failed` / `released` / `cancelled` 都已退过
 # 款，只是 `reserve` 字段还留着给人看；批量退款若只判「未结算 + reserve>0」，
 # 会把这些任务再退一次 —— 实测「先 releaseHeld 再删项目」守恒变成 1016 ≠ 980。
@@ -548,6 +574,9 @@ class DramaService:
         # 进程内计数器（重启归零）：只衡量「本次进程做了多少」，
         # 业务状态机里的凭据才是要跨重启活着的真源。
         self.metrics = obs.Counter()
+        # 部署级设置（对外地址）的读缓存：每个请求的 Host 校验都会问一次，
+        # 而它只在页面保存时变；2 秒的容忍度足够让「页面上改完立刻能用」。
+        self._deploy_cache: tuple[float, str] = (0.0, "")
 
     @staticmethod
     def _make_moderator(provider: str, blocklist: str) -> ModerationPort:
@@ -626,6 +655,9 @@ class DramaService:
             secrets[base.tts_key_env] = creds["tts_api_key"]
         cfg = replace(
             base,
+            # 对外地址可能是运行期在页面上填的（隧道域名每次都变），所以每次
+            # 按账号构造 Provider 时重新取一次，而不是沿用启动时的模板值。
+            public_base_url=self.effective_public_base_url(),
             secrets=secrets,
             require_llm=False,
             llm_base_url=creds.get("llm_base_url", "") if has_llm else "",
@@ -826,6 +858,77 @@ class DramaService:
         state = await asyncio.to_thread(self.store.state, owner)
         return daily_report(state, days=days)
 
+    def _deploy_public_base_url(self) -> str:
+        """页面里保存的对外地址；读库带 2 秒缓存（每个请求的 Host 校验都会问一次）。"""
+        cached_at, cached = self._deploy_cache
+        now = time.monotonic()
+        if now - cached_at < 2.0:
+            return cached
+        try:
+            value = self.store.deploy_value(self.PUBLIC_BASE_URL_KEY)
+        except sqlite3.Error:  # 库还没建 / 正在迁移：当作没配，绝不因读配置崩请求
+            value = ""
+        self._deploy_cache = (now, value)
+        return value
+
+    # 部署级设置的键名。当前只有一项：上游拉首帧用的对外地址。
+    PUBLIC_BASE_URL_KEY = "public_base_url"
+
+    def deploy_view(self, owner: str) -> dict[str, Any]:
+        """部署级设置（管理员）。目前只有「对外地址」一项。"""
+        self._require_admin(owner, "deployView")
+        return {
+            "public_base_url": self.effective_public_base_url(),
+            "source": self.public_base_url_source(),
+        }
+
+    def save_deploy(self, owner: str, values: dict[str, Any]) -> dict[str, Any]:
+        """保存部署级设置（管理员）。
+
+        校验放在服务层而不是路由层：同一能力将来若从第二个入口进来，权限与格式
+        校验不能只长在某一条路由上（与 `savePricing` 同一理由）。
+
+        允许清空（空串 = 回到「没配」），但配了就必须是 https：上游只会拉 https
+        图片，`http://` 会在生成时变成一句看不懂的上游报错。
+        """
+        self._require_admin(owner, "saveDeploy")
+        raw = values.get("public_base_url")
+        if raw is not None:
+            text = str(raw or "").strip().rstrip("/")
+            if text:
+                parts = urlsplit(text)
+                if not text.startswith("https://") or not parts.hostname:
+                    _fail(
+                        "invalid_public_base_url",
+                        "对外地址必须是 https 且只到域名，例如 https://demo.example.com",
+                        400,
+                    )
+            self.store.set_deploy_value(self.PUBLIC_BASE_URL_KEY, text)
+            # 换地址后：缓存要失效，按账号缓存的 Provider（里面烤进了 public_base_url）也要重建。
+            self._deploy_cache = (0.0, "")
+            self._owner_providers.clear()
+            logger.info(
+                "drama deploy settings saved",
+                extra={"public_base_url_set": bool(text)},
+            )
+        return self.deploy_view(owner)
+
+    def effective_public_base_url(self) -> str:
+        """上游要拉取的对外基址：环境变量优先，其次页面里保存的值。
+
+        环境变量优先是刻意的：部署方在 compose / systemd 里写死的东西不该被某个
+        管理员在页面上随手改掉；页面那条只作为「部署方没写环境变量」时的补充。
+        """
+        env = str(getattr(self.remote_template, "public_base_url", "") or "").strip()
+        return (env or self._deploy_public_base_url()).rstrip("/")
+
+    def public_base_url_source(self) -> str:
+        """当前对外地址来自哪：env / saved / missing（页面据此显示来源与提示）。"""
+        env = str(getattr(self.remote_template, "public_base_url", "") or "").strip()
+        if env:
+            return "env"
+        return "saved" if self._deploy_public_base_url() else "missing"
+
     async def config(self, owner: str) -> dict[str, Any]:
         state = await self.state(owner)
         day = time.strftime("%Y-%m-%d", time.localtime())
@@ -840,17 +943,26 @@ class DramaService:
         keyframe_cap = int(state["pricing"]["cap"])
         provider = self.provider_for(owner)
         template = self.remote_template
-        byok = self.credentials.view(owner)["liblib"]["configured"]
-        if byok:
-            prices = {name: 0 for name in prices}
+        view = self.credentials.view(owner)
+        # 按能力分区归零，与 `_dispatch` 共用 BYOK_SCOPE_OF：
+        # 界面上的价与实际扣的必须来自同一张表，否则「显示免费、扣费照收」。
+        byok_scopes = {scope: bool(view[scope]["configured"]) for scope in BYOK_SCOPES}
+        prices = {
+            name: (0 if byok_scopes.get(BYOK_SCOPE_OF.get(name, ""), False) else price)
+            for name, price in prices.items()
+        }
+        liblib_byok = byok_scopes["liblib"]
         return {
             "provider": provider.name,
             "offline": provider.name == "mock",
             # 用户自填密钥的打码视图与部署前提（视频首帧需要公网 https 地址）。
-            "credentials": self.credentials.view(owner),
-            "public_base_url_set": bool(template is not None and template.public_base_url),
-            "tts_configured": bool(template is not None and template.tts_url)
-            or bool(self.credentials.view(owner)["tts"]["configured"]),
+            "credentials": view,
+            # 对外地址：env > 页面保存 > 未配置。`set` 是「可用」，`source` 让页面能说清
+            # 「为什么还提示配公网地址」——环境变量优先于页面，改页面不会偷偷改部署方的配置。
+            "public_base_url": self.effective_public_base_url(),
+            "public_base_url_source": self.public_base_url_source(),
+            "public_base_url_set": bool(self.effective_public_base_url()),
+            "tts_configured": bool(template is not None and template.tts_url) or byok_scopes["tts"],
             "owner": owner,
             "points_per_cny": 100,
             "capabilities": list(CAPABILITIES),
@@ -859,10 +971,12 @@ class DramaService:
             "prices": prices,
             # 关键帧走的是 `pricing.t2i` / `pricing.cap`（逐镜批量预占），
             # 不在 ACTION_PRICES 里，必须单独下发，否则报价预览只能靠前端翻 state。
-            "keyframe_price": 0 if byok else keyframe_price,
-            "keyframe_cap": 0 if byok else keyframe_cap,
-            # 用户自带 Liblib 密钥：费用记在用户自己的 Liblib 账户上，平台不扣积分。
-            "byok": byok,
+            "keyframe_price": 0 if liblib_byok else keyframe_price,
+            "keyframe_cap": 0 if liblib_byok else keyframe_cap,
+            # 自带密钥时费用记在用户自己的上游账户上，平台不扣积分。
+            # `byok` 保留旧语义（Liblib），新代码请用 `byok_scopes` 按能力判断。
+            "byok": liblib_byok,
+            "byok_scopes": byok_scopes,
             "pricing_stale": pricing_stale(state.get("pricing")),
             # 真实模式下如实下发「现在用的是哪条通道」，供管理页显示；mock 没有
             # channels 属性，用 getattr 兜成空 dict，不因为 mock 而报错。
@@ -1207,7 +1321,17 @@ class DramaService:
         self.store.ensure_owner(owner)
         state = self.store.read(lambda db: self.store._state_in(db, owner))
         creds = self.credentials.get(owner)
-        state["_byok"] = bool(creds.get("liblib_access_key") and creds.get("liblib_secret_key"))
+        # 三个能力各自的「自带密钥」标记，随快照传给 dispatch / 定价 / 任务预占。
+        # 键名与 BYOK_SCOPES 的分区一一对应；提交时全部 pop 掉，不落库、不下发。
+        state["_byok_liblib"] = bool(
+            creds.get("liblib_access_key") and creds.get("liblib_secret_key")
+        )
+        state["_byok_llm"] = bool(
+            creds.get("llm_base_url") and creds.get("llm_model") and creds.get("llm_api_key")
+        )
+        state["_byok_tts"] = all(
+            creds.get(key) for key in ("tts_base_url", "tts_model", "tts_api_key", "tts_voice")
+        )
         pid = project_id or state["activeProjectId"]
         project = next((p for p in state["projects"] if p["id"] == pid), _MISSING)
         ctx: dict[str, Any] = {
@@ -1237,7 +1361,8 @@ class DramaService:
                 # 否则服务端会把客户端强行拉回「第一个未归档项目」。
                 # 但项目已被删掉时不能再指回去（续跑期间被删就是这条路）。
                 state["activeProjectId"] = pid
-            state.pop("_byok", None)
+            for flag in ("_byok_liblib", "_byok_llm", "_byok_tts"):
+                state.pop(flag, None)
             self._refresh_film_stale(state)
             self._assert_conservation(state)
 
@@ -1854,8 +1979,9 @@ class DramaService:
         price = self._effective_price(name, c["state"])
         if price is None:
             return self._dispatch_inner(name, c)
-        if price > 0 and c["state"].get("_byok"):
-            # 用户用自己的 Liblib 密钥：上游费用由用户的 Liblib 账户承担，平台不再
+        scope = BYOK_SCOPE_OF.get(name)
+        if price > 0 and scope and c["state"].get(f"_byok_{scope}"):
+            # 用户自带**这一能力**的密钥：上游费用由用户自己的账户承担，平台不再
             # 重复扣积分。仍走 _charged（单价 0），保留「生成中」凭据、防重复提交与审计。
             return self._charged(name, c, 0)
         if price <= 0:
@@ -2799,7 +2925,7 @@ class DramaService:
         关键帧读 `pricing.t2i/cap`（管理员可改的那一对），视频读图生视频的生效价
         再 `cap_of()` 派生 cap —— 与 `_dispatch` 同口径，绝不把 t2i 的 cap 用到视频上。
         """
-        if s.get("_byok"):
+        if s.get("_byok_liblib"):
             return 0, 0
         if cls._task_kind(task) == "video":
             price = effective_price(VIDEO_PRICE_KEY, s.get("pricing"))
@@ -2809,8 +2935,8 @@ class DramaService:
 
     @staticmethod
     def _kf_pricing(s: dict[str, Any]) -> tuple[int, int]:
-        """关键帧的 (单价, 冻结上限)。自带密钥时为 0：费用由用户的 Liblib 账户承担。"""
-        if s.get("_byok"):
+        """关键帧的 (单价, 冻结上限)。自带 Liblib 密钥时为 0：费用由用户的 Liblib 账户承担。"""
+        if s.get("_byok_liblib"):
             return 0, 0
         return int(s["pricing"]["t2i"]), int(s["pricing"]["cap"])
 
@@ -3735,7 +3861,7 @@ class DramaService:
             # -> tick 逐镜出网结算），只是产物是视频、且要求镜头已有关键帧。
             proj = need_project()
             price = self._effective_price("image-to-video", s)
-            if s.get("_byok"):
+            if s.get("_byok_liblib"):
                 price = 0
             elif price is None or price <= 0:
                 # 定价表是「是否调上游」的唯一开关：没有价就没有可预占的金额，
