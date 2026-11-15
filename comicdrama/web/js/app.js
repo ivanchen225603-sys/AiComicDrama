@@ -498,16 +498,33 @@
     var sel = document.querySelector('#page-task-candidates, [name="task-candidates"]');
     var n = sel ? parseInt(sel.value, 10) : 1;
     if(!(n >= 1 && n <= 4)) n = 1;
-    var count = A.act.submitTasks(null, n);
-    A.ensureTicker();
-    A.toast(n > 1
-      ? "已提交 " + count + " 个镜头，每镜 " + n + " 张候选，按张计费"
-      : "已提交 " + count + " 个镜头");
+
+    /* 花钱的动作必须先看到总额：一次 8 镜 × 4 候选就是近千积分，
+       而归档 / 删除 / 重置反倒都有确认。这里按「可生成镜头数 × 单价 × 张数」
+       先给一个总数，用户点头才提交。价格为 0（自带密钥）时不打扰。 */
+    var p = A.project();
+    var ready = p ? p.shots.filter(function(s){ return s.state === "locked" || s.state === "dirty"; }).length : 0;
+    var unit = A.keyframePrice();
+    var total = ready * unit * n;
+    var submit = function(){
+      var count = A.act.submitTasks(null, n);
+      A.ensureTicker();
+      A.toast(n > 1
+        ? "已提交 " + count + " 个镜头，每镜 " + n + " 张候选，按张计费"
+        : "已提交 " + count + " 个镜头");
+    };
+    if(!ready){ A.toast("没有可生成的镜头：请先在分镜页锁定镜头"); return false; }
+    if(total <= 0){ submit(); return false; }
+    A.confirmModal("确认生成关键帧",
+      ready + " 个镜头" + (n > 1 ? " × " + n + " 张候选" : "") + "，共 " + total + " 积分"
+        + "（" + unit + " / 张）。提交后按张预占，失败会退回。",
+      submit);
+    return false;
   };
   /* 批量图生视频。结果必须**如实分层**：queued 可能为 0（全部跳过），
      那不是失败，也不是成功——要把「跳过了几个、为什么」说清楚。
      全 busy 和全没关键帧是两种完全不同的处置，不能合并成一句「没有可提交的镜头」。 */
-  A.ACTIONS["submit-video-tasks"] = genGuard(async function(){
+  var runVideoBatch = genGuard(async function(){
     var r = await A.act.submitVideoTasks(null);
     var queued = Number((r && r.queued) || 0);
     var reserve = Number((r && r.reserve) || 0);
@@ -538,6 +555,25 @@
     if(!reserve && !A.remoteMode()) msg += "（离线演示：不产出真实视频）";
     A.toast(msg);
   });
+  /* 批量图生视频：先算总额再提交。单条 300 积分，8 镜就是 2400——
+     没有总额确认的批量花钱按钮是设计缺陷，与「归档要确认」自相矛盾。 */
+  A.ACTIONS["submit-video-tasks"] = function(){
+    var p = A.project();
+    var unit = A.priceOf("image-to-video");
+    var ready = p ? p.shots.filter(function(s){
+      return s.imageUrl && !s.videoUrl && !A.isBusy(p.id, "shot", s.id);
+    }).length : 0;
+    if(!ready){
+      /* 具体原因交给服务端：它会区分「没有关键帧」与「已有在途任务」。 */
+      return runVideoBatch();
+    }
+    if(!(unit > 0)) return runVideoBatch();
+    A.confirmModal("确认生成视频",
+      ready + " 个镜头 × " + unit + " 积分 = 共 " + (ready * unit) + " 积分。"
+        + "提交后按镜预占（含 20% 余量），失败会退回。",
+      function(){ runVideoBatch(); });
+    return false;
+  };
   /* 产物回退：把某个镜头换回它历史里用过的一版。会覆盖当前画面，
      所以先确认再发请求——误点一次就把辛苦调好的那一版换掉了。 */
   A.ACTIONS["restore-media"] = function(el, d){

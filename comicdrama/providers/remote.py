@@ -26,6 +26,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -406,12 +409,23 @@ class RemoteDramaProvider:
                 width=width,
                 height=height,
             )
+            # 任务编号在提交成功那一刻就有了，**先记下来**：之后无论哪一步失败，
+            # 管理员都能拿着这个编号去上游控制台查确切原因。
+            # `[-1] 执行异常` 这种上游文案没有编号就完全无法追。
+            if usage is not None:
+                usage["upstream_task_id"] = submitted.upstream_task_id
             deadline = time.monotonic() + self.cfg.media_timeout
             while time.monotonic() < deadline:
                 polled = await client.poll(submitted.upstream_task_id)
                 if polled.state == "failed":
-                    raise AppError(
-                        "drama_generation_failed", polled.error or "upstream generation failed", 502
+                    # 失败也要带上用量：编号与（若上游给了）已扣积分是收口依据。
+                    raise _with_usage(
+                        AppError(
+                            "drama_generation_failed",
+                            polled.error or "upstream generation failed",
+                            502,
+                        ),
+                        usage,
                     )
                 if polled.state == "held":
                     raise AppError("drama_generation_held", "upstream result is indeterminate", 503)
@@ -981,6 +995,58 @@ class RemoteDramaProvider:
             self._note(),
         )
 
+    # 首帧短边/长边归一化上限：长边 1920（即"1080p 一族"）。
+    # 为什么需要：文生图的官方像素下限逼着 9:16 走 1440×2560，而图生视频的上游
+    # 只接受常见档位。原图直接提交会在上游任务里失败，回来的只有一句
+    # `[-1] 执行异常`，从应用侧完全无法归因。这里"只缩不放"，缩图失败就用原图。
+    FIRST_FRAME_MAX_SIDE = 1920
+
+    def _publishable_first_frame(self, owner: str, asset_id: str) -> tuple[str, str]:
+        """首帧图 -> 可提交给上游的素材 id（必要时先缩到 ≤1920 长边）。
+
+        返回 `(asset_id, how)`，`how` 是给人看的口径：`original` /
+        `scaled:<from>-><to>` / `fallback:<原因>`。
+
+        失败一律降级为原图：缩图是优化，不该让整次生成失败——但要在结果里
+        写清"没缩成功"，免得下一次又变成无法归因的上游报错。
+        """
+        ffmpeg = str(self.cfg.ffmpeg or "").strip()
+        if not ffmpeg or not shutil.which(ffmpeg):
+            return asset_id, "fallback:ffmpeg_missing"
+        try:
+            source = self.media_store.resolve(owner, asset_id)
+        except AppError:
+            # 文件不在（素材被清理 / 调用方给的是脚手架 id）：照原样发布，
+            # 让上游报「图片不可访问」——那比「格式不对」更接近事实。
+            return asset_id, "fallback:asset_missing"
+        with tempfile.TemporaryDirectory(prefix="comic-frame-") as tmp:
+            target = Path(tmp) / "first_frame.png"
+            cap = self.FIRST_FRAME_MAX_SIDE
+            # 长边 ≤ cap、保持比例、只缩不放；`decrease` 让两张边同时受约束，
+            # 竖屏 1440×2560 → 1080×1920，横屏 2560×1440 → 1920×1080。
+            args = [
+                ffmpeg,
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                str(source),
+                "-vf",
+                f"scale=w='min(iw,{cap})':h='min(ih,{cap})':"
+                "force_original_aspect_ratio=decrease:flags=lanczos",
+                "-frames:v",
+                "1",
+                str(target),
+            ]
+            try:
+                done = subprocess.run(args, capture_output=True, timeout=120, check=False)
+            except (OSError, subprocess.SubprocessError) as exc:
+                return asset_id, f"fallback:{type(exc).__name__}"
+            if done.returncode != 0 or not target.is_file() or target.stat().st_size == 0:
+                return asset_id, "fallback:ffmpeg_failed"
+            saved = self.media_store.store(owner, "image", target.read_bytes())
+            return str(saved["asset_id"]), f"scaled:{source.name}->{saved['asset_id']}"
+
     def _image_to_video_official(
         self,
         shot: dict[str, Any],
@@ -1018,6 +1084,7 @@ class RemoteDramaProvider:
                 "COMIC_DRAMA_PUBLIC_BASE_URL must be https, otherwise upstream cannot fetch it",
                 503,
             )
+        asset_id, frame_how = self._publishable_first_frame(owner, asset_id)
         first_frame_url = self.media_store.public_url(base, owner, asset_id)
         # 上游的 duration 是离散枚举（5 / 10 秒），不是任意整数，且要字符串。
         # 分镜默认 `dur` 是 3 秒 —— 原样发 "3" 会被判参数非法（100050），
@@ -1074,6 +1141,9 @@ class RemoteDramaProvider:
                 "channel": "official",
                 "model": self.cfg.i2v_model,
                 "first_frame_url": first_frame_url,
+                # 首帧是怎么交给上游的：original / scaled:…->… / fallback:原因。
+                # 上游判「尺寸不支持」时，这一项是判断"缩图有没有生效"的唯一依据。
+                "first_frame_prepared": frame_how,
                 # 首帧字节仍报出来：official 通道实际用的是 URL，
                 # 这个数字只用于确认调用方确实选过一张图。
                 "first_frame_bytes": len(first_frame) if first_frame else 0,
