@@ -403,18 +403,24 @@
     var ready = p.shots.filter(function(s){ return s.state === "locked" || s.state === "dirty"; }).length;
     var videos = p.shots.filter(function(s){ return s.videoUrl; }).length;
     var t2i = A.keyframePrice();
+    /* 候选张数只在**示例通道**下给：真实通道一次只出一张（上游多张的返回格式未实测），
+       服务端会直接 409。界面先不显示，比「点了才报错」诚实。 */
+    var cfgGen = (A.DB.server && A.DB.server.config) || {};
+    var realChannel = cfgGen.offline === false;
     /* 候选张数放在提交按钮旁边而不是藏进弹窗：多候选是按张计费的，用户点之前
        就该看到自己要选几张。下拉单独包一层 form，处理侧按表单名收集这个值。 */
     var h = A.pageHead("画面生成", "",
       '<button class="btn primary" data-act="submit-tasks">' + A.icon("sparkle") + '生成全部关键帧'
       + (t2i ? '<span class="cost">' + t2i + ' / 镜</span>' : '') + '</button>'
       + '<button class="btn" data-act="submit-video-tasks">' + A.icon("film") + '生成全部视频</button>'
-      + '<form id="generate-batch-form" class="head-field">'
-      + A.fSelect("候选张数", "task-candidates", [
-          {value:"1", label:"1 张（默认）"}, {value:"2", label:"2 张"},
-          {value:"3", label:"3 张"}, {value:"4", label:"4 张"}
-        ], "1")
-      + '</form>');
+      + (realChannel
+          ? '<div class="head-field"><span class="hint">真实通道一次 1 张：多候选的上游返回格式未实测，暂不开放</span></div>'
+          : '<form id="generate-batch-form" class="head-field">'
+            + A.fSelect("候选张数", "task-candidates", [
+                {value:"1", label:"1 张（默认）"}, {value:"2", label:"2 张"},
+                {value:"3", label:"3 张"}, {value:"4", label:"4 张"}
+              ], "1")
+            + '</form>'));
     h += '<div class="grid g4">'
       + '<div class="stat"><div class="l">可生成镜头</div><div class="v">' + ready + '</div></div>'
       + '<div class="stat"><div class="l">进行中</div><div class="v">' + (running.length + busy.length) + '</div></div>'
@@ -526,7 +532,8 @@
               + '<td>' + A.audioTile(v.audio_url) + '</td><td class="num">' + v.lines + '</td>'
               + '<td><div class="row-actions">'
               + A.genBtn("试听", "tts-preview", ' data-id="' + A.esc(v.id) + '"')
-              + A.genBtn("换音色", "change-voice", ' data-id="' + A.esc(v.id) + '"')
+              /* 「换音色」已从界面移除：它走的是文本模型推荐、不调 TTS，出来的候选
+                 并不能被验证，2 积分换一个猜。后端分支保留（不破坏既有数据与测试）。 */
               + '<button class="btn sm ghost danger" data-act="delete-voice" data-id="' + A.esc(v.id) + '">删除</button>'
               + '</div></td></tr>';
           }).join(""));
@@ -558,7 +565,8 @@
         + A.fInput("人声音量（%）", "voiceLevel", p.audio.bgm.voiceLevel, {type:"number",min:0})
         + A.fInput("音乐音量（%）", "bgmLevel", p.audio.bgm.bgmLevel, {type:"number",min:0})
         + '</div>'
-        + A.fInput("环境音", "ambient", p.audio.bgm.ambient)
+        /* 环境音输入已移除：它只落库、不参与合成，留着等于让人以为能调。
+           数据字段仍兼容旧存档，合成链不看它（见 README 的已知边界）。 */
         + '</form>'
         + (p.audio.bgm.url ? '<div class="field"><label>当前音乐</label>' + A.audioTile(p.audio.bgm.url) + '</div>' : '')
         + '<div class="btnbar tight"><button class="btn primary sm" data-act="save-bgm">保存</button></div>');
@@ -984,8 +992,34 @@
       + status(cfg.tts_configured, "配音服务", lib.configured ? "未配置" : "内置语音") + '</div></div>'
       + '</div><div class="gap16"></div>';
     if(lib.configured && !cfg.public_base_url_set){
-      h += A.banner("视频生成需要服务器配置公网 https 地址后才能使用，请联系部署人员。");
+      h += A.banner("视频生成需要服务器的公网 https 地址：在下面「对外地址」里填一次即可（保存后立即生效）。");
     }
+    /* 对外地址：上游拉首帧图时走的就是它。做成页面可改而不是只认环境变量，
+       是因为隧道域名每次启动都变——改环境变量要重启，重启后域名又变了。
+       管理员可改；环境变量优先时这里是只读的，避免页面覆盖部署方的配置。 */
+    var deployUrl = cfg.public_base_url || "";
+    var deploySource = cfg.public_base_url_source || "missing";
+    var SOURCE_LABEL = {env:"服务端环境变量（页面只读）", saved:"页面保存（立即生效）", missing:"未配置"};
+    var deployBody = A.kv([
+      ["对外地址", deployUrl || "—"],
+      ["来源", SOURCE_LABEL[deploySource] || deploySource]
+    ]);
+    if(deploySource === "env"){
+      deployBody += '<div class="hint mt8">该值来自 COMIC_DRAMA_PUBLIC_BASE_URL，页面不能改。</div>';
+    } else if(cfg.admin){
+      deployBody += '<form id="deploy-form" class="mt12">'
+        + A.fInput("公网地址", "public_base_url", deployUrl,
+            {placeholder:"https://xxx.trycloudflare.com"})
+        + '</form>'
+        + '<div class="hint">本机调试可以用临时隧道，把它给出的 https 地址填到上面：</div>'
+        + '<div class="hint mono">cloudflared tunnel --url http://127.0.0.1:8001</div>'
+        + '<div class="btnbar"><button class="btn primary sm" data-act="save-deploy">保存</button>'
+        + '<button class="btn sm" data-act="copy-tunnel-cmd">复制隧道命令</button></div>';
+    } else {
+      deployBody += '<div class="hint mt8">只有管理员可以修改；视频生成需要它，请联系部署人员。</div>';
+    }
+    h += card("对外地址 · 视频生成前提", deployBody);
+    h += '<div class="gap16"></div>';
     h += '<div class="grid g2"><div>';
     h += card("Liblib（图片与视频）", '<form id="liblib-form">'
         + A.fInput("AccessKey", "access", "", {placeholder: lib.access_key || "在 Liblib 开放平台获取"})
