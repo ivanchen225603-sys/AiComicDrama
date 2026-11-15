@@ -680,3 +680,14 @@ async def test_upload_endpoints_isolate_bearer_owners(tmp_path):
         assert (
             await session.delete(f"{BASE}/uploads/{upload['id']}", headers=alice)
         ).status_code == 200
+
+
+async def test_config_exposes_dev_tools_for_the_offline_tutorial(client):
+    """示例模式要把演示工具打开（教程要演示「上游超时 -> 待复核」），
+
+    但真实模式必须默认关闭：把正常任务打进人工复核是危险动作，
+    不该出现在日常界面里。
+    """
+    session, _ = client
+    config = (await session.get(f"{BASE}/config")).json()
+    assert config["dev_tools"] is True, "mock 模式默认开启演示工具"

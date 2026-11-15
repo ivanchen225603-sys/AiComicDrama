@@ -505,12 +505,15 @@ class DramaService:
         ai_label_positions: str = "container_metadata",
         retention_days: int = 0,
         in_flight_seconds: float = 1800.0,
+        dev_tools: bool = False,
     ) -> None:
         self.store = DramaStore(path)
         # 真实素材落在这里：上游 7 天 URL 一律由 Provider 立即转存成本地文件。
         self.media_store = DramaMediaStore(path.parent / "drama_media", quota_bytes=media_quota)
         # 生成能力一律经 Provider；默认离线 mock，显式配置才换成真实适配器。
         self.provider: DramaProvider = provider or MockDramaProvider()
+        # 演示工具开关。示例模式一律打开（教程要演示故障注入），真实模式看配置。
+        self.dev_tools = dev_tools
         self._attach_media_store()
         # 用户自己填写的模型密钥（按账号）。填了 Liblib 密钥的账号走按能力组合的
         # 真实 Provider，其余账号沿用部署默认的 self.provider。
@@ -963,6 +966,9 @@ class DramaService:
             "public_base_url_source": self.public_base_url_source(),
             "public_base_url_set": bool(self.effective_public_base_url()),
             "tts_configured": bool(template is not None and template.tts_url) or byok_scopes["tts"],
+            # 演示工具：示例模式默认开（教程要演示「上游超时 -> 待复核」），
+            # 真实模式默认关——把正常任务打进人工复核不该出现在日常界面里。
+            "dev_tools": bool(self.dev_tools or provider.name == "mock"),
             "owner": owner,
             "points_per_cny": 100,
             "capabilities": list(CAPABILITIES),
