@@ -924,3 +924,40 @@ test('批量生成视频：同样先给出总额（8 镜 = 2400 积分这种量�
   assert.equal(seen.calls, 1);
   assert.match(seen.text, /共 \d+ 积分/);
 });
+
+test('held 任务的重试必须先确认：可能产生第二次上游费用', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.tasks = [{id: 'T-held', projectId: p.id, shotId: p.shots[0].id,
+    state: 'held', settled: false, reserve: 36}];
+  let confirmed = 0, retried = 0;
+  app.confirmModal = (title, text, onSubmit) => { confirmed += 1; onSubmit(); };
+  app.act = {retryTask: function(){ retried += 1; }};
+  /* 动作里会调 ensureTicker 起一个 setInterval：不 stub 掉 node --test 永远退不出。 */
+  app.ensureTicker = function(){};
+  app.toast = function(){};
+  const handled = app.ACTIONS['retry-task'](null, {id: 'T-held'});
+  assert.equal(handled, false, 'held 重试应停在确认框');
+  assert.equal(confirmed, 1);
+  assert.equal(retried, 1, '确认之后才真的重提');
+
+  // failed 是「上游明确拒绝、未执行」：不该多问一句
+  app.DB.tasks = [{id: 'T-failed', projectId: p.id, shotId: p.shots[0].id,
+    state: 'failed', settled: false, reserve: 0}];
+  confirmed = 0; retried = 0;
+  app.ACTIONS['retry-task'](null, {id: 'T-failed'});
+  assert.equal(confirmed, 0);
+  assert.equal(retried, 1);
+});
+
+test('任务页给 held 行也提供重试，并把二次计费的代价写在按钮上', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.tasks = [{id: 'T1', projectId: p.id, shotId: p.shots[0].id, state: 'held',
+    settled: false, reserve: 36, type: '关键帧', createdAt: '11-16', percent: 0, frames: []}];
+  app.DB.charges = [];
+  const html = app.pages.tasks(p);
+  assert.match(html, /data-act="retry-task"/);
+  assert.match(html, /可能二次计费/);
+  assert.doesNotMatch(html, /class="prog"/, '任务页也不该再有假进度条');
+});

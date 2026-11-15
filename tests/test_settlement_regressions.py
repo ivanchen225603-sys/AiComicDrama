@@ -798,3 +798,64 @@ def test_reconcile_summarises_the_ledger():
     assert doc["drama"]["totalBalance"] == 1029
     assert doc["drama"]["dailyUsed"] == 53
     assert doc["pointsPerCny"] == POINTS_PER_CNY
+
+
+# ---------------------------------------------------------------- held 重试
+async def test_held_task_retry_only_requeues_without_a_second_reservation(made):
+    """held 的预占本来就还冻着：重试只能重新排队，绝不能再冻一笔。
+
+    二次计费的风险（上游可能已经执行过）交给前端的确认弹窗，后端只保证
+    「钱不会被冻两遍、任务确实回到队列」。
+    """
+    service, _ = made
+    submitted = await act(service, "submitTasks", None)
+    task = submitted["state"]["tasks"][0]
+    task_id = task["id"]
+    frozen = ledger_of(submitted)["frozen"]
+    await act(service, "injectFault", task_id, "lost")
+
+    body = await act(service, "retryTask", task_id)
+    assert ledger_of(body)["frozen"] == frozen, "held 重试不该再预占一次"
+    retried = next(t for t in body["state"]["tasks"] if t["id"] == task_id)
+    assert retried["state"] == "queued"
+    assert "第二次上游费用" in retried["note"]
+
+
+async def test_settled_task_still_refuses_retry(made):
+    """已经结算的任务不能重试：那是白送一次上游调用。"""
+    service, _ = made
+    submitted = await act(service, "submitTasks", None)
+    task_id = submitted["state"]["tasks"][0]["id"]
+    for _ in range(6):
+        state = await act(service, "tick")
+    settled = next(t for t in state["state"]["tasks"] if t["id"] == task_id)
+    if not settled["settled"]:
+        pytest.skip("mock 下这条任务未能结算，跳过")
+    with pytest.raises(AppError) as caught:
+        await act(service, "retryTask", task_id)
+    assert caught.value.code == "not_retryable"
+
+
+async def test_rejected_upstream_releases_the_charge_without_creating_a_review(made, monkeypatch):
+    """上游明确拒绝：预占整笔退回、不留待复核——否则每次参数错都要人工解锁一次。"""
+    service, provider = made
+    state = await service.state("local")
+    shot = project_of({"state": state})["shots"][0]
+
+    def boom(*args, **kwargs):
+        raise AppError(
+            "drama_upstream_rejected",
+            "media task failed: upstream_rejected: upstream code=100050: bad format",
+            400,
+        )
+
+    monkeypatch.setattr(provider, "image_to_video", boom)
+    with pytest.raises(AppError) as caught:
+        await act(service, "image-to-video", shot["id"], "")
+    assert caught.value.status == 400
+
+    after = await service.state("local")
+    assert not [c for c in after["charges"] if c["state"] == "pending_review"]
+    assert after["ledger"]["frozen"] == 0, "明确拒绝必须把预占退回去"
+    rejected = [c for c in after["charges"] if c["action"] == "image-to-video"]
+    assert rejected and rejected[-1]["state"] == "released"

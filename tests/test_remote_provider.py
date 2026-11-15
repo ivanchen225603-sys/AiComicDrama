@@ -581,3 +581,44 @@ def test_first_frame_is_scaled_down_to_1080p_family(tmp_path):
     # 归一化后的地址仍然带真实后缀（上游按后缀判格式）
     url = provider.media_store.public_url("https://demo.example.com", "local", asset_id)
     assert url.endswith(".png")
+
+
+def test_rejected_submit_is_a_known_failure_not_unknown(tmp_path, monkeypatch):
+    """上游明确拒绝（4xx）必须能断定「没执行」：不能落成待复核。
+
+    实测代价：5 次真实失败里有 3 次是确定性的参数错（格式、mode、模板），
+    却全部落成 pending_review，每次都要人工解锁才能重试。
+    """
+    from comicdrama.liblib.contracts import ProviderError
+
+    provider = _official(tmp_path)
+    provider.media_store.store("local", "image", b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+    (asset,) = [p.name.split(".")[0] for p in (tmp_path / "media" / "local").glob("*.png")]
+
+    async def rejected(*args, **kwargs):
+        raise ProviderError(
+            "upstream_rejected",
+            "upstream code=100050: startFrame must be jpg, jpeg, or png format",
+            outcome="rejected",
+        )
+
+    monkeypatch.setattr("comicdrama.liblib.client.LibTVMediaProvider.submit", rejected)
+    with pytest.raises(AppError) as caught:
+        provider.image_to_video(
+            {"id": "S1", "dur": 5, "first_frame_asset_id": asset}, "9:16", owner="local"
+        )
+    assert caught.value.code == "drama_upstream_rejected"
+    assert caught.value.status == 400, "4xx 才会被判成「可断定未执行」"
+    assert "100050" in caught.value.message, "上游原话必须带出来"
+
+    # 对照：结果未知仍然是 502（预占保留、转待复核）
+    async def lost(*args, **kwargs):
+        raise ProviderError("submit_response_lost", "提交结果未知", outcome="unknown")
+
+    monkeypatch.setattr("comicdrama.liblib.client.LibTVMediaProvider.submit", lost)
+    with pytest.raises(AppError) as caught2:
+        provider.image_to_video(
+            {"id": "S1", "dur": 5, "first_frame_asset_id": asset}, "9:16", owner="local"
+        )
+    assert caught2.value.code == "drama_upstream"
+    assert caught2.value.status == 502

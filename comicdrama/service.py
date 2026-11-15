@@ -4125,8 +4125,20 @@ class DramaService:
             return None
         if name == "retryTask":
             task = next((t for t in s["tasks"] if t["id"] == arg(0)), _MISSING)
-            if task is None or task["state"] != "failed":
-                _fail("not_failed", "只有失败任务可重试同一 task_id", 409)
+            if task is None:
+                _fail("task_missing", "任务不存在", 404)
+            if task["state"] == "held":
+                # held = 上游可能已经执行过：再提交一次就是**第二次花上游的钱**。
+                # 所以这里只重新排队、不动预占（它本来就还冻着），并把代价写进备注。
+                # 前端必须在点之前说清这一点（见 tasks 页的确认文案）。
+                task["state"], task["percent"] = "queued", 0
+                task["note"] = (
+                    "本人确认重试（held 时上游可能已执行过，会产生第二次上游费用）："
+                    "预占保持不变，重新排队"
+                )
+                return None
+            if task["state"] != "failed":
+                _fail("not_retryable", "只有失败或待复核的任务可以重试", 409)
             # failed 是「上游明确拒绝、未执行」，当时已自动退还预占。
             # 重试视为新一次执行：重新预占 cap，但沿用同一 upstream task_id、不重提生成。
             # 注意：重试同样要过三道闸门。实测「重试绕过了预算与单日上限」，

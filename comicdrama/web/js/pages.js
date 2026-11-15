@@ -509,7 +509,7 @@
         + A.genBtn(s.videoUrl ? "重新生成视频" : "生成视频", "image-to-video",
             ' data-id="' + A.esc(s.id) + '"' + (busyShot ? ' disabled' : ''), "sm primary")
         + (t && t.settled ? '<button class="btn sm" data-act="reroll-task" data-id="' + A.esc(t.id) + '">重绘关键帧</button>' : '')
-        + (t && t.state === "failed" ? '<button class="btn sm" data-act="retry-task" data-id="' + A.esc(t.id) + '">重试</button>' : '')
+        + ((t && (t.state === "failed" || t.state === "held")) ? '<button class="btn sm" data-act="retry-task" data-id="' + A.esc(t.id) + '">' + (t.state === "held" ? "重试（可能二次计费）" : "重试") + '</button>' : '')
         + (t && t.state === "held" ? '<button class="btn sm" data-act="release-held" data-id="' + A.esc(t.id) + '">释放</button>' : '')
         + '</div></div></div>';
     });
@@ -709,7 +709,7 @@
         + '<td>' + A.esc(t.createdAt || "") + '</td>'
         + '<td><div class="row-actions nowrap">'
         + (t.state === "held" ? '<button class="btn sm" data-act="release-held" data-id="' + A.esc(t.id) + '">释放</button>' : "")
-        + (t.state === "failed" ? '<button class="btn sm" data-act="retry-task" data-id="' + A.esc(t.id) + '">重试</button>' : "")
+        + ((t.state === "failed" || t.state === "held") ? '<button class="btn sm" data-act="retry-task" data-id="' + A.esc(t.id) + '">' + (t.state === "held" ? "重试（可能二次计费）" : "重试") + '</button>' : "")
         + ((t.state === "queued" || t.state === "running" || t.state === "draft" || t.state === "quoted") && !t.settled
             ? '<button class="btn sm danger" data-act="cancel-task" data-id="' + A.esc(t.id) + '">取消</button>' : "")
         + (proj ? '<button class="btn sm ghost" data-act="goto-shot" data-id="' + A.esc(t.shotId) + '" data-project="' + A.esc(t.projectId) + '">查看镜头</button>' : "")
