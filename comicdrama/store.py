@@ -201,6 +201,11 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS drama_tasks_owner ON drama_tasks(owner,project_id)",
     "CREATE INDEX IF NOT EXISTS drama_uploads_owner ON drama_uploads(owner,kind)",
     "CREATE INDEX IF NOT EXISTS drama_tx_owner ON drama_tx(owner,id)",
+    # 部署级设置（不属于任何账号，也不进 state 快照 / 导出 / 重置）。
+    # 目前只有一项：`public_base_url`——上游要拉首帧图时的对外地址。
+    # 为什么落库而不是只读环境变量：隧道域名每次启动都变，改环境变量要重启，
+    # 而重启之后隧道又变了；把它做成可热改的值，才谈得上「填完就能跑」。
+    "CREATE TABLE IF NOT EXISTS drama_deploy(key TEXT PRIMARY KEY,value TEXT NOT NULL DEFAULT '')",
     # 账户 / 会话 / 充值订单是**身份与账务凭证**，不是演示业务数据：
     # 不进 export_doc/import_doc（跨库导出会泄露密码哈希、会话令牌与回调凭证），
     # 也不进 reset() 的 DELETE 清单（不随演示数据重置）。三张表仍在这一份
@@ -1487,6 +1492,22 @@ class DramaStore:
             )
         }
         return {"charges": charges, "frozen": frozen, "tasks": tasks, "oldest": oldest}
+
+    def deploy_value(self, key: str) -> str:
+        """读一条部署级设置；不存在时返回空串（不是 None：调用方一律按字符串处理）。"""
+        row = self._fetchone("SELECT value FROM drama_deploy WHERE key=?", (key,))
+        return str(row["value"]) if row is not None else ""
+
+    def set_deploy_value(self, key: str, value: str) -> None:
+        """写一条部署级设置；空串表示清除（与「没配过」同义，不写空行）。"""
+        if not str(value or "").strip():
+            self._exec("DELETE FROM drama_deploy WHERE key=?", (key,))
+            return
+        self._exec(
+            "INSERT INTO drama_deploy(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, str(value)),
+        )
 
     def media_rows(self, owner: str) -> list[dict[str, Any]]:
         """该 owner 的素材日志（用于清理时同步删掉对应记录）。"""

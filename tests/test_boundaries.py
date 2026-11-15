@@ -67,7 +67,9 @@ def function_body(source: str, header: str) -> str:
 # ---------------------------------------------------------------- 存档边界
 def test_export_never_carries_identity_or_payment_credentials(service: DramaService):
     doc = service.store.export_doc("local")
-    for forbidden in ("accounts", "sessions", "orders"):
+    # `deploy` 是部署事实（对外地址），不属于某个账号的业务状态：
+    # 跨库导入时把别人的对外地址带过来，会静默改掉本机的 Host 白名单放行范围。
+    for forbidden in ("accounts", "sessions", "orders", "deploy"):
         assert forbidden not in doc, f"导出存档不应包含 {forbidden}"
 
     text = json.dumps(doc, ensure_ascii=False)
