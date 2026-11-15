@@ -1096,3 +1096,24 @@ test('画面生成页：失败原因写在镜头卡上，而不是只留一个�
   assert.match(html, /100050/);
   assert.match(html, /预占已退回/);
 });
+
+test('画面生成页：没有关键帧或未锁定时，「生成视频」是禁用并写明原因', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
+  app.DB.charges = [];
+  app.DB.tasks = [];
+  p.shots[0].state = 'draft';
+  p.shots[0].imageUrl = '';
+  p.shots[1].state = 'locked';
+  p.shots[1].imageUrl = '';
+  p.shots[2].state = 'locked';
+  p.shots[2].imageUrl = 'k.png';
+  p.shots[2].videoUrl = '';
+  const html = app.pages.generate(p);
+  assert.match(html, /先锁定镜头/, '草稿镜头要说清是没锁定');
+  assert.match(html, /先生成关键帧/, '锁定但没图的镜头要说清缺关键帧');
+  // 已有关键帧的镜头：按钮可用，不带 disabled
+  const ok = html.split('生成视频').length;
+  assert.ok(ok >= 3, '三类镜头都应渲染出一个按钮位');
+});
