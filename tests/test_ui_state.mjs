@@ -1080,3 +1080,19 @@ test('首次使用卡片：缺密钥/缺 ffmpeg 时列出缺口，就绪后消�
   delete app.DB.server.config.self_check;
   assert.doesNotMatch(app.pages.overview(p), /开始之前：还差/);
 });
+
+test('画面生成页：失败原因写在镜头卡上，而不是只留一个红叉', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
+  app.DB.charges = [];
+  app.DB.tasks = [{
+    id: 'T1', projectId: p.id, shotId: p.shots[0].id, state: 'failed', settled: false,
+    reserve: 0, type: '关键帧', createdAt: '11-16 03:00', percent: 0, frames: [],
+    note: '上游拒绝了这次请求（code=100050：startFrame must be jpg, jpeg, or png）',
+  }];
+  const html = app.pages.generate(p);
+  assert.match(html, /上次失败：/);
+  assert.match(html, /100050/);
+  assert.match(html, /预占已退回/);
+});

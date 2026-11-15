@@ -108,6 +108,13 @@
    只在有缺口时出现；全部就绪就安静消失，不占版面。
    ffmpeg 单独列出来，因为它是**本机依赖**——缺了不会在填密钥时报错，
    而是等到「合成成片」那一步才炸，那是最坏的用户体验。 */
+/* 失败原因压成一行：任务备注里有上游原话，但完整版很长。
+   展示在镜头卡上是让用户「知道为什么」而不是只看到一个红叉。 */
+function shortNote(note){
+  var text = String(note || "").trim().replace(/\s+/g, " ");
+  return text.length > 64 ? text.slice(0, 64) + "…" : text;
+}
+
 function selfCheckCard(){
   var cfg = (A.DB && A.DB.server && A.DB.server.config) || {};
   var chk = cfg.self_check;
@@ -557,7 +564,12 @@ A.pages.overview = function(p){
         + (t && t.settled ? '<button class="btn sm" data-act="reroll-task" data-id="' + A.esc(t.id) + '">重绘关键帧</button>' : '')
         + ((t && (t.state === "failed" || t.state === "held")) ? '<button class="btn sm" data-act="retry-task" data-id="' + A.esc(t.id) + '">' + (t.state === "held" ? "重试（可能二次计费）" : "重试") + '</button>' : '')
         + (t && t.state === "held" ? '<button class="btn sm" data-act="release-held" data-id="' + A.esc(t.id) + '">释放</button>' : '')
-        + '</div></div></div>';
+        + '</div>'
+        + (t && t.state === "failed"
+            ? '<div class="hint mt8">上次失败：' + A.esc(shortNote(t.note))
+              + '。预占已退回，可直接重试。</div>'
+            : '')
+        + '</div></div>';
     });
     h += '</div>';
     var failedTasks = (A.DB.tasks || []).filter(function(t){
@@ -760,7 +772,8 @@ A.pages.overview = function(p){
         + '<td>' + A.esc(proj ? shotLabel(proj, t.shotId) : t.shotId) + '</td>'
         + '<td>' + A.esc(String(t.type || "关键帧").replace(/\s*t2i/i, "")) + '</td>'
         + '<td>' + A.pill(t.state) + '</td>'
-        + '<td class="mw110 hint">' + A.esc(STAGE_TEXT[t.state] || t.state) + '</td>'
+        + '<td class="mw110 hint" title="' + A.esc(String(t.note || "")) + '">'
+        + A.esc(STAGE_TEXT[t.state] || t.state) + '</td>'
         + '<td>' + A.esc(t.createdAt || "") + '</td>'
         + '<td><div class="row-actions nowrap">'
         + (t.state === "held" ? '<button class="btn sm" data-act="release-held" data-id="' + A.esc(t.id) + '">释放</button>' : "")
