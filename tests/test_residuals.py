@@ -177,23 +177,34 @@ async def test_resolve_succeeded_settles_at_price_and_keeps_conservation(tmp_pat
         await service.close()
 
 
-async def test_resolve_charge_requires_admin(tmp_path):
+async def test_pending_charge_can_only_be_resolved_by_its_owner(tmp_path):
+    """待复核凭据的结论由**钱的主人**给：别人碰不到，自己也解得开。
+
+    这里刻意不考「管理员闸门」：动作只操作调用者自己的 state，管理员本来也
+    够不到别人的凭据，旧闸门唯一的效果是让非管理员账号的冻结额永久无解
+    （只能重启进程）。跨账号隔离由 owner 过滤保证，比 allowlist 更强。
+    """
     provider = TimeoutProvider("script-doctor", times=1)
     service = make(tmp_path, provider)
     try:
         with pytest.raises(AppError):
             await act(service, "script-doctor", request_id="req-1")
         record = pending_of(await service.state("local"))[0]
+        # 别的账号连这条凭据都读不到（owner 隔离），更谈不上替它下结论。
         with pytest.raises(AppError) as caught:
             await act(service, "resolveCharge", record["id"], "failed", owner="stranger")
-        assert caught.value.code == "forbidden"
-        assert caught.value.status == 403
+        assert caught.value.code == "charge_missing"
+        assert caught.value.status == 404
         # 结论只接受两种
         with pytest.raises(AppError) as bad:
             await act(service, "resolveCharge", record["id"], "maybe")
         assert bad.value.code == "invalid_outcome"
-        # 待复核期间不能取消/重试把它绕过去
-        await act(service, "resolveCharge", record["id"], "failed")
+        # 本人可以自己收口：冻结额全额退回，凭据转 released。
+        done = await act(service, "resolveCharge", record["id"], "failed")
+        assert done["result"]["state"] == "released"
+        ledger = (await service.state("local"))["ledger"]
+        assert ledger["frozen"] == 0
+        assert ledger["balance"] == 980
     finally:
         await service.close()
 
@@ -696,11 +707,12 @@ async def test_equal_request_id_is_refused_while_the_first_call_is_in_flight(tmp
         await service.close()
 
 
-async def test_project_deleted_during_generation_refunds_the_reservation(tmp_path):
-    """生成期间项目被删：续跑必须把预占退掉，不能把 3 积分永久冻在一个不存在的项目上。
+async def test_project_deletion_is_refused_while_upstream_is_working(tmp_path):
+    """上游已经拿到请求时，项目不能删 —— 删了产物没落点，钱却已经花了。
 
-    这条走的是 `_charged` 之外的失败分支（project_missing 在预占之后、
-    进 `_dispatch_inner` 之前抛），所以只有 `_action_sync` 的兜底会救它。
+    这是「删除类动作必须问 `_blocking_work`」的服务层断言：出网期间
+    `script-doctor` 的凭据停在 in_flight，deleteProject 必须 409 而不是
+    悄悄把项目、任务和凭据一起抹掉。
     """
     hold, entered = threading.Event(), threading.Event()
     service = make(tmp_path, SlowProvider(hold, entered))
@@ -715,8 +727,48 @@ async def test_project_deleted_during_generation_refunds_the_reservation(tmp_pat
         await _wait_entered(entered)
         assert entered.is_set()
 
-        # 出网期间项目被删（另一台设备 / 另一个标签页都可能这么干）。
-        await act(service, "deleteProject", target)
+        with pytest.raises(AppError) as caught:
+            await act(service, "deleteProject", target)
+        assert caught.value.code == "project_busy"
+        assert caught.value.status == 409
+
+        hold.set()
+        await asyncio.wait_for(generation, timeout=20)
+        state = await service.state("local")
+        # 生成正常落库、钱正常结算；此时守卫自然放行。
+        assert [c["state"] for c in charges_of(state)] == ["settled"]
+        after = await act(service, "deleteProject", target)
+        assert all(p["id"] != target for p in after["state"]["projects"])
+    finally:
+        hold.set()
+        await service.close()
+
+
+async def test_guard_bypass_still_refunds_the_reservation(tmp_path):
+    """即使绕过守卫把项目直接删掉（历史数据 / 另一个写者），续跑也只退不吞。
+
+    守卫挡住的是正常路径；这条守住的是异常路径：续跑发现项目不存在时，
+    预占必须全额退回余额，不能冻在一个已经不存在的项目上。
+    """
+    hold, entered = threading.Event(), threading.Event()
+    service = make(tmp_path, SlowProvider(hold, entered))
+    try:
+        await act(service, "createProject", {"name": "会被删掉的项目"})
+        target = (await service.state("local"))["activeProjectId"]
+        await act(service, "createProject", {"name": "留下的项目"})
+
+        generation = asyncio.create_task(
+            act(service, "script-doctor", project_id=target, request_id="slow-5")
+        )
+        await _wait_entered(entered)
+
+        # 绕过服务端守卫直接改库（模拟守卫上线前就存在的历史状态）。
+        snapshot = await service.state("local")
+        snapshot["projects"] = [p for p in snapshot["projects"] if p["id"] != target]
+        snapshot["tasks"] = [t for t in snapshot["tasks"] if t["projectId"] != target]
+        if snapshot["activeProjectId"] == target:
+            snapshot["activeProjectId"] = snapshot["projects"][0]["id"]
+        service.store.run(lambda db: service.store.replace_in(db, "local", snapshot))
         hold.set()
 
         with pytest.raises(AppError) as caught:
@@ -724,13 +776,12 @@ async def test_project_deleted_during_generation_refunds_the_reservation(tmp_pat
         assert caught.value.code == "project_missing"
         assert caught.value.status == 404
 
+        # 项目已经不存在了，但这条 in_flight 凭据仍然看得见、并且必须被退掉。
         state = await service.state("local")
+        charge = next(c for c in state["charges"] if c["action"] == "script-doctor")
+        assert charge["state"] == "released"
         assert state["ledger"]["frozen"] == 0, "预占必须退回，不能冻在一个已删除的项目上"
         assert state["ledger"]["balance"] == 980
-        assert [c["state"] for c in charges_of(state)] == ["released"]
-        # 当前项目不能被指向那个已删掉的项目。
-        assert all(p["id"] != target for p in state["projects"])
-        assert state["activeProjectId"] in {p["id"] for p in state["projects"]}
     finally:
         hold.set()
         await service.close()

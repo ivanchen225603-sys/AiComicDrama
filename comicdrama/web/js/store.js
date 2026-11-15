@@ -268,6 +268,8 @@
   };
   localActs.deleteProject = function(id){
     if(A.DB.projects.length <= 1) throw new Error("至少保留一个项目");
+    var busy = A.blockingProject(id);
+    if(busy) throw new Error(busy);
     A.DB.projects = A.DB.projects.filter(function(p){ return p.id !== id; });
     A.DB.tasks = A.DB.tasks.filter(function(t){ return t.projectId !== id; });
     if(A.DB.activeProjectId === id) A.DB.activeProjectId = A.DB.projects[0].id;
@@ -388,6 +390,8 @@
     var p = A.project(), list = A.assetByType(p, type);
     var item = list.filter(function(a){return a.id===id;})[0];
     if(!item) return;
+    var busy = A.blockingWork("asset", id);
+    if(busy) throw new Error(busy);
     var token = A.assetLabel(type)+":"+item.name;
     var used = p.shots.filter(function(s){return s.refs.indexOf(token)>=0;}).length;
     if(used) throw new Error("该资产被 "+used+" 个镜头引用，请先移除引用");
@@ -443,6 +447,8 @@
   };
   localActs.deleteShot = function(id){
     var p = A.project();
+    var busy = A.blockingWork("shot", id);
+    if(busy) throw new Error(busy);
     p.shots = p.shots.filter(function(s){return s.id!==id;});
     p.timeline.order = p.timeline.order.filter(function(x){return x!==id;});
     delete p.frames[id];

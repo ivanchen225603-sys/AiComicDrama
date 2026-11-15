@@ -488,14 +488,27 @@ async def test_admin_actions_require_the_admin_allowlist(made):
     assert ledger_of(body)["balance"] == 1080
 
 
-async def test_release_held_requires_admin(made):
+async def test_release_held_is_scoped_to_the_owner(made):
+    """谁能把任务打成 held，谁就能把它解开；别人连这条任务都读不到。
+
+    刻意不考「管理员闸门」：see `releaseHeld` 的注释 —— 动作只操作调用者自己的
+    state，管理员也只改自己的数据，旧闸门唯一的效果是让非管理员的冻结额无解。
+    跨账号的保证由 owner 隔离给出，这里是它的服务层断言。
+    """
     service, _ = made
-    await act(service, "submitTasks", None)
-    task_id = (await service.state("local"))["tasks"][0]["id"]
+    submitted = await act(service, "submitTasks", None)
+    task = submitted["state"]["tasks"][0]
+    task_id, reserve = task["id"], int(task["reserve"])
+    frozen_before = ledger_of(submitted)["frozen"]
     await act(service, "injectFault", task_id, "lost")
     with pytest.raises(AppError) as exc:
         await act(service, "releaseHeld", task_id, "放行", owner="mallory")
-    assert exc.value.code == "forbidden"
+    assert exc.value.code == "not_held"
+    # 本人可以解开：只退回这条任务自己的预占，其他任务仍然冻着。
+    body = await act(service, "releaseHeld", task_id, "上游确认没执行")
+    assert ledger_of(body)["frozen"] == frozen_before - reserve
+    released = next(t for t in body["state"]["tasks"] if t["id"] == task_id)
+    assert released["state"] == "released"
 
 
 # ---------------------------------------------------------------- 分锁

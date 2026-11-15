@@ -842,9 +842,19 @@
                 ? '该次生成未通过内容审核，本次已按规则结算，实际扣费 ' + c.cost + ' 积分'
                 : '该次生成未通过内容审核，积分已全额退回') + '</div>';
             } else if(st === "pending_review"){
+              /* 待复核 = 上游可能已经执行、也可能没执行。原来这里只有一句
+                 「需要管理员复核」，而管理员其实够不到别人的凭据（动作只操作
+                 调用者自己的 state），于是一笔冻结可以永久无解。现在由当事人
+                 自己确认，按钮就在账单行上，避免钱看起来凭空消失。 */
               note = '<div class="hint">' + (c.upstreamTaskId
-                ? "正在向上游核实，确认后自动结算或原路退回，通常几分钟内完成"
-                : "已记录，需要管理员复核后结算或退款") + '</div>';
+                ? "正在向上游核实，确认后自动结算或原路退回；也可以现在就自己确认："
+                : "上游结果未知：这笔冻结需要你确认「到底跑没跑」，再决定结算还是退回。")
+                + '</div><div class="mt8">'
+                + '<button class="btn sm" data-act="resolve-charge" data-id="' + A.esc(c.id)
+                + '" data-outcome="failed" data-cap="' + c.cap + '">未执行，退回</button> '
+                + '<button class="btn sm" data-act="resolve-charge" data-id="' + A.esc(c.id)
+                + '" data-outcome="succeeded" data-cap="' + c.cap + '">已执行，结算</button>'
+                + '</div>';
             }
             return '<tr><td>' + A.esc(String(c.day || "")) + '</td><td>' + A.esc(proj ? proj.name : "—") + '</td>'
               + '<td>' + A.esc(A.actionLabel(c.action)) + note + '</td>'
