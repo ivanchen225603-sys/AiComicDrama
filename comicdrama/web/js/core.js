@@ -119,6 +119,50 @@ App.keyframePrice = function(){
   return Number((App.DB && App.DB.pricing && App.DB.pricing.t2i) || 0);
 };
 
+/* 一键成片的计划：算出「要做什么、每一步多少钱」。纯函数，可单测。
+   为什么先出计划再动手：批量生成会一次花掉上千积分（8 镜 × 300 + 8 张 × 30），
+   用户在点之前必须看到总额与步骤，而不是点完看 toast。
+
+   口径与后端一致：
+   - 只有「已锁定 / 待更新」的镜头能提交关键帧；草稿要先锁定；
+   - 关键帧按镜头算（已有 imageUrl 的跳过），视频按镜头算（已有 videoUrl 的跳过）；
+   - 价格一律取服务端下发的生效价（自带密钥时为 0）。 */
+App.filmPlan = function(p){
+  if(!p) return null;
+  var cfg = (App.DB && App.DB.server && App.DB.server.config) || {};
+  var keyPrice = App.keyframePrice() || 0;
+  var videoPrice = App.priceOf("image-to-video") || 0;
+  var drafts = (p.shots || []).filter(function(s){ return s.state !== "locked"; });
+  var ready = (p.shots || []).filter(function(s){
+    return s.state === "locked" || s.state === "dirty";
+  });
+  var needKey = ready.filter(function(s){ return !s.imageUrl; }).length;
+  /* 视频数按「已锁定但还没有视频」算，**不看当前有没有关键帧**：
+     这一趟会先补关键帧，所以「还没图但也没视频」的镜头迟早也会出视频，
+     漏算它会让确认框里的总额比实际少一大截。 */
+  var needVideo = ready.filter(function(s){ return !s.videoUrl; }).length;
+  var steps = [];
+  if(drafts.length) steps.push({
+    key:"lock", label:"锁定 " + drafts.length + " 个草稿镜头", cost:0, detail:"锁定后才能生成"
+  });
+  if(needKey) steps.push({
+    key:"keyframes", label:"生成 " + needKey + " 张关键帧", cost: needKey * keyPrice,
+    detail: keyPrice ? keyPrice + " / 张" : "自带密钥，平台不扣分"
+  });
+  if(needVideo) steps.push({
+    key:"videos", label:"生成 " + needVideo + " 条视频", cost: needVideo * videoPrice,
+    detail: videoPrice ? videoPrice + " / 条" : "自带密钥，平台不扣分"
+  });
+  steps.push({key:"film", label:"合成成片", cost:0, detail:"本机 FFmpeg，免费"});
+  var total = steps.reduce(function(sum, step){ return sum + (step.cost || 0); }, 0);
+  var done = p.film && p.film.videoUrl && !p.film.stale;
+  return {
+    steps: steps, total: total, done: !!done,
+    shots: (p.shots || []).length, ready: ready.length, drafts: drafts.length,
+    needKeyframes: needKey, needVideos: needVideo, simulated: cfg.offline !== false
+  };
+};
+
 /* 服务端错误码 → 面向用户的提示。未登记的错误码沿用服务端原文。 */
 App.ERROR_TEXT = {
   insufficient_credits:"积分不足，请先充值",

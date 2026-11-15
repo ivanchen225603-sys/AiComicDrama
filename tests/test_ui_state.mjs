@@ -961,3 +961,56 @@ test('任务页给 held 行也提供重试，并把二次计费的代价写在�
   assert.match(html, /可能二次计费/);
   assert.doesNotMatch(html, /class="prog"/, '任务页也不该再有假进度条');
 });
+
+test('一键成片计划：步骤、跳过已完成、总额都算对', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {},
+    {offline: true, keyframe_price: 30, prices: {'image-to-video': 300}});
+  p.shots.forEach((s, i) => {
+    s.state = 'locked';
+    s.imageUrl = i < 2 ? 'x' : '';
+    s.videoUrl = i < 1 ? 'v' : '';
+  });
+  const plan = app.filmPlan(p);
+  // 8 镜：6 个还没有关键帧；7 个还没有视频（这一趟会先补关键帧，所以都要算）
+  assert.equal(plan.needKeyframes, 6);
+  assert.equal(plan.needVideos, 7);
+  assert.equal(plan.total, 6 * 30 + 7 * 300);
+  const keys = plan.steps.map(s => s.key);
+  assert.equal(keys.join(','), 'keyframes,videos,film');
+
+  // 草稿镜头会被要求先锁定（不算钱）
+  p.shots[0].state = 'draft';
+  const withDraft = app.filmPlan(p);
+  assert.equal(withDraft.steps[0].key, 'lock');
+  assert.equal(withDraft.drafts, 1);
+});
+
+test('总览页有「一键成片」入口，运行中有横幅', () => {
+  const app = harness();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
+  const html = app.pages.overview(app.project());
+  assert.match(html, /data-act="one-click-film"/);
+  assert.match(html, /一键成片/);
+  app.oneClickBusy = true;
+  assert.match(app.pages.overview(app.project()), /一键成片进行中/);
+});
+
+test('画面生成页：有失败任务时给出「重试全部失败」', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
+  app.DB.charges = [];
+  app.DB.tasks = [];
+  assert.doesNotMatch(app.pages.generate(p), /data-act="retry-failed"/);
+  app.DB.tasks = [
+    {id: 'T1', projectId: p.id, shotId: p.shots[0].id, state: 'failed', settled: false,
+     reserve: 0, type: '关键帧', createdAt: '11-16', percent: 0, frames: []},
+    {id: 'T2', projectId: p.id, shotId: p.shots[1].id, state: 'failed', settled: false,
+     reserve: 0, type: '关键帧', createdAt: '11-16', percent: 0, frames: []},
+  ];
+  const html = app.pages.generate(p);
+  assert.match(html, /data-act="retry-failed"/);
+  assert.match(html, /重试全部失败（2）/);
+});
