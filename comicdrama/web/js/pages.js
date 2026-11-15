@@ -455,14 +455,15 @@
           : '这次生成未通过审核，积分已全额退回；可修改后重试') + '</small>';
       }
       if(st === "queued" || st === "running"){
-        var pct = t ? Number(t.percent || 0) : (busyShot ? 100 : 0);
-        h += '<div class="prog"><i data-w="' + pct + '"></i></div>';
+        /* 后端只在「完成」时把 percent 置 100，中间过程没有百分比。
+           画一条会涨的进度条等于假装知道进度，实际 2–5 分钟一直空着。
+           这里改成不确定态：说明处在哪一段 + 已等待多久（data-since 由 ticker 刷新）。 */
         var flying = A.inFlightCharges(p.id).filter(function(c){ return c.target === "shot:" + s.id; })[0];
+        var stage = (t && t.state === "queued") ? "排队中，尚未提交给上游" : "已提交给上游，等待结果";
+        h += '<small class="hint">' + stage + '</small>';
         if(flying){
           h += '<small class="hint" data-since="' + A.esc(String(flying.createdAt || 0))
             + '" data-action="' + A.esc(flying.action) + '"></small>';
-        } else if(t && t.state === "queued"){
-          h += '<small class="hint">排队中</small>';
         }
       }
       /* 只有多于一张候选才值得让人挑。旧条件是「任务有候选且镜头还没有图」——
@@ -692,14 +693,19 @@
     var list = A.DB.tasks.filter(function(t){ return filter === "all" || t.state === filter; });
     if(!list.length){ h += A.empty('暂无任务。', "list"); return h; }
     h += '<div class="card flush"><div class="scroll-x"><table><thead><tr>'
-      + '<th>项目</th><th>镜头</th><th>类型</th><th>状态</th><th>进度</th><th>创建时间</th><th></th></tr></thead><tbody>';
+      + '<th>项目</th><th>镜头</th><th>类型</th><th>状态</th><th>阶段</th><th>创建时间</th><th></th></tr></thead><tbody>';
+    /* 「阶段」列不画百分比：后端只在完成时置 100，中间的 0 画成进度条就是假信息。
+       这里给出人话的阶段，等待时长在任务卡的「已等待」里。 */
+    var STAGE_TEXT = {queued:"排队中", running:"已提交上游", in_flight:"已提交上游",
+                      held:"结果未知", succeeded:"已完成", failed:"未执行",
+                      cancelled:"已取消", released:"已释放"};
     list.slice().reverse().forEach(function(t){
       var proj = A.project(t.projectId);
       h += '<tr><td>' + A.esc(proj ? proj.name : "—") + '</td>'
         + '<td>' + A.esc(proj ? shotLabel(proj, t.shotId) : t.shotId) + '</td>'
         + '<td>' + A.esc(String(t.type || "关键帧").replace(/\s*t2i/i, "")) + '</td>'
         + '<td>' + A.pill(t.state) + '</td>'
-        + '<td class="mw110"><div class="prog"><i data-w="' + t.percent + '"></i></div></td>'
+        + '<td class="mw110 hint">' + A.esc(STAGE_TEXT[t.state] || t.state) + '</td>'
         + '<td>' + A.esc(t.createdAt || "") + '</td>'
         + '<td><div class="row-actions nowrap">'
         + (t.state === "held" ? '<button class="btn sm" data-act="release-held" data-id="' + A.esc(t.id) + '">释放</button>' : "")

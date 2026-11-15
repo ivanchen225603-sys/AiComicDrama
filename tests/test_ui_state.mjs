@@ -884,3 +884,43 @@ test('画面生成页：真实通道不显示候选张数（服务端只出一�
   app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
   assert.match(app.pages.generate(p), /task-candidates/);
 });
+
+test('画面生成页不再画假进度条：只给「处在哪一段」和已等待', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
+  app.DB.tasks = [{id: 'T1', projectId: p.id, shotId: p.shots[0].id, state: 'queued',
+    percent: 0, frames: [], settled: false, createdAt: '11-16'}];
+  app.DB.charges = [];
+  const html = app.pages.generate(p);
+  assert.doesNotMatch(html, /class="prog"/, '后端只给 0/100，画进度条就是假信息');
+  assert.match(html, /排队中，尚未提交给上游|已提交给上游，等待结果/);
+});
+
+test('批量生成关键帧：点下去之前先看到总额', () => {
+  const app = harness();
+  const p = app.project();
+  p.shots.forEach(s => { s.state = 'locked'; });
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {},
+    {offline: true, keyframe_price: 30});
+  const seen = {calls: 0, text: ''};
+  app.confirmModal = (title, text) => { seen.calls += 1; seen.text = text; };
+  app.ACTIONS['submit-tasks']();
+  assert.equal(seen.calls, 1, '花钱的批量动作必须先确认');
+  assert.match(seen.text, new RegExp(p.shots.length + ' 个镜头'));
+  assert.match(seen.text, /共 \d+ 积分/);
+});
+
+test('批量生成视频：同样先给出总额（8 镜 = 2400 积分这种量级不能误点）', () => {
+  const app = harness();
+  const p = app.project();
+  p.shots.forEach(s => { s.imageUrl = 'x'; s.videoUrl = ''; s.state = 'locked'; });
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {},
+    {offline: true, prices: {'image-to-video': 300}});
+  const seen = {calls: 0, text: ''};
+  app.confirmModal = (title, text) => { seen.calls += 1; seen.text = text; };
+  const result = app.ACTIONS['submit-video-tasks']();
+  assert.equal(result, false, '等确认，不直接提交');
+  assert.equal(seen.calls, 1);
+  assert.match(seen.text, /共 \d+ 积分/);
+});

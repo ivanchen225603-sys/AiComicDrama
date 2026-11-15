@@ -498,3 +498,86 @@ def _public_asset_of(url: str) -> tuple[str, str]:
     body = url[len(prefix) :].split(".", 1)[0]
     owner, asset_id, _ = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode().split("|")
     return owner, asset_id
+
+
+# ---------------------------------------------------------------- 首帧归一化
+def test_first_frame_falls_back_when_the_asset_is_missing(tmp_path):
+    """素材不在时不要卡住 URL 构造：留给上游报「不可访问」，而不是本地 404。"""
+    provider = _official(tmp_path)
+    asset_id, how = provider._publishable_first_frame("local", "0123456789abcdef")
+    assert asset_id == "0123456789abcdef"
+    assert how == "fallback:asset_missing"
+
+
+def test_first_frame_falls_back_when_ffmpeg_is_unavailable(tmp_path):
+    """缩图是优化，不该成为生成的硬依赖。"""
+    provider = _official(tmp_path, ffmpeg="")
+    provider.media_store.store("local", "image", b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+    (asset,) = [p.name.split(".")[0] for p in (tmp_path / "media" / "local").glob("*.png")]
+    asset_id, how = provider._publishable_first_frame("local", asset)
+    assert asset_id == asset
+    assert how == "fallback:ffmpeg_missing"
+
+
+@pytest.mark.needs_ffmpeg
+def test_first_frame_is_scaled_down_to_1080p_family(tmp_path):
+    """1440×2560 的首帧会被缩到 1080×1920：上游只认常见档位。
+
+    实测失败原文：`[-1] 执行异常`——种子图是 1440×2560（官方文生图的像素下限），
+    直接当首帧提交会在上游任务里失败，且从应用侧无法归因。
+    """
+    import shutil
+    import subprocess
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not shutil.which("ffprobe"):
+        pytest.skip("需要 ffmpeg 与 ffprobe")
+
+    big = tmp_path / "big.png"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=navy:s=1440x2560",
+            "-frames:v",
+            "1",
+            str(big),
+        ],
+        check=True,
+    )
+    provider = _official(tmp_path, ffmpeg=ffmpeg)
+    saved = provider.media_store.store("local", "image", big.read_bytes())
+
+    asset_id, how = provider._publishable_first_frame("local", str(saved["asset_id"]))
+    assert asset_id != saved["asset_id"], "应产出缩过的派生素材"
+    assert how.startswith("scaled:"), how
+
+    scaled = provider.media_store.resolve("local", asset_id)
+    probe = subprocess.run(
+        [
+            shutil.which("ffprobe") or "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0",
+            str(scaled),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    width, height = (int(x) for x in probe.stdout.strip().split(","))
+    assert (width, height) == (1080, 1920)
+
+    # 归一化后的地址仍然带真实后缀（上游按后缀判格式）
+    url = provider.media_store.public_url("https://demo.example.com", "local", asset_id)
+    assert url.endswith(".png")
