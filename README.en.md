@@ -144,7 +144,7 @@ Reaping orphaned in-flight charges belongs to the same layer: `reap_stale_in_fli
 
 ## Tests and quality
 
-- **32 Python test files (556 tests) + 1 frontend test file (36 tests)**, about 12,500 lines of test code, about 92% coverage.
+- **33 Python test files (570 tests) + 1 frontend test file (41 tests)**, about 12,500 lines of test code, about 92% coverage.
 - **Offline and deterministic**: providers are replaced by local fake servers (including real HTTP signature checks); sample media is byte-identical for the same input.
 - **Static assertions against drift**: e.g. every online action declared by the frontend must have a server branch, frontend and backend price tables must match, `pricing.py` must not import other business modules, and the moderation module must not import a network client.
 - **Regression tests**: every money-related bug that was fixed (rerolls bypassing budgets, double charges after timeouts, conservation failing after project deletion, ...) has a counter-example test.
