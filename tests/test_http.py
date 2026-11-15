@@ -691,3 +691,16 @@ async def test_config_exposes_dev_tools_for_the_offline_tutorial(client):
     session, _ = client
     config = (await session.get(f"{BASE}/config")).json()
     assert config["dev_tools"] is True, "mock 模式默认开启演示工具"
+
+
+async def test_config_self_check_reports_what_is_missing(client):
+    """首次使用自检：只做本地探测，不发网络请求；缺什么必须一眼看出。"""
+    session, _ = client
+    config = (await session.get(f"{BASE}/config")).json()
+    check = config["self_check"]
+    for key in ("ffmpeg", "ffprobe", "liblib_keys", "llm_keys", "tts_keys", "ready"):
+        assert key in check, f"自检缺少 {key}"
+    assert isinstance(check["ffmpeg"], bool)
+    assert check["provider"] == config["provider"]
+    # 示例模式且没有密钥：ready 必须是 False，否则首屏会假装「可以开跑」。
+    assert check["ready"] is False

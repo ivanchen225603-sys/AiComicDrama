@@ -1054,3 +1054,29 @@ test('一键成片执行器：按「锁定 → 关键帧 → 等 → 视频 → 
     'toggleShotLock,submitTasks,submitVideoTasks,preview-film',
     '顺序与「锁定 → 关键帧 → 视频 → 合成」不一致');
 });
+
+
+test('首次使用卡片：缺密钥/缺 ffmpeg 时列出缺口，就绪后消失', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
+
+  // 缺 llm + ffmpeg：要有卡片、要有安装提示、要能跳到密钥页
+  app.DB.server.config.self_check = {
+    ffmpeg: false, ffprobe: false, liblib_keys: true, llm_keys: false, tts_keys: false, ready: false,
+  };
+  const html = app.pages.overview(p);
+  assert.match(html, /开始之前：还差 2 项/);
+  assert.match(html, /winget install Gyan.FFmpeg/);
+  assert.match(html, /data-act="nav" data-page="models"/);
+
+  // 全部就绪：卡片消失，不占版面
+  app.DB.server.config.self_check = {
+    ffmpeg: true, ffprobe: true, liblib_keys: true, llm_keys: true, tts_keys: true, ready: true,
+  };
+  assert.doesNotMatch(app.pages.overview(p), /开始之前：还差/);
+
+  // 没有 self_check（老服务端）：静默跳过，不能报错
+  delete app.DB.server.config.self_check;
+  assert.doesNotMatch(app.pages.overview(p), /开始之前：还差/);
+});

@@ -104,7 +104,44 @@
   };
 
   /* ---------- 1 项目总览 ---------- */
-  A.pages.overview = function(p){
+  /* 首次使用自检：别人填完密钥就想用，所以第一屏要回答「还差什么、缺了影响哪一步」。
+   只在有缺口时出现；全部就绪就安静消失，不占版面。
+   ffmpeg 单独列出来，因为它是**本机依赖**——缺了不会在填密钥时报错，
+   而是等到「合成成片」那一步才炸，那是最坏的用户体验。 */
+function selfCheckCard(){
+  var cfg = (A.DB && A.DB.server && A.DB.server.config) || {};
+  var chk = cfg.self_check;
+  if(!chk) return "";
+  var rows = [
+    [chk.liblib_keys, "Liblib 密钥", "出图（关键帧 / 形象图）与图生视频"],
+    [chk.llm_keys, "LLM 密钥", "剧本与分镜改用真实模型；不填就只有内置示例"],
+    [chk.ffmpeg, "ffmpeg", "合成成片、首帧归一化；不装就只能出单张图 / 单条视频"]
+  ];
+  var missing = rows.filter(function(r){ return !r[0]; });
+  if(!missing.length) return "";
+  var h = '<div class="card"><div class="card-h"><b>开始之前：还差 '
+    + missing.length + ' 项</b><span class="hint">填完即可开始，无需改配置文件</span></div>'
+    + '<div class="list">';
+  rows.forEach(function(r){
+    var ok = r[0];
+    h += '<div class="row"><div><b>' + (ok ? "✓ " : "✗ ") + A.esc(r[1]) + '</b>'
+      + '<div class="hint">' + A.esc(r[2]) + '</div></div>'
+      + (ok ? '' : '<button class="btn sm" data-act="nav" data-page="models">去填写</button>')
+      + '</div>';
+  });
+  h += '</div>';
+  if(!chk.ffmpeg){
+    h += '<div class="hint mt8">安装 ffmpeg（装完重启应用）：'
+      + 'Windows <code>winget install Gyan.FFmpeg</code>；'
+      + 'macOS <code>brew install ffmpeg</code>；'
+      + 'Linux <code>sudo apt install ffmpeg</code>。'
+      + '只想先看看效果？不装也能出图出视频，只是不能合成成片。</div>';
+  }
+  h += '</div>';
+  return h;
+}
+
+A.pages.overview = function(p){
     var states = A.stepStates(p);
     var next = states.findIndex(function(s){ return s !== "done"; });
     if(next < 0) next = 5;
@@ -154,6 +191,7 @@
       h += A.banner("一键成片进行中：正在按顺序执行「锁定 → 关键帧 → 视频 → 合成」。"
         + "可以离开这一页，进度与结果都在「任务」页。", "ok");
     }
+    h += selfCheckCard();
     h += '<div class="grid g4">'
       + '<div class="stat"><div class="l">' + A.icon("grid") + '分镜锁定</div><div class="v">' + locked + ' / ' + p.shots.length + '</div>'
       + '<div class="prog mt8"><i data-w="' + (p.shots.length ? locked / p.shots.length * 100 : 0) + '"></i></div></div>'
