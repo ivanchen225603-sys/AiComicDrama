@@ -559,8 +559,19 @@ A.pages.overview = function(p){
         h += '</div>';
       }
       h += '<div class="btnbar">'
-        + A.genBtn(s.videoUrl ? "重新生成视频" : "生成视频", "image-to-video",
-            ' data-id="' + A.esc(s.id) + '"' + (busyShot ? ' disabled' : ''), "sm primary")
+        /* 前置条件不满足时**不要让人点了才失败**：
+           没有锁定、没有关键帧都生成不了视频，按钮就该是禁用的，并把原因写在旁边。
+           （服务端仍会再校验一次——界面只负责省掉一次白点的等待。） */
+        + (function(){
+            if(!s.videoUrl && (s.state !== "locked" || !s.imageUrl)){
+              var why = s.state !== "locked" ? "先锁定镜头" : "先生成关键帧";
+              return A.genBtn("生成视频", "image-to-video",
+                ' data-id="' + A.esc(s.id) + '" disabled', "sm primary")
+                + '<span class="hint">' + A.esc(why) + '</span>';
+            }
+            return A.genBtn(s.videoUrl ? "重新生成视频" : "生成视频", "image-to-video",
+              ' data-id="' + A.esc(s.id) + '"' + (busyShot ? ' disabled' : ''), "sm primary");
+          })()
         + (t && t.settled ? '<button class="btn sm" data-act="reroll-task" data-id="' + A.esc(t.id) + '">重绘关键帧</button>' : '')
         + ((t && (t.state === "failed" || t.state === "held")) ? '<button class="btn sm" data-act="retry-task" data-id="' + A.esc(t.id) + '">' + (t.state === "held" ? "重试（可能二次计费）" : "重试") + '</button>' : '')
         + (t && t.state === "held" ? '<button class="btn sm" data-act="release-held" data-id="' + A.esc(t.id) + '">释放</button>' : '')
