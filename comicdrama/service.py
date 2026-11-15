@@ -834,6 +834,9 @@ class DramaService:
                 for owner in owners:
                     await self.action(owner, "tick", [], None, None)
                     self._pump_ticks += 1
+                    # 任务刚好在这一轮收口时，顺手判断能不能出成片。
+                    # 不放进 tick 内部：合成是本地重活，不该占着那次读-算-写。
+                    await self._maybe_auto_compose(owner)
                 # 即使没有活动任务，也要按上游编号继续查待确认凭据。
                 # sweep 只在真有结论时才写库，unknown / still_running 是纯读。
                 await self.sweep_pending_charges()
@@ -3104,6 +3107,36 @@ class DramaService:
             },
         )
         shot["mediaHistory"] = history[:MEDIA_HISTORY_MAX]
+
+    async def _maybe_auto_compose(self, owner: str) -> None:
+        """所有镜头都有视频时自动合成一次，成片不再依赖「用户还开着页面」。
+
+        一键成片的最后一步原本由前端调用 `preview-film`：用户中途关掉标签页，
+        任务照样在服务端跑完，但**永远不会有成片**——这是流程断点，不是功能缺失。
+        合成走的是与用户点击完全相同的 `preview-film` 动作（同一把锁、同一套校验），
+        失败只记日志：自动行为不该把任何东西变成错误。
+        """
+        try:
+            state = await self.state(owner)
+            project_id = state.get("activeProjectId")
+            proj = next((p for p in state.get("projects", []) if p.get("id") == project_id), None)
+            if not proj or not proj.get("shots"):
+                return
+            if any(not shot.get("videoUrl") for shot in proj["shots"]):
+                return
+            film = proj.get("film") or {}
+            if (
+                film.get("videoUrl")
+                and not film.get("stale")
+                and film.get("signature") == self._film_signature(proj)
+            ):
+                return
+            await self.action(owner, "preview-film", [], proj["id"], None)
+            logger.info("drama auto composed film for project %s", proj["id"])
+        except AppError as exc:
+            logger.warning("auto compose skipped: %s", exc.message[:300])
+        except Exception:  # noqa: BLE001 - 自动行为绝不能影响 pump
+            logger.warning("auto compose skipped", exc_info=True)
 
     def _finish_task(
         self,

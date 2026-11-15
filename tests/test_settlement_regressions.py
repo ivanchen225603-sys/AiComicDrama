@@ -859,3 +859,47 @@ async def test_rejected_upstream_releases_the_charge_without_creating_a_review(m
     assert after["ledger"]["frozen"] == 0, "明确拒绝必须把预占退回去"
     rejected = [c for c in after["charges"] if c["action"] == "image-to-video"]
     assert rejected and rejected[-1]["state"] == "released"
+
+
+@pytest.mark.needs_ffmpeg
+async def test_every_shot_with_a_video_gets_an_automatic_film(tmp_path):
+    """所有镜头都有视频后，服务端自己把成片合成出来。
+
+    一键成片的最后一步原本由前端调用：用户关掉标签页，任务照样跑完，
+    但永远不会有成片。这里断言那条「没人点也会发生」的路径。
+    """
+    # 用会真正跑 ffmpeg 的 Provider：EchoProvider 只回假字节，合成必然失败。
+    from comicdrama.providers import MockDramaProvider
+    from comicdrama.service import DramaService
+
+    service = DramaService(tmp_path / "drama.sqlite", provider=MockDramaProvider(), autopump=False)
+    service.store.install()
+    await act(service, "submitTasks", None)
+    body = await act(service, "tick")
+    for _ in range(40):
+        if not any(
+            t["state"] in ("queued", "running", "in_flight") for t in body["state"]["tasks"]
+        ):
+            break
+        body = await act(service, "tick")
+
+    project = project_of(body)
+    # 多条视频要各自预占 360：先把积分加够，否则会被预算闸门挡住。
+    await act(service, "adminCredit", 10000, "test top-up", "topup-auto-film")
+    for shot in project["shots"]:
+        await act(service, "image-to-video", shot["id"], "")
+
+    body = await act(service, "tick")
+    for _ in range(40):
+        if not any(
+            t["state"] in ("queued", "running", "in_flight") for t in body["state"]["tasks"]
+        ):
+            break
+        body = await act(service, "tick")
+
+    project = project_of(body)
+    assert all(shot.get("videoUrl") for shot in project["shots"]), "视频应当全部就位"
+
+    await service._maybe_auto_compose("local")
+    project = project_of(await act(service, "tick"))
+    assert (project.get("film") or {}).get("videoUrl"), "没人点合成也该有成片"
