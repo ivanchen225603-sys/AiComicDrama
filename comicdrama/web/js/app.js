@@ -609,7 +609,22 @@
   A.ACTIONS["inject-fault"] = function(){ modalFault(); return false; };
   A.ACTIONS["inject-fault-task"] = function(el,d){ A.act.injectFault(d.id); };
   A.ACTIONS["release-held"] = function(el,d){ modalRelease(d.id); return false; };
-  A.ACTIONS["retry-task"] = function(el,d){ A.act.retryTask(d.id); A.ensureTicker(); A.toast("已重新提交"); };
+  /* 重试：failed 是「上游明确拒绝、未执行」，重试只是重新预占、没有二次上游费用；
+     held 是「上游可能已经执行过」，再提交一次就是**第二次花上游的钱**，
+     所以 held 必须先确认，并把代价写在按钮与弹窗里。 */
+  A.ACTIONS["retry-task"] = function(el, d){
+    var task = (A.DB.tasks || []).filter(function(t){ return t.id === d.id; })[0];
+    if(!task || task.state !== "held"){
+      A.act.retryTask(d.id); A.ensureTicker(); A.toast("已重新提交");
+      return false;
+    }
+    A.confirmModal("重试待复核任务",
+      "这条任务的结果未知：上游可能**已经执行过**。重试等于再提交一次，"
+        + "会产生第二次上游费用（自带密钥时由你的 Liblib 账户承担），而冻结的积分不变。"
+        + "如果只是想把钱退回来，请改用「释放」。",
+      function(){ A.act.retryTask(d.id); A.ensureTicker(); A.toast("已重新排队"); });
+    return false;
+  };
   A.ACTIONS["pick-frame"] = function(el,d){ A.act.pickFrame(d.id, Number(d.index)); };
   A.ACTIONS["reroll-task"] = function(el,d){ A.act.rerollTask(d.id); A.ensureTicker(); A.toast("已开始重绘"); };
   function modalCancel(taskId){

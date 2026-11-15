@@ -138,6 +138,7 @@ App.ERROR_TEXT = {
   target_busy:"这个对象还在生成中，请等完成或先释放任务",
   project_busy:"项目里还有未收口的工作，请先在任务页处理",
   invalid_public_base_url:"对外地址必须是 https 且只填到域名",
+  drama_upstream_rejected:"上游拒绝了这次请求（参数或素材不符合要求），未扣费，可按提示修改后重试",
   forbidden:"没有权限执行此操作",
   idempotency_conflict:"请求冲突，请刷新后重试",
   charge_conflict:"请求冲突，请刷新后重试",

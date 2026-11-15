@@ -470,7 +470,17 @@ class RemoteDramaProvider:
             text = f"media task failed: {exc.code}"
             if detail:
                 text = f"{text}: {detail}"
-            error = AppError("drama_upstream", text, 502)
+            # **只有「提交阶段被拒」能断定未执行**：参数错、图片不可访问、限流这类
+            # 4xx 是上游亲口说「这单我没接」。而 `poll_rejected` / 下载失败是**提交之后**
+            # 才发生的，任务可能已经在跑，绝不能当「未执行」退款退掉。
+            # 实测代价：5 次真实失败里 3 次是确定性的提交拒绝，却全部落成待复核，
+            # 每次都要人工解锁才能重试。
+            rejected = exc.code == "upstream_rejected"
+            error = AppError(
+                "drama_upstream_rejected" if rejected else "drama_upstream",
+                text,
+                400 if rejected else 502,
+            )
             # 同上：上游可能已经扣了钱（例如素材下载失败），把已知用量挂上去，
             # 供服务层落成「待复核 + 上游已扣 N 积分」，而不是一个纯 0。
             raise _with_usage(error, usage) from exc
