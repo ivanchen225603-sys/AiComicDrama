@@ -234,7 +234,12 @@ class LibTVMediaProvider(BaseMediaProvider):
         """兼容 code/data 包装与裸对象；包装形式待最后一公里实测确认。"""
         code = payload.get("code")
         if code is not None and code not in (0, "0", 200, "200", None):
-            return {}, "upstream rejected the request"
+            # 把上游的业务码与消息一并带出来：只报「rejected」会让首单排查变成猜谜
+            # （典型：100030 = 参考图/首帧不可访问；参数错也各有码）。
+            # 两个字段都取自上游响应体，不含任何凭据；仍做长度截断，
+            # 避免把整段 HTML 塞进账单备注。
+            msg = str(payload.get("msg") or payload.get("message") or "").strip()[:200]
+            return {}, f"upstream code={code}" + (f": {msg}" if msg else "")
         data = payload.get("data")
         if isinstance(data, dict):
             return data, None

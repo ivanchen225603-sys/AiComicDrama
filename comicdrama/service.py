@@ -2276,6 +2276,19 @@ class DramaService:
         """
         state = c["state"]
         code = str(getattr(exc, "code", type(exc).__name__))
+        # 上游的原始错误必须进日志：凭据上只留得住一个错误码，而排障要看的是
+        # 「上游到底说了什么」（参数错 / 图片不可访问 / 余额不足 / 模板不存在）。
+        # 只截断、不改写——这行日志是排查真实生成失败的唯一线索。
+        logger.warning(
+            "drama upstream outcome unknown",
+            extra={
+                "action": name,
+                "code": code,
+                "cap": cap,
+                "project_id": pid,
+                "detail": str(exc)[:600],
+            },
+        )
         custom = str(note or "").strip()
         text = custom or f"上游结果未知（{code}）：预占 {cap} 保留，禁止自动重提，需管理员复核"
         tx_text = custom or f"上游结果未知（{code}），预占 {cap} 保留，等待管理员复核"
@@ -3083,6 +3096,18 @@ class DramaService:
             code = str(getattr(outcome, "code", type(outcome).__name__))
             if self._unknown_outcome(outcome):
                 task["state"], task["percent"] = "held", 0
+                # 与 `_hold_for_review` 同理：任务行只存一个错误码，上游原话要进日志，
+                # 否则「视频生成失败」在排障时等于没有信息。
+                logger.warning(
+                    "drama task outcome unknown",
+                    extra={
+                        "task_id": task.get("id"),
+                        "action": label,
+                        "code": code,
+                        "project_id": task.get("projectId"),
+                        "detail": str(getattr(outcome, "message", outcome))[:600],
+                    },
+                )
                 # 上游可能已扣费但结果不明：把已知的真值留下来（未知仍是 NULL），
                 # 管理员靠「待复核 + 上游已扣 N 积分」决定结算还是退款。
                 points, balance = self._upstream_of(getattr(outcome, "usage", None))

@@ -196,8 +196,41 @@ class DramaMediaStore:
         sig = hmac.new(self._signing_key(), body.encode(), hashlib.sha256).hexdigest()[:32]
         return f"{body}.{sig}"
 
+    def public_url(self, base_url: str, owner: str, asset_id: str) -> str:
+        """签名素材的公网地址，**带真实扩展名**。
+
+        为什么必须带后缀：上游的图生视频接口按**地址后缀**校验首帧格式，
+        地址没有 `.png/.jpg` 时会返回
+        `100050 startFrame must be jpg, jpeg, or png format`——即使
+        `Content-Type: image/png` 完全正确也一样被拒（实测）。
+        扩展名取自本地文件真实后缀，不按 Content-Type 猜。
+        """
+        suffix = self._public_suffix(owner, asset_id)
+        return f"{base_url}/api/v1/drama/public/{self.public_token(owner, asset_id)}{suffix}"
+
+    def _public_suffix(self, owner: str, asset_id: str) -> str:
+        """本地文件的真实后缀；文件不在时返回空串（不抛错）。
+
+        为什么容错：真正的失败应该由上游报「图片不可访问」而不是「格式不对」。
+        文件已经不在时补一个猜出来的后缀，只会把排查方向从「素材被清了」
+        引到「格式有问题」。
+        """
+        try:
+            return self.resolve(owner, asset_id).suffix
+        except AppError:
+            return ""
+
     def resolve_public(self, token: str) -> Path:
-        body, _, sig = str(token or "").partition(".")
+        # 允许带一个素材扩展名后缀（`<token>.png`）。上游的图生视频接口按**地址
+        # 后缀**校验首帧格式，返回 `100050 startFrame must be jpg, jpeg, or png`；
+        # 只给 `/public/<token>` 这种没有后缀的地址，即使 Content-Type 正确也会被拒。
+        # 签名只覆盖 token 本体，后缀不参与校验（它不含任何信息，改了也取不到别的文件）。
+        text = str(token or "")
+        for suffix in (".png", ".jpg", ".jpeg", ".webp", ".mp4", ".mov", ".webm"):
+            if text.lower().endswith(suffix):
+                text = text[: -len(suffix)]
+                break
+        body, _, sig = text.partition(".")
         expected = hmac.new(self._signing_key(), body.encode(), hashlib.sha256).hexdigest()[:32]
         if not body or not hmac.compare_digest(sig, expected):
             raise AppError("asset_missing", "media asset not found", 404)
