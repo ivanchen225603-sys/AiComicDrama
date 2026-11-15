@@ -137,6 +137,7 @@ App.ERROR_TEXT = {
   resplit_discards_media:"未锁定的镜头已有生成画面，请确认后再替换",
   target_busy:"这个对象还在生成中，请等完成或先释放任务",
   project_busy:"项目里还有未收口的工作，请先在任务页处理",
+  invalid_public_base_url:"对外地址必须是 https 且只填到域名",
   forbidden:"没有权限执行此操作",
   idempotency_conflict:"请求冲突，请刷新后重试",
   charge_conflict:"请求冲突，请刷新后重试",

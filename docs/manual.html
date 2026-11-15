@@ -175,7 +175,7 @@
       <tr><td><b>角色与场景</b></td><td>角色与场景</td><td>角色 / 场景 / 道具三类资产：从剧本提取、新增、编辑、生成形象图、锁定锚点、上传参考图</td><td>生成形象图扣积分</td></tr>
       <tr><td><b>分镜</b></td><td>分镜</td><td>逐镜编辑（时长 / 景别 / 运镜 / 画面 / 台词 / 引用）、插入、排序、锁定、AI 重新分镜、连续性告警</td><td>AI 分镜扣积分</td></tr>
       <tr><td><b>画面生成</b></td><td>画面生成</td><td>批量关键帧（1–4 张候选）、批量图生视频、单镜重生成、候选挑图、产物历史回退、合成成片</td><td>按张 / 按条扣积分</td></tr>
-      <tr><td><b>配音与字幕</b></td><td>配音与字幕</td><td>角色音色与试听、逐句字幕与配音、校对状态、背景音乐与环境音、混音音量、上传 BGM</td><td>配音按句扣积分</td></tr>
+      <tr><td><b>配音与字幕</b></td><td>配音与字幕</td><td>角色音色与试听、逐句字幕与配音、校对状态、背景音乐与混音音量、上传 BGM</td><td>配音按句扣积分</td></tr>
       <tr><td><b>剪辑与交付</b></td><td>剪辑 · 审片与导出</td><td>时间线与片段顺序、批注、成片过期提示、四项审片清单、导出记录与下载</td><td>合成免费（本机 CPU）</td></tr>
       <tr><td><b>任务与资金</b></td><td>任务 · 积分与账单</td><td>任务状态流转与取消 / 重试 / 释放、消费记录、积分流水、充值单、使用上限、价格</td><td>——</td></tr>
       <tr><td><b>设置与管理</b></td><td>账户 · 模型设置 · 系统管理</td><td>注册登录改密、三类密钥（图片视频 / 文本 / 配音）、计价、账本概览、对账报表、素材清理、导入导出</td><td>——</td></tr>
@@ -240,13 +240,13 @@ python -m comicdrama</code></pre>
       <tr><td><b>角色与场景</b></td><td>创作</td><td>剧本</td><td>角色 / 场景 / 道具三页签、从剧本提取、新增 / 编辑 / 删除、生成形象、锁定锚点、参考图上传</td></tr>
       <tr><td><b>分镜</b></td><td>创作</td><td>剧本</td><td>镜头表（时长 / 景别 / 画面 / 台词 / 运镜 / 引用 / 状态）、编辑、插入、上移下移、锁定、删除、按剧本更新、AI 重新分镜、连续性告警</td></tr>
       <tr><td><b>画面生成</b></td><td>创作</td><td>锁定镜头</td><td>生成全部关键帧（候选 1–4 张）、生成全部视频、单镜「生成视频」、重绘关键帧、候选挑图、历史产物回退、重试 / 释放任务、合成成片</td></tr>
-      <tr><td><b>配音与字幕</b></td><td>创作</td><td>—</td><td>角色音色（新增 / 试听 / 换音色 / 删除）、字幕表（新增 / 配音 / 校对 / 删除）、BGM 与环境音、混音音量、上传音乐</td></tr>
+      <tr><td><b>配音与字幕</b></td><td>创作</td><td>—</td><td>角色音色（新增 / 试听 / 删除）、字幕表（新增 / 配音 / 校对 / 删除）、BGM、人声与音乐音量、上传音乐</td></tr>
       <tr><td><b>剪辑</b></td><td>创作</td><td>有镜头</td><td>四轨时间线（画面 / 配音 / 字幕 / 音乐）、片段顺序调整、批注、成片过期提示、合成与下载</td></tr>
       <tr><td><b>审片与导出</b></td><td>创作</td><td>有成像</td><td>成片播放、四项审片清单、导出规格、导出记录与下载、退回重拍</td></tr>
       <tr><td><b>任务</b></td><td>管理</td><td>—</td><td>进行中的生成（实时）、状态筛选（全部 / 排队 / 生成中 / 已完成 / 待复核 / 失败 / 已取消）、取消 / 重试 / 释放、查看镜头</td></tr>
       <tr><td><b>积分与账单</b></td><td>管理</td><td>—</td><td>四块统计（可用 / 冻结 / 今日已用 / 项目预算）、充值单、充值记录、消费记录（含待复核自助收口）、积分流水、使用上限、价格表</td></tr>
       <tr><td><b>账户</b></td><td>管理</td><td>—</td><td>登录 / 注册、当前账号与身份、修改密码、退出登录</td></tr>
-      <tr><td><b>模型设置</b></td><td>管理</td><td>—</td><td>三类能力状态、Liblib 密钥、文本模型（可选）、配音服务（可选）、检测连接、清除密钥</td></tr>
+      <tr><td><b>模型设置</b></td><td>管理</td><td>—</td><td>三类能力状态、对外地址（视频前提，管理员可改）、Liblib 密钥、文本模型（可选）、配音服务（可选）、检测连接、清除密钥</td></tr>
       <tr><td><b>系统管理</b></td><td>管理</td><td>管理员</td><td>待复核处理、计价（关键帧 / 视频 / QPS / 并发）、账本概览、对账报表与 CSV、素材存储与清理、AI 标识（只读）、导入 / 导出 / 重置</td></tr>
       <tr><td><b>创作画布</b></td><td>隐藏</td><td>—</td><td>未在导航展示，页面只显示「敬请期待」（后置模块）</td></tr>
     </tbody>
@@ -328,7 +328,7 @@ python -m comicdrama</code></pre>
   <table>
     <thead><tr><th style="width:22%">按钮</th><th>价格</th><th>说明</th></tr></thead>
     <tbody>
-      <tr><td>生成全部关键帧</td><td>30 / 镜</td><td>对全部「可生成镜头」提交，右下角的候选张数下拉可选 1–4 张，按张计费。真实通道暂不支持多张候选（上游返回张数未实测），会直接拒绝而不是收钱少给。</td></tr>
+      <tr><td>生成全部关键帧</td><td>30 / 镜</td><td>对全部「可生成镜头」提交，按张计费。候选张数下拉只在<b>示例通道</b>出现（1–4 张）；真实通道不显示该下拉，因为上游多张的返回格式未实测——后端也会 409 拒绝，宁可暂不提供，也不收钱少给。</td></tr>
       <tr><td>生成全部视频</td><td>300 / 镜</td><td>要求镜头已有关键帧；批量提交后用一条预占覆盖整批，逐镜出网、逐镜结算。</td></tr>
       <tr><td>生成视频 / 重新生成视频</td><td>300</td><td>单镜图生视频。首帧取该镜头的关键帧或引用角色的锚点图。</td></tr>
       <tr><td>重绘关键帧</td><td>30</td><td>对已结算的关键帧任务重抽（新任务、新预占，旧产物进历史）。</td></tr>
@@ -345,10 +345,10 @@ python -m comicdrama</code></pre>
 
   <h3 id="p-audio">4.6 配音与字幕</h3>
   <ul>
-    <li><b>角色音色</b>：每个角色一行，可「试听」（扣 3 积分）、「换音色」（扣 2 积分，走文本模型推荐，不调 TTS）、删除。多个音色用逗号分隔，按角色自动分配。</li>
+    <li><b>角色音色</b>：每个角色一行，可「试听」（扣 3 积分）、删除。多个音色用逗号分隔，按角色自动分配。</li>
     <li><b>字幕与逐句配音</b>：每句字幕一行（时间 / 文本 / 配音 / 校对）。点「配音」按<b>该句字幕的时间轴</b>生成音频；点「校对」标记已检查。</li>
     <li><b>逐句对齐规则</b>：配音比字幕时段长 → 裁到该时段，不侵占下一句；比时段短 → 用静音补齐，不拉伸不变调；没有配音的字幕保持静音，不阻断合成。</li>
-    <li><b>背景音乐与环境音</b>：录入 BGM 名称、人声与音乐音量百分比、环境音描述，点「保存」；上传音乐 ≤ 20MB、最多 5 个。<b>环境音目前只记录在设定里，不参与合成。</b></li>
+    <li><b>背景音乐</b>：录入 BGM 名称、人声与音乐音量百分比，点「保存」；上传音乐 ≤ 20MB、最多 5 个。<b>环境音输入已移除</b>——它只落库、不参与合成，留着会让人以为能调。</li>
   </ul>
 
   <h3 id="p-timeline">4.7 剪辑 · 审片与导出</h3>
@@ -452,7 +452,7 @@ python -m comicdrama</code></pre>
       <tr><td>关键帧（每镜）</td><td class="num">30</td><td class="num">36</td><td>多候选按张计费</td></tr>
       <tr><td>角色 / 场景形象图</td><td class="num">30</td><td class="num">36</td><td>与关键帧同价（都是「一张图」）</td></tr>
       <tr><td>图生视频（每镜）</td><td class="num">300</td><td class="num">360</td><td>上游按条计</td></tr>
-      <tr><td>剧本生成 / 诊断 / 抽取 / 重新分镜 / 换音色</td><td class="num">2</td><td class="num">3</td><td>文本类调用</td></tr>
+      <tr><td>剧本生成 / 诊断 / 抽取 / 重新分镜</td><td class="num">2</td><td class="num">3</td><td>文本类调用</td></tr>
       <tr><td>配音（每句 / 每次试听）</td><td class="num">3</td><td class="num">4</td><td>按字幕句生成</td></tr>
       <tr><td>合成成片 / 保存配音 / 挑候选 / 回退产物</td><td class="num">0</td><td class="num">—</td><td>本机 CPU，不出网、不扣费</td></tr>
     </tbody>
@@ -499,7 +499,7 @@ python -m comicdrama</code></pre>
 
   <h3>注意事项</h3>
   <ul>
-    <li><b>视频生成需要服务器有公网 https 地址</b>：上游要能拉取首帧图片。没配置时「模型设置」页会提示，视频按钮不可用。</li>
+    <li><b>视频生成需要服务器有公网 https 地址</b>：上游要能拉取首帧图片。没有时会有一条横幅，把地址填进「模型设置 → 对外地址」即可（保存后立即生效，不用重启）；本机调试用 <code>cloudflared tunnel --url http://127.0.0.1:8001</code>。</li>
     <li><b>填了密钥后失败就报错，不会悄悄回退示例</b>：否则你会为假结果付费。只有「没填密钥」才走示例。</li>
     <li><b>从示例切到真实</b>时，系统会主动把项目里已有的示例画面摘掉，避免混进真实成片。</li>
     <li><b>「检测连接」不收费</b>：只调用不产生费用的只读接口。</li>
@@ -543,7 +543,7 @@ python -m comicdrama</code></pre>
       <tr><td>AI 生成标识只写进视频元数据</td><td>烧进画面不可撤回，需按发布平台规定决定位置与样式，默认关闭。</td></tr>
       <tr><td>充值是离线模拟流程</td><td>演示与开源场景不接真实支付；订单、签名回调与入账流程已实现并有测试。</td></tr>
       <tr><td>真实模式下关键帧不支持一次多张候选</td><td>上游一次多张的返回格式还没实测，可能按多张收费却只拿回一张。宁可暂不提供，也不收钱少交付。</td></tr>
-      <tr><td>环境音只记录在项目设定里</td><td>目前合成只混入配音与背景音乐，环境音还没有接入合成链。</td></tr>
+      <tr><td>环境音输入已从界面移除</td><td>它只落库、不参与合成，留着只会让人以为能调。旧存档的字段仍兼容，合成链不看它。</td></tr>
       <tr><td>多集 / 整季管理未做</td><td>项目里只有「季 / 集」字段，没有整季的批量视图；单人创作一集一集做即可。</td></tr>
       <tr><td>「创作画布」页未实现</td><td>导航里已隐藏，只在直接访问时显示「敬请期待」。</td></tr>
     </tbody>
@@ -673,11 +673,11 @@ python -m comicdrama</code></pre>
       <thead><tr><th style="width:30%">动作</th><th>含义</th><th style="width:14%">费用</th></tr></thead>
       <tbody>
         <tr><td><code>tts-preview</code></td><td>试听 / 逐句配音</td><td>3</td></tr>
-        <tr><td><code>change-voice</code></td><td>换音色（文本模型推荐）</td><td>2</td></tr>
+        <tr><td><code>change-voice</code></td><td>换音色（文本模型推荐）——<b>界面已移除</b>，后端分支保留</td><td>2</td></tr>
         <tr><td><code>mark-audio-done</code></td><td>保存配音（返回本项目实际留存的音频数）</td><td>0</td></tr>
         <tr><td><code>addVoice</code> / <code>deleteVoice</code></td><td>新增 / 删除角色音色</td><td>免费</td></tr>
         <tr><td><code>addSubtitle</code> / <code>toggleSubtitle</code> / <code>deleteSubtitle</code></td><td>字幕增删与校对标记</td><td>免费</td></tr>
-        <tr><td><code>saveBgm</code></td><td>保存 BGM 名称、音量与环境音</td><td>免费</td></tr>
+        <tr><td><code>saveBgm</code></td><td>保存 BGM 名称与人声 / 音乐音量</td><td>免费</td></tr>
       </tbody>
     </table></div>
   </details>
@@ -724,7 +724,7 @@ python -m comicdrama</code></pre>
       <tr><td><code>COMIC_DATA_DIR</code></td><td>数据目录，默认 <code>.runtime</code>（放 SQLite 与素材）</td></tr>
       <tr><td><code>COMIC_REQUIRE_LOGIN=true</code></td><td>每个访客必须登录自己的账号；经反向代理部署时<b>必须打开</b></td></tr>
       <tr><td><code>COMIC_ALLOWED_HOSTS</code></td><td>允许访问的域名（JSON 数组），默认只允许本机</td></tr>
-      <tr><td><code>COMIC_DRAMA_PUBLIC_BASE_URL</code></td><td>公网 https 地址；视频生成要用它让上游拉取首帧图</td></tr>
+      <tr><td><code>COMIC_DRAMA_PUBLIC_BASE_URL</code></td><td>公网 https 地址；视频生成要用它让上游拉取首帧图。<b>也可以在「模型设置 → 对外地址」里填</b>，保存后立即生效；环境变量优先，此时页面只读</td></tr>
       <tr><td><code>COMIC_CREDIT_ADMINS</code></td><td>管理员账号列表（JSON 数组）</td></tr>
       <tr><td><code>COMIC_DRAMA_DAILY_CAP</code></td><td>每账号每日积分消耗上限，默认 500，0 为不限</td></tr>
       <tr><td><code>COMIC_DRAMA_MEDIA_QUOTA_MB</code></td><td>每账号素材空间上限，0 为不限</td></tr>

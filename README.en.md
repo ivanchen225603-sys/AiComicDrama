@@ -83,7 +83,7 @@ All images and audio in the screenshots are local sample media; every frame is l
 | Write the reservation, then call out | Charge only after the provider succeeds | If the process dies mid-call, an `in_flight` charge is still in the database and goes to review on restart; the other order can spend money upstream with no local record |
 | Unknown outcome goes to manual review | Refund every failure automatically | After a timeout the provider may have run the job; refunding and letting the user retry runs it twice and pays twice |
 | Sample media only when no key is set, labelled in the frame | Silently fall back to samples when a real call fails | A silent fallback hides real failures and charges for fake results, so a configured key that fails returns an error |
-| No platform credits when users bring their own keys | Charge platform prices regardless | The cost already lands on the user's own provider account; charging credits too would bill twice |
+| No platform credits when users bring their own keys | Charge platform prices regardless | The cost already lands on the user's own provider account, so charging credits too would bill twice. Judged **per capability**: Liblib keys only free image/video/keyframes, text keys only free text actions, voice keys only free speech — one master switch would make a text-only user pay for images |
 | One lock per account, provider call outside it | One global lock | A global lock serialises every user's every action; with per-account locks a 2-second provider call never blocks someone else saving a script |
 | Objects the provider is already working on cannot be deleted (409) | Allow deletion and refund on resume | Deleting the target leaves the product nowhere to land while the money is already spent upstream. Blocking at the delete step is cheaper than repairing afterwards, and the user sees "wait for the run" instead of "it succeeded but the clip is gone". Queued work (never sent) does not block, so deleting a project still refunds its reservation |
 | The owner settles their own frozen credits | Only admins may release or resolve | Actions only touch the caller's own state, so an admin could never reach someone else's charge; the allowlist only meant a non-admin's frozen credits had no exit at all. The rule is now "whoever can put it into that state can take it out", with a recorded reason — and both must return to human review if real payments are ever added |
@@ -172,7 +172,7 @@ These are deliberate trade-offs, not omissions:
 | The AI-generated label is written to video metadata only | Burning it into the frame cannot be undone and depends on each platform's rules, so it is off by default (marked `TODO(legal)` in code) |
 | Payments are an offline simulation | Demo and open-source use do not take real payments; orders, signed callbacks and crediting are implemented and tested |
 | Real mode generates one keyframe candidate at a time | The provider's multi-image response has not been verified, so asking for several could bill for several and return one; it is refused rather than charging without delivering. Offline sample mode supports multiple candidates |
-| Ambient sound is stored in project settings only | Composition currently mixes voice-over and background music; ambient sound is not wired into composition yet |
+| Ambient sound input removed from the UI | It was stored but never mixed into the film; keeping the field only implied it worked. The data field still loads old saves, and the composition chain ignores it |
 
 ## Using real models
 
@@ -188,7 +188,7 @@ Configure them on the in-app *Model settings* page; no code changes or restart:
 |---|---|
 | `COMIC_REQUIRE_LOGIN=true` | Every visitor must sign in. **Required** behind a reverse proxy |
 | `COMIC_ALLOWED_HOSTS='["your.domain"]'` | Accept requests for your domain (only loopback names by default) |
-| `COMIC_DRAMA_PUBLIC_BASE_URL=https://your.domain` | Needed for video: the provider fetches first frames from this address |
+| `COMIC_DRAMA_PUBLIC_BASE_URL=https://your.domain` | Needed for video: the provider fetches first frames from this address. **It can also be filled in under Models → Public address**, effective immediately (the host allowlist follows); the environment variable wins and the page then becomes read-only |
 | `COMIC_CREDIT_ADMINS='["account_id"]'` | Accounts allowed to grant credits and resolve charges under review |
 
 See [.env.example](.env.example) for every option. The Docker image ships with FFmpeg and CJK fonts; data lives in the `comic_state` volume.

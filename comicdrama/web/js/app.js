@@ -902,6 +902,31 @@
       });
     return false;
   };
+  /* 对外地址：上游要拉首帧图时的公网 https 基址。保存后立即生效（服务端热刷新
+     Host 白名单），不需要重启——这正是「填完就能跑」的关键一步。 */
+  A.ACTIONS["save-deploy"] = function(){
+    requireOnline();
+    var f = collect("deploy-form");
+    var value = String(f.public_base_url || "").trim().replace(/\/+$/, "");
+    if(value && value.indexOf("https://") !== 0){
+      A.toast("对外地址必须以 https:// 开头"); return false;
+    }
+    return A.remote.saveDeploy({public_base_url:value}).then(function(r){
+      return Promise.resolve(A.refreshState()).then(function(){
+        A.toast(r && r.public_base_url
+          ? "已保存：" + r.public_base_url + "（立即生效）"
+          : "已清除对外地址，视频生成将不可用");
+      });
+    });
+  };
+  A.ACTIONS["copy-tunnel-cmd"] = function(){
+    var cmd = "cloudflared tunnel --url http://127.0.0.1:8001";
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(cmd).then(function(){ A.toast("已复制命令"); },
+        function(){ A.toast(cmd); });
+    } else { A.toast(cmd); }
+    return false;
+  };
   A.ACTIONS["test-credentials"] = function(){
     requireOnline();
     A.toast("正在检测…");

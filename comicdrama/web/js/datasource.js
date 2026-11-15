@@ -18,6 +18,8 @@
     {method:"GET",  path:"/api/v1/drama/assets/{asset_id}", use:"真实素材本地留存下载"},
     {method:"POST", path:"/api/v1/drama/uploads",      use:"BGM / 参考图上传（raw body，不扣积分）"},
     {method:"DELETE", path:"/api/v1/drama/uploads/{upload_id}", use:"删除已上传素材"},
+    {method:"GET",  path:"/api/v1/drama/deploy",      use:"部署级设置（对外地址，只读）"},
+    {method:"PUT",  path:"/api/v1/drama/deploy",      use:"保存对外地址（管理员，热生效）"},
     {method:"GET",  path:"/api/v1/drama/reconcile",    use:"账本只读概览"}
   ];
 
@@ -116,6 +118,12 @@
     },
     testCredentials: function(){
       return request("/api/v1/drama/credentials/test", {method:"POST", timeout:30000});
+    },
+    /* 部署级设置（对外地址）。不属于业务动作：它描述的是「别人怎么访问这台服务器」，
+       所以和凭据一样走独立路由，不进 60 个 action 的清单。 */
+    deploy: function(){ return request("/api/v1/drama/deploy"); },
+    saveDeploy: function(fields){
+      return request("/api/v1/drama/deploy", {method:"PUT", body:fields, timeout:20000});
     },
     reconcile: function(){ return request("/api/v1/drama/reconcile", {timeout:20000}); },
     exportDoc: function(){ return request("/api/v1/drama/export", {timeout:30000}); },

@@ -848,3 +848,39 @@ test('积分页：待复核凭据直接给出「退回 / 结算」两个本人�
   assert.match(html, /未执行，退回/);
   assert.equal(unbalanced(html), '');
 });
+
+test('模型设置页：对外地址可填、给出隧道命令；非管理员只读', () => {
+  const app = harness();
+  const base = {offline: true, credentials: {liblib: {configured: true}, llm: {}, tts: {}},
+    tts_configured: false, public_base_url: '', public_base_url_source: 'missing'};
+  app.DB.server.config = Object.assign({}, base, {admin: true});
+  const admin = app.pages.models(app.project());
+  assert.match(admin, /对外地址/);
+  assert.match(admin, /data-act="save-deploy"/);
+  assert.match(admin, /cloudflared tunnel --url http:\/\/127\.0\.0\.1:8001/);
+  assert.match(admin, /name="public_base_url"/);
+
+  app.DB.server.config = Object.assign({}, base, {admin: false});
+  const viewer = app.pages.models(app.project());
+  assert.doesNotMatch(viewer, /data-act="save-deploy"/, '非管理员不该看到保存按钮');
+  assert.match(viewer, /只有管理员可以修改/);
+
+  // 环境变量优先时页面只读，不能让人以为保存能覆盖部署方配置
+  app.DB.server.config = Object.assign({}, base,
+    {admin: true, public_base_url: 'https://env.example.com', public_base_url_source: 'env'});
+  const env = app.pages.models(app.project());
+  assert.doesNotMatch(env, /data-act="save-deploy"/);
+  assert.match(env, /COMIC_DRAMA_PUBLIC_BASE_URL/);
+});
+
+test('画面生成页：真实通道不显示候选张数（服务端只出一张）', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: false});
+  const real = app.pages.generate(p);
+  assert.doesNotMatch(real, /task-candidates/, '真实通道显示多候选，点了必然 409');
+  assert.match(real, /真实通道一次 1 张/);
+
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
+  assert.match(app.pages.generate(p), /task-candidates/);
+});
