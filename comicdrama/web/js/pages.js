@@ -145,7 +145,15 @@
       + '<div><b>' + totalDur(p) + 's</b>时长</div>'
       + '<div><b>' + p.exports.length + '</b>成片</div></div></div>'
       + '<button class="btn" data-act="go-step" data-n="' + (next + 1) + '">继续创作：'
-      + A.esc(A.STEPS[next].name) + '</button></div>';
+      + A.esc(A.STEPS[next].name)
+      + '</button>'
+      + '<button class="btn primary" data-act="one-click-film">' + A.icon("sparkle")
+      + '一键成片</button></div>';
+    /* 一键成片是异步长任务：横幅让用户知道它还在跑（离开页面也不会中断）。 */
+    if(A.oneClickBusy){
+      h += A.banner("一键成片进行中：正在按顺序执行「锁定 → 关键帧 → 视频 → 合成」。"
+        + "可以离开这一页，进度与结果都在「任务」页。", "ok");
+    }
     h += '<div class="grid g4">'
       + '<div class="stat"><div class="l">' + A.icon("grid") + '分镜锁定</div><div class="v">' + locked + ' / ' + p.shots.length + '</div>'
       + '<div class="prog mt8"><i data-w="' + (p.shots.length ? locked / p.shots.length * 100 : 0) + '"></i></div></div>'
@@ -513,7 +521,16 @@
         + (t && t.state === "held" ? '<button class="btn sm" data-act="release-held" data-id="' + A.esc(t.id) + '">释放</button>' : '')
         + '</div></div></div>';
     });
-    h += '</div><div class="gap16"></div>';
+    h += '</div>';
+    var failedTasks = (A.DB.tasks || []).filter(function(t){
+      return t.projectId === p.id && t.state === "failed";
+    });
+    if(failedTasks.length){
+      h += '<div class="btnbar"><button class="btn sm" data-act="retry-failed">'
+        + '重试全部失败（' + failedTasks.length + '）</button>'
+        + '<span class="hint">失败是「上游明确拒绝、未执行」，重试只会重新预占，不会二次扣上游</span></div>';
+    }
+    h += '<div class="gap16"></div>';
     var film = filmUrlOf(p);
     h += card("成片", film
         ? A.filmPlayer(film, p)

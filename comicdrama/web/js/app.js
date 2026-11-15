@@ -79,8 +79,27 @@
       catch(e){ html = A.banner('页面加载失败，请刷新后重试。', "danger"); }
     }
     var view = document.getElementById("view");
+    /* 重绘会重建整个 DOM：正在输入的名字 / 描述会被替换掉元素，光标和焦点一起丢，
+       用户下次输入就落到别处。这里记住「焦点在哪个 name、光标在哪」再恢复。 */
+    var keep = null;
+    var active = document.activeElement;
+    if(active && active.name && view.contains && view.contains(active)){
+      keep = {name: active.name, start: active.selectionStart, end: active.selectionEnd};
+    }
     view.innerHTML = html;
     A.applyDyn(view);
+    if(keep){
+      var again = view.querySelector('[name="' + keep.name + '"]');
+      if(again && again.focus){
+        try{
+          again.focus();
+          if(typeof again.setSelectionRange === "function"
+             && typeof keep.start === "number" && keep.start !== null){
+            again.setSelectionRange(keep.start, keep.end);
+          }
+        }catch(e){/* 只读控件或已卸载：忽略 */}
+      }
+    }
   };
   /* ---------------- 窄屏适配 ----------------
      styles.css 把 ≤1024 的侧栏改成了覆盖式抽屉（position:fixed + translateX），
@@ -555,6 +574,102 @@
     if(!reserve && !A.remoteMode()) msg += "（离线演示：不产出真实视频）";
     A.toast(msg);
   });
+  /* ---------------- 一键成片 ----------------
+     把「锁定 → 关键帧 → 视频 → 合成」串成一次点击。每一步都走**服务端真实动作**，
+     所以预占、闸门、幂等、失败处置一条都没绕过；这里只负责顺序、等待与报错。
+
+     刻意用 A.remote.action（等服务端回包）而不是乐观本地执行：乐观路径会立刻返回，
+     整条流水线会在服务端还没建任务时就冲进下一步。 */
+  function serverAct(name, args, projectId){
+    return A.remote.action(name, args, projectId || A.DB.activeProjectId, {
+      timeout: A.timeoutFor(name)
+    }).then(function(res){
+      if(res && res.state) A.applyState(res.state);
+      A.render();
+      return res ? A.flattenResult(res.result) : null;
+    });
+  }
+
+  /* 等所有任务收口（queued / running / in_flight 都算在飞）。超时就交给调用方报错，
+     绝不无限等——用户需要知道「它卡住了」而不是页面无声转圈。 */
+  function waitForTasks(timeoutMs){
+    var started = Date.now();
+    return new Promise(function(resolve){
+      var tick = function(){
+        var active = (A.DB.tasks || []).some(function(t){
+          return t.state === "queued" || t.state === "running" || t.state === "in_flight";
+        });
+        if(!active) return resolve(true);
+        if(Date.now() - started > timeoutMs) return resolve(false);
+        setTimeout(function(){ A.refreshState().then(tick, tick); }, 4000);
+      };
+      tick();
+    });
+  }
+
+  A.runOneClickFilm = async function(){
+    if(!A.remoteMode()) throw new Error("当前无法连接服务器，请稍后再试");
+    var project = A.project();
+    var plan = A.filmPlan(project);
+    if(!project || !plan) throw new Error("没有可用的项目");
+    if(!plan.shots) throw new Error("这个项目还没有镜头：请先在剧本页生成分镜");
+    var pid = project.id;
+
+    var drafts = project.shots.filter(function(s){ return s.state !== "locked"; });
+    if(drafts.length) A.toast("正在锁定 " + drafts.length + " 个草稿镜头…");
+    for(var i = 0; i < drafts.length; i++){
+      await serverAct("toggleShotLock", [drafts[i].id], pid);
+    }
+
+    if(plan.needKeyframes){
+      A.toast("正在提交 " + plan.needKeyframes + " 张关键帧…");
+      await serverAct("submitTasks", [null, 1], pid);
+      if(!await waitForTasks(20 * 60 * 1000)) throw new Error("关键帧等待超时，请到任务页查看");
+    }
+    if(plan.needVideos){
+      A.toast("正在提交 " + plan.needVideos + " 条视频…");
+      await serverAct("submitVideoTasks", [null], pid);
+      if(!await waitForTasks(40 * 60 * 1000)) throw new Error("视频等待超时，请到任务页查看");
+    }
+
+    A.toast("正在合成成片…");
+    await serverAct("preview-film", [], pid);
+    return true;
+  };
+
+  A.ACTIONS["one-click-film"] = function(){
+    var project = A.project();
+    var plan = A.filmPlan(project);
+    if(!plan){ A.toast("没有可用的项目"); return false; }
+    if(!plan.shots){ A.toast("这个项目还没有镜头：请先在剧本页生成分镜"); return false; }
+    if(plan.done && !plan.needKeyframes && !plan.needVideos && !plan.drafts){
+      A.toast("成片已是最新，直接到「审片与导出」下载即可");
+      return false;
+    }
+    var rows = plan.steps.map(function(step){
+      return '<div class="kv-row"><span>' + A.esc(step.label) + '</span><b>'
+        + (step.cost ? step.cost + ' 积分' : '免费') + '</b></div>';
+    }).join('');
+    var note = plan.total > 0
+      ? '共约 <b>' + plan.total + ' 积分</b>。生成是异步的：跑完会自动合成，中途可以离开页面，进度在「任务」页。'
+      : '不需要额外积分（自带密钥 / 示例通道）。跑完会自动合成成片。';
+    A.openModal({
+      title: '一键成片',
+      note: '按顺序执行下列步骤；已经很新的步骤会自动跳过。',
+      body: '<div class="plan-list">' + rows + '</div>'
+        + '<div class="hint mt8">' + note + '</div>',
+      submitLabel: '开始',
+      onSubmit: function(){
+        A.oneClickBusy = true; A.render();
+        A.runOneClickFilm()
+          .then(function(){ A.toast("成片已生成：到「审片与导出」下载"); })
+          .catch(function(e){ A.toast("一键成片中断：" + ((e && e.message) || "未知错误")); })
+          .finally(function(){ A.oneClickBusy = false; A.render(); });
+      }
+    });
+    return false;
+  };
+
   /* 批量图生视频：先算总额再提交。单条 300 积分，8 镜就是 2400——
      没有总额确认的批量花钱按钮是设计缺陷，与「归档要确认」自相矛盾。 */
   A.ACTIONS["submit-video-tasks"] = function(){
@@ -623,6 +738,18 @@
         + "会产生第二次上游费用（自带密钥时由你的 Liblib 账户承担），而冻结的积分不变。"
         + "如果只是想把钱退回来，请改用「释放」。",
       function(){ A.act.retryTask(d.id); A.ensureTicker(); A.toast("已重新排队"); });
+    return false;
+  };
+  /* 批量重试失败项：只动 failed（上游明确拒绝、预占已退），不会碰 held。 */
+  A.ACTIONS["retry-failed"] = function(){
+    var project = A.project();
+    var failed = (A.DB.tasks || []).filter(function(t){
+      return t.projectId === (project && project.id) && t.state === "failed";
+    });
+    if(!failed.length){ A.toast("没有失败任务"); return false; }
+    failed.forEach(function(t){ A.act.retryTask(t.id); });
+    A.ensureTicker();
+    A.toast("已重新提交 " + failed.length + " 个失败任务");
     return false;
   };
   A.ACTIONS["pick-frame"] = function(el,d){ A.act.pickFrame(d.id, Number(d.index)); };
