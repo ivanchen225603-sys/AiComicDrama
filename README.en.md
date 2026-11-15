@@ -15,7 +15,7 @@ This README focuses on **how the system is engineered and why**. Generation cost
 ```mermaid
 flowchart LR
     UI["Browser<br/>vanilla JS SPA"] -->|"POST /api/v1/drama/action<br/>{type, args, request_id}"| API["FastAPI<br/>auth · same-origin · rate limit · CSP"]
-    API --> SVC["DramaService<br/>59 actions"]
+    API --> SVC["DramaService<br/>60 online actions"]
     SVC --> GATE{"Budget gates<br/>daily cap · project budget<br/>user limits · balance"}
     GATE -->|"pass: reservation written first"| DB[("SQLite<br/>drama.sqlite")]
     GATE --> PRV["Provider<br/>chosen per account"]
@@ -79,7 +79,7 @@ All images and audio in the screenshots are local sample media; every frame is l
 | Chosen | Not chosen | Why |
 |---|---|---|
 | SQLite file, single process | PostgreSQL + Redis, multiple workers | No real concurrent load; a single process makes "read and write the snapshot under a lock" hold by construction, and deployment is one container. The cost is no horizontal scaling (see Known boundaries) |
-| One `action` endpoint | A REST resource per entity | All 59 actions share the same auth, idempotency, budget gates, settlement and audit, so no path can skip a check. A REST layer can be added if the API is opened to third parties |
+| One `action` endpoint | A REST resource per entity | All 60 online actions share the same auth, idempotency, budget gates, settlement and audit, so no path can skip a check. A REST layer can be added if the API is opened to third parties |
 | Write the reservation, then call out | Charge only after the provider succeeds | If the process dies mid-call, an `in_flight` charge is still in the database and goes to review on restart; the other order can spend money upstream with no local record |
 | Unknown outcome goes to manual review | Refund every failure automatically | After a timeout the provider may have run the job; refunding and letting the user retry runs it twice and pays twice |
 | Sample media only when no key is set, labelled in the frame | Silently fall back to samples when a real call fails | A silent fallback hides real failures and charges for fake results, so a configured key that fails returns an error |
@@ -121,6 +121,16 @@ stateDiagram-v2
 | Provider media links expire | Media is downloaded and stored locally as soon as generation succeeds; pages only use local URLs | `media_store.py` |
 | Schema upgrades | `PRAGMA user_version` records the schema version; start-up adds missing columns losslessly and repeatably, and refuses to open a database written by a newer version | `install` in `store.py` |
 
+## Observability
+
+The number worth watching here is not "how many jobs ran" but "is any money stuck", so three endpoints answer exactly that:
+
+- `GET /metrics` (Prometheus text): `drama_charges{state}`, `drama_charge_reserved_points{state}`, `drama_charge_oldest_age_seconds{state}`, task states and error codes. The label set is fixed and zero values are emitted too, otherwise an alert such as "oldest pending review above N seconds" would never fire because the series does not exist.
+- `GET /health/ready`: a probe that actually performs a write (`PRAGMA user_version` written back with the same value). A read-only volume, a full disk or a schema version mismatch all return 503. `/health/live` stays a liveness probe; the two are not interchangeable.
+- **Structured logs**: one JSON object per line with `request_id`, `owner`, `action`, `outcome` and `duration_ms`. The request id is bound by the HTTP middleware and carried into the worker thread via `contextvars`, so an action log joins back to its access log. `COMIC_JSON_LOGS=false` falls back to text.
+
+Reaping orphaned in-flight charges belongs to the same layer: `reap_stale_in_flight` moves them to review. Otherwise the frozen amount is invisible to admins *and* blocks a retry, so the only exit is restarting the process (the threshold is the larger of the configured value and `2 × media timeout`, so a long call is never mistaken for an orphan).
+
 ## Security baseline
 
 - **Keys**: stored per account on the server; APIs return masked views only, never in page data, exports or logs. *Test connection* only calls free, read-only endpoints.
@@ -132,7 +142,7 @@ stateDiagram-v2
 
 ## Tests and quality
 
-- **29 Python test files (532 tests) + 1 frontend test file (33 tests)**, about 12,500 lines of test code, about 92% coverage.
+- **31 Python test files (548 tests) + 1 frontend test file (33 tests)**, about 12,500 lines of test code, about 92% coverage.
 - **Offline and deterministic**: providers are replaced by local fake servers (including real HTTP signature checks); sample media is byte-identical for the same input.
 - **Static assertions against drift**: e.g. every online action declared by the frontend must have a server branch, frontend and backend price tables must match, `pricing.py` must not import other business modules, and the moderation module must not import a network client.
 - **Regression tests**: every money-related bug that was fixed (rerolls bypassing budgets, double charges after timeouts, conservation failing after project deletion, ...) has a counter-example test.
@@ -195,7 +205,9 @@ comicdrama/
   providers/        Generation: sample media / real models / per-account hybrid
   liblib/           Liblib client (signing, submit, poll, fetch media)
   compose.py        FFmpeg composition; sample_media.py sample media
+  obs.py            Structured logs, request-id context, Prometheus text export
   web/              Frontend (vanilla JavaScript, no build step)
+docs/               Roadmap and architecture decision records (ADRs)
 tests/              Python and frontend tests
 ```
 
