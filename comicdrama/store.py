@@ -115,6 +115,9 @@ _SCHEMA = (
     "type TEXT NOT NULL,state TEXT NOT NULL,percent INTEGER NOT NULL DEFAULT 0,"
     "reserve INTEGER NOT NULL,cost INTEGER NOT NULL,settled INTEGER NOT NULL DEFAULT 0,"
     "picked INTEGER,frames TEXT NOT NULL DEFAULT '[]',idem TEXT NOT NULL,"
+    # 任务自身的预占编号。**不是** drama_charge 的外键：一次批量提交整批只落
+    # 一条凭据，而每个任务各记一个 id，为的是「重抽 = 新任务 + 新预占」这条
+    # 语义可以自证。别拿它去 join 凭据表——查不到是设计如此。
     "charge_id TEXT NOT NULL,upstream_task_id TEXT,note TEXT NOT NULL DEFAULT '',"
     "created_at TEXT NOT NULL DEFAULT '',settled_day TEXT NOT NULL DEFAULT '',"
     # 这批关键帧是哪个 Provider 提交的。切模式时用来识别「离线模拟遗留任务」，
@@ -504,6 +507,22 @@ class DramaStore:
         with self._lock:
             return int(self.db.execute("PRAGMA user_version").fetchone()[0])
 
+    def probe(self) -> int:
+        """读写探针，给 `/health/ready` 用：返回库结构版本，写不进去时抛异常。
+
+        为什么不是一条 `SELECT 1`：只读探测对「库文件被换成只读挂载」「磁盘满」
+        「目录权限丢了」这三种最常见的事故完全无感，容器照样报健康。
+        这里写回同一个 `user_version` 值——真的走一次写事务，但不改变版本号、
+        不碰任何业务数据，重复调用无副作用。
+        """
+
+        def op(db: sqlite3.Connection) -> int:
+            version = int(db.execute("PRAGMA user_version").fetchone()[0])
+            db.execute(f"PRAGMA user_version = {version}")
+            return version
+
+        return self.run(op)
+
     def install(self) -> None:
         """建表并把库升级到 `SCHEMA_VERSION`。重复调用无副作用，失败整体回滚。"""
         with self._lock:
@@ -699,7 +718,9 @@ class DramaStore:
                 stale,
             ),
         )
-        db.execute("INSERT INTO drama_ledger VALUES(?,?,?,?)", (owner, 980, 0, 0))
+        # 初始余额只能来自 `wallet.SEED_POINTS`：守恒自检（service._assert_conservation）
+        # 用同一个常量做等式左边，两处各写一个字面量时改一处就会让所有动作 409。
+        db.execute("INSERT INTO drama_ledger VALUES(?,?,?,?)", (owner, SEED_POINTS, 0, 0))
         db.execute(
             "INSERT OR REPLACE INTO drama_owner_state(owner,active_project_id) VALUES(?,?)",
             (owner, pid),
@@ -1397,6 +1418,75 @@ class DramaStore:
             return touched
 
         return self.run(op)
+
+    def stale_in_flight(self, cutoff: float) -> list[dict[str, Any]]:
+        """`created_at` 早于 cutoff 却仍停在 `in_flight` 的凭据。
+
+        供运行期的回收器使用（见 `DramaService.reap_stale_in_flight`）：
+        启动扫描只覆盖「上次退出时被杀」，覆盖不了「进程活着但那次续跑没回来」
+        ——锁在 `_charged` 与提交之间被一次意外的非资金异常打断时就会这样。
+        """
+        rows = self._fetch(
+            "SELECT id, owner FROM drama_charge "
+            "WHERE state='in_flight' AND created_at<=? ORDER BY created_at",
+            (cutoff,),
+        )
+        return [{"id": str(row["id"]), "owner": str(row["owner"])} for row in rows]
+
+    def promote_charge_for_review(
+        self, owner: str, charge_id: str, note: str, cutoff: float
+    ) -> int:
+        """把一条超龄的 `in_flight` 凭据转成 `pending_review`，返回实际改动条数。
+
+        两个条件都写进 WHERE，不能只按 id 更新：
+
+        - `state='in_flight'`：续跑可能已经把这条凭据结算掉了，回收器绝不能
+          把一条已结算的凭据改回待复核（那会让用户看到「花了钱又出现在待复核」）。
+        - `created_at<=cutoff`：两次检查之间可能开了新请求，只按 id 更新会误伤
+          一条刚创建、上游正在跑的新凭据。
+
+        幂等：重复调用只有第一次生效。
+        """
+        return self._exec(
+            "UPDATE drama_charge SET state='pending_review', cost=0, note=? "
+            "WHERE owner=? AND id=? AND state='in_flight' AND created_at<=?",
+            (note, owner, charge_id, cutoff),
+        )
+
+    def operational_counts(self) -> dict[str, Any]:
+        """资金与任务的聚合快照，供 `/metrics` 与 `/health/ready` 使用。
+
+        只返回计数、金额与最老时间戳：没有 owner、项目名或请求体，
+        所以即使在不带会话的情况下暴露也无害——这一点是设计约束，
+        不是疏忽（见 `obs.py` 顶部第 3 条）。
+        """
+        charges = {
+            str(row["k"]): int(row["n"])
+            for row in self._fetch(
+                "SELECT state AS k, COUNT(*) AS n FROM drama_charge GROUP BY state"
+            )
+        }
+        frozen = {
+            str(row["k"]): int(row["n"])
+            for row in self._fetch(
+                "SELECT state AS k, COALESCE(SUM(cap),0) AS n FROM drama_charge "
+                "WHERE state IN ('in_flight','pending_review') GROUP BY state"
+            )
+        }
+        tasks = {
+            str(row["k"]): int(row["n"])
+            for row in self._fetch(
+                "SELECT state AS k, COUNT(*) AS n FROM drama_tasks GROUP BY state"
+            )
+        }
+        oldest = {
+            str(row["k"]): float(row["t"] or 0.0)
+            for row in self._fetch(
+                "SELECT state AS k, MIN(created_at) AS t FROM drama_charge "
+                "WHERE state IN ('in_flight','pending_review') GROUP BY state"
+            )
+        }
+        return {"charges": charges, "frozen": frozen, "tasks": tasks, "oldest": oldest}
 
     def media_rows(self, owner: str) -> list[dict[str, Any]]:
         """该 owner 的素材日志（用于清理时同步删掉对应记录）。"""

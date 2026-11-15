@@ -4,7 +4,9 @@
 - 流水 amount = 余额变动；reserve 把余额转冻结；settle 在冻结内核销（变动 0）；
   只有退差 / 释放 / 加余额才改变账面总额。
 - held 保留冻结，释放写 kind=release（不是 refund）；已结算任务禁止再注入故障。
-- 自检：980 + 非 seed 的 credit 流水 - 已结算任务 cost == balance + frozen。
+- 自检：SEED_POINTS + 非 seed 的 credit 流水 - 已结算任务 cost == balance + frozen。
+  初始余额只有 `wallet.SEED_POINTS` 一处真源：store 开户写它、这里断言用它，
+  两处各写一个字面量时改一处就会让所有动作 409。
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NoReturn
 
+from . import obs
 from .compose import parse_resolution, parse_subtitle_mode
 from .credentials import CredentialStore
 from .errors import AppError
@@ -58,6 +61,7 @@ from .reports import daily_report
 from .sample_media import SAMPLE_HINT, SAMPLE_LABEL
 from .script_diff import diff_scripts
 from .store import DEFAULT_SETTINGS, MEDIA_HISTORY_MAX, DramaStore
+from .wallet import SEED_POINTS
 
 logger = logging.getLogger(__name__)
 
@@ -271,6 +275,20 @@ def _limit_value(value: Any, field: str) -> int | None:
 # 需要跨动作保留、在页面上长期展示的生成结果（见 DramaService._remember）。
 KEEP_RESULTS = ("script-doctor",)
 
+# /metrics 里**固定**输出的状态标签。缺失的状态补 0 而不是省略这一行：
+# Prometheus 里「序列不存在」与「值为 0」是两件事——前者会让
+# `drama_charge_oldest_age_seconds{state="pending_review"} > 3600` 这样的告警
+# 永远不触发（没有序列可比），而「没有任何钱悬着」恰恰应该是一个 0。
+CHARGE_STATES: tuple[str, ...] = ("in_flight", "pending_review", "settled", "released")
+TASK_STATES: tuple[str, ...] = (
+    "queued",
+    "running",
+    "held",
+    "succeeded",
+    "failed",
+    "cancelled",
+)
+
 
 def _fail(code: str, message: str, status: int = 400) -> NoReturn:
     raise AppError(code, message, status)
@@ -437,6 +455,7 @@ class DramaService:
         audit_reject_action: str = "hold",
         ai_label_positions: str = "container_metadata",
         retention_days: int = 0,
+        in_flight_seconds: float = 1800.0,
     ) -> None:
         self.store = DramaStore(path)
         # 真实素材落在这里：上游 7 天 URL 一律由 Provider 立即转存成本地文件。
@@ -492,6 +511,20 @@ class DramaService:
         self._pump: asyncio.Task[None] | None = None
         # 每次 pump 推进了几个 owner，供 /config 与排障观察。
         self._pump_ticks = 0
+        # 「出网中」凭据的存活上限。超过它仍然停在 in_flight，说明那次续跑不会
+        # 再回来了（异常、线程被杀、锁外抛错），必须转待复核，否则这笔冻结既
+        # 不在管理页里、也挡着同动作再次提交，只能靠重启进程自救。
+        #
+        # 阈值**必须大于最长一次真实出网**（`COMIC_DRAMA_MEDIA_TIMEOUT` 的上限是
+        # 3600s），否则会把正在跑的长任务误判成孤儿。装配处负责取两者较大值，
+        # 见 `app._build_service`。
+        self.in_flight_seconds = max(60.0, float(in_flight_seconds))
+        self._last_reap = 0.0
+        self._reap_every = 30.0
+        self._reaped_total = 0
+        # 进程内计数器（重启归零）：只衡量「本次进程做了多少」，
+        # 业务状态机里的凭据才是要跨重启活着的真源。
+        self.metrics = obs.Counter()
 
     @staticmethod
     def _make_moderator(provider: str, blocklist: str) -> ModerationPort:
@@ -666,6 +699,60 @@ class DramaService:
                 swept,
             )
 
+    async def reap_stale_in_flight(self, now: float | None = None) -> int:
+        """把「出网中」超龄仍未落地的凭据转成待复核，返回处理条数。
+
+        为什么需要运行期回收，而不只是启动扫描：`_sweep_in_flight` 覆盖的是
+        「上次进程被杀」，覆盖不了「进程活着、但那次续跑永远回不来了」——
+        `_charged` 落预占之后到续跑提交之间，任何一处非资金异常（锁外抛错、
+        续跑前项目被删、导入覆盖、线程被杀）都会把凭据留在 in_flight。此时：
+
+        - 钱冻着，但 `pending_review` 的列表里没有它，管理员看不见、也解不了；
+        - 同动作同目标再次提交会被 `action_in_flight` 挡住（409）；
+        - 唯一的出口是重启进程 —— 对「不用重启也能自愈」的系统来说不可接受。
+
+        为什么按时间阈值而不是「看到就收」：in_flight 是**正常**的中间态，
+        出网期间它就该在。阈值取大于最长一次出网的值（装配处保证），
+        所以被回收的一定是孤儿，不会是正在跑的任务。
+
+        并发安全：先跳过正在执行动作的 owner（那把锁被占着，多半正是这条
+        凭据的续跑），再取同一把锁逐条改。取锁这一步是关键——回收写库不能
+        与「锁内读快照 → 写回」并行，否则会被下一次 `replace_in` 覆盖回 in_flight。
+        """
+        cutoff = (time.time() if now is None else now) - self.in_flight_seconds
+        rows = await asyncio.to_thread(self.store.stale_in_flight, cutoff)
+        if not rows:
+            return 0
+        note = (
+            f"「出网中」超过 {int(self.in_flight_seconds)} 秒未落地：按「上游结果未知」对待，"
+            "预占保留，需管理员复核（resolveCharge）"
+        )
+        reaped = 0
+        for row in rows:
+            owner = row["owner"]
+            held = self._locks.get(owner)
+            if held is not None and held.locked():
+                # 该账号正在跑动作：这条凭据可能正是它要续跑的那一条。
+                continue
+            lock = await self._lock_for(owner)
+            async with lock:
+                reaped += await asyncio.to_thread(
+                    self.store.promote_charge_for_review,
+                    owner,
+                    row["id"],
+                    note,
+                    cutoff,
+                )
+        if reaped:
+            self._reaped_total += reaped
+            self.metrics.bump("in_flight_reaped", reaped)
+            logger.warning(
+                "drama: %d 条 in_flight 凭据超龄未落地，已转为待复核（冻结保留）",
+                reaped,
+                extra={"reaped": reaped, "threshold_seconds": self.in_flight_seconds},
+            )
+        return reaped
+
     async def close(self) -> None:
         if self._pump is not None:
             # 先取消再等，避免关闭时 pump 正持着锁去写一个已关闭的连接。
@@ -691,6 +778,11 @@ class DramaService:
                 # 即使没有活动任务，也要按上游编号继续查待确认凭据。
                 # sweep 只在真有结论时才写库，unknown / still_running 是纯读。
                 await self.sweep_pending_charges()
+                # 孤儿 in_flight 回收：不需要每 2 秒一次，30 秒的粒度远小于
+                # 阈值（默认 1800s），却把「每轮一条聚合查询」降到每分钟两条。
+                if time.monotonic() - self._last_reap >= self._reap_every:
+                    self._last_reap = time.monotonic()
+                    await self.reap_stale_in_flight()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -801,11 +893,168 @@ class DramaService:
             "storage": "drama.sqlite",
         }
 
+    @property
+    def reaped_total(self) -> int:
+        """本进程累计回收的孤儿 in_flight 凭据条数（/metrics 与 /health/ready 共用）。"""
+        return self._reaped_total
+
+    @property
+    def pump_ticks(self) -> int:
+        """本进程后台 pump 推进过多少轮（/health/ready 用）。"""
+        return self._pump_ticks
+
+    async def metrics_samples(self) -> list[tuple[str, str, dict[str, str], float]]:
+        """Prometheus 采样：资金状态机、任务队列、进程内计数器。
+
+        这是本项目最该被监控的四组量（README 的「钱会不会悬着」）：
+
+        - `drama_charge_oldest_age_seconds{state}`：待复核凭据最老多久了。
+          它一直涨说明没人处理，而不是「没事发生」。
+        - `drama_charge_reserved_points{state}`：冻结在状态机里的积分。
+          它应该随动作结束回落到 0；只增不减就是漏收口。
+        - `drama_in_flight_reaped_total`：孤儿回收触发过几次。
+          一直是 0 不代表健康，代表回收器没被验证过（见测试）。
+        - `drama_action_error_code_total{code}`：错误码分布。
+
+        全部为聚合值，不含 owner / 项目名 / 请求体（`obs.py` 顶部第 3 条）。
+        """
+        counts = await asyncio.to_thread(self.store.operational_counts)
+        now = time.time()
+        samples: list[tuple[str, str, dict[str, str], float]] = []
+        for state in CHARGE_STATES:
+            samples.append(
+                (
+                    "drama_charges",
+                    "charge credentials by state",
+                    {"state": state},
+                    counts["charges"].get(state, 0),
+                )
+            )
+            samples.append(
+                (
+                    "drama_charge_reserved_points",
+                    "points currently held by charge state",
+                    {"state": state},
+                    counts["frozen"].get(state, 0),
+                )
+            )
+            oldest = counts["oldest"].get(state)
+            # 没有该状态的凭据时 age 记 0（= 没有东西在等），而不是省略序列：
+            # 省略会让「最老待复核超过 N 秒」这类告警永远不触发。
+            age = max(0.0, now - oldest) if oldest else 0.0
+            samples.append(
+                (
+                    "drama_charge_oldest_age_seconds",
+                    "age of the oldest charge in this state",
+                    {"state": state},
+                    round(age, 1),
+                )
+            )
+        for state in TASK_STATES:
+            samples.append(
+                (
+                    "drama_tasks",
+                    "generation tasks by state",
+                    {"state": state},
+                    counts["tasks"].get(state, 0),
+                )
+            )
+        for key, number in self.metrics.items():
+            if key.startswith("error:"):
+                samples.append(
+                    (
+                        "drama_action_error_code_total",
+                        "actions rejected, by error code",
+                        {"code": key.removeprefix("error:")},
+                        number,
+                    )
+                )
+        samples.extend(
+            [
+                (
+                    "drama_actions_total",
+                    "actions executed by this process",
+                    {},
+                    self.metrics.get("actions"),
+                ),
+                (
+                    "drama_action_errors_total",
+                    "actions rejected by this process",
+                    {},
+                    self.metrics.get("action_errors"),
+                ),
+                (
+                    "drama_in_flight_reaped_total",
+                    "orphan in-flight charges returned to review",
+                    {},
+                    self._reaped_total,
+                ),
+                ("drama_pump_ticks_total", "background pump ticks", {}, self._pump_ticks),
+                (
+                    "drama_uptime_seconds",
+                    "seconds since this process started",
+                    {},
+                    round(now - self.metrics.started_at, 1),
+                ),
+            ]
+        )
+        return samples
+
     # 一个动作最多跑几趟「出网」。正常动作只调一次上游，留余量是为了万一
     # 某个动作按资产/镜头循环调用也要能跑完；真的超了就报错，不死循环。
     MAX_PROVIDER_ROUNDS = 8
 
     async def action(
+        self,
+        owner: str,
+        action_type: str,
+        args: list[Any],
+        project_id: str | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        """执行一个动作，并在这一层统一记录耗时、结果与日志上下文。
+
+        业务实现全部在 `_run_action`；这层只做三件事：把 request_id / owner /
+        action 绑进日志上下文（HTTP 层绑的 request_id 会一并带进来）、按结果
+        累加进程内计数器、输出一条带耗时的结构化日志。
+
+        为什么错误码也要计数：`pending_review` 与 `action_in_flight` 频繁出现，
+        说明上游在超时或用户在连点，光看余额看不出来。
+        """
+        started = time.monotonic()
+        outcome = "ok"
+        with obs.bound(owner=owner, action=action_type):
+            self.metrics.bump("actions")
+            try:
+                return await self._run_action(owner, action_type, args, project_id, request_id)
+            except AppError as exc:
+                outcome = exc.code
+                self.metrics.bump("action_errors")
+                self.metrics.bump(f"error:{exc.code}")
+                raise
+            except Exception:
+                outcome = "internal_error"
+                self.metrics.bump("action_errors")
+                self.metrics.bump("error:internal_error")
+                logger.exception("drama action crashed")
+                raise
+            finally:
+                # tick 是后台每 2 秒一次的内部推进，记 INFO 会把日志淹掉；
+                # 它对排障的价值在 pump 的聚合指标里，不在逐条日志里。
+                level = logging.DEBUG if action_type == "tick" else logging.INFO
+                logger.log(
+                    level,
+                    "drama action %s",
+                    outcome,
+                    extra={
+                        "outcome": outcome,
+                        "duration_ms": round((time.monotonic() - started) * 1000, 1),
+                        "project_id": project_id,
+                        "request_id": request_id,
+                    },
+                )
+
+    async def _run_action(
         self,
         owner: str,
         action_type: str,
@@ -1518,7 +1767,7 @@ class DramaService:
         credits = sum(
             int(t["amount"]) for t in ledger["tx"] if t["kind"] == "credit" and not t["seed"]
         )
-        expected = 980 + credits - cost
+        expected = SEED_POINTS + credits - cost
         actual = int(ledger["balance"]) + int(ledger["frozen"])
         if expected != actual:
             _fail("ledger_invariant", f"资金守恒被破坏：期望 {expected}，实际 {actual}", 409)
