@@ -216,7 +216,7 @@ comicdrama/
   compose.py        FFmpeg 成片合成；sample_media.py 示例素材
   obs.py            结构化日志 / request_id 上下文 / Prometheus 文本导出
   web/              前端页面（原生 JavaScript，无构建步骤）
-docs/              路线图与架构决策记录（ADR）
+docs/              路线图、架构决策记录（ADR）与[操作手册](docs/manual.html)
 tests/              Python 与前端测试
 ```
 

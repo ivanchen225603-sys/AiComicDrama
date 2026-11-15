@@ -209,7 +209,7 @@ comicdrama/
   compose.py        FFmpeg composition; sample_media.py sample media
   obs.py            Structured logs, request-id context, Prometheus text export
   web/              Frontend (vanilla JavaScript, no build step)
-docs/               Roadmap and architecture decision records (ADRs)
+docs/               Roadmap, architecture decision records (ADRs) and the [user manual](docs/manual.html)
 tests/              Python and frontend tests
 ```
 
