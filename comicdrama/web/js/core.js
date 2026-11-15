@@ -163,6 +163,14 @@ App.filmPlan = function(p){
   };
 };
 
+/* 演示工具是否可见：示例模式默认开，真实模式默认关（见 config.dev_tools）。
+   injectFault 会把正常任务打成「待复核」，真实付费下这是危险动作，
+   所以只留给教程，不放进日常界面。 */
+App.devTools = function(){
+  var cfg = App.DB && App.DB.server && App.DB.server.config;
+  return !!(cfg && cfg.dev_tools);
+};
+
 /* 服务端错误码 → 面向用户的提示。未登记的错误码沿用服务端原文。 */
 App.ERROR_TEXT = {
   insufficient_credits:"积分不足，请先充值",

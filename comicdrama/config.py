@@ -118,6 +118,9 @@ class Settings(BaseSettings):
     drama_in_flight_seconds: int = Field(1800, ge=60, le=86400)
     # 仅示例模式生效的一次性故障注入（逗号分隔动作名），用于演示「上游超时 -> 待复核」。
     drama_mock_fault: str = ""
+    # 演示工具开关：`injectFault`（把任务打成 held）只用于演示「上游超时 -> 待复核」，
+    # 真实付费下它是**危险动作**（会把正常任务推进人工复核）。默认示例模式开、真实模式关。
+    drama_dev_tools: bool = False
 
     @field_validator("drama_audit_reject_action", mode="before")
     @classmethod

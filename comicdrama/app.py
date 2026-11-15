@@ -121,6 +121,7 @@ def _build_service(settings: Settings, admins: frozenset[str]) -> DramaService:
         # 转成待复核（用户的生成明明成功了，却看到 409）。真实出网的上限就是
         # 媒体超时（最长 3600s），所以取两者较大值而不是相信配置里的小数字。
         in_flight_seconds=max(settings.drama_in_flight_seconds, settings.drama_media_timeout * 2),
+        dev_tools=settings.drama_dev_tools,
     )
     if settings.drama_provider == "mock" and settings.drama_mock_fault:
         drama.set_provider(MockDramaProvider(faults=settings.drama_mock_fault))

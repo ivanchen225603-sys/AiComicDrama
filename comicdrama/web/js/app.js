@@ -721,7 +721,10 @@
     catch(e){ A.nav("generate"); A.toast(e.message); }
     return false;
   };
-  A.ACTIONS["inject-fault"] = function(){ modalFault(); return false; };
+  A.ACTIONS["inject-fault"] = function(){
+    if(!A.devTools()){ A.toast("演示工具未开启"); return false; }
+    modalFault(); return false;
+  };
   A.ACTIONS["inject-fault-task"] = function(el,d){ A.act.injectFault(d.id); };
   A.ACTIONS["release-held"] = function(el,d){ modalRelease(d.id); return false; };
   /* 重试：failed 是「上游明确拒绝、未执行」，重试只是重新预占、没有二次上游费用；
