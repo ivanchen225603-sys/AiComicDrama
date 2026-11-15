@@ -325,3 +325,38 @@ def test_render_film_bypasses_passthrough_when_reencode_is_needed(tmp_path: Path
     assert burned != clip.read_bytes()
     assert "subtitle" not in _codec_types(burned_path)
     assert _frame_luma(burned_path)["YMAX"] >= 200
+
+
+def test_concat_listing_uses_absolute_paths(tmp_path, monkeypatch):
+    """concat 列表必须写绝对路径。
+
+    真实整集踩到过：数据目录是相对路径 `.runtime/...` 时，列表里的相对条目会被
+    concat 解复用器按「列表文件所在目录」解析成 `<临时目录>/.runtime/...`，
+    ffmpeg 报 `Impossible to open`，16 次生成全部白等。测试里用 pytest 的绝对
+    tmp_path 一直没暴露，所以这里专门用相对路径断言。
+    """
+    import comicdrama.compose as compose_mod
+    from comicdrama.compose import FilmPlan
+
+    monkeypatch.chdir(tmp_path)
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"0" * 16)
+    relative = Path("clip.mp4")  # 相对当前目录
+
+    captured: dict[str, str] = {}
+
+    def fake_run(args):
+        if "concat" in args:
+            listing = Path(args[args.index("-i") + 1])
+            captured["content"] = listing.read_text(encoding="utf-8")
+        # 后续步骤会读产出的文件：把假输出写到最后那个路径上。
+        Path(args[-1]).write_bytes(b"out")
+        return b"out"
+
+    monkeypatch.setattr(compose_mod, "_run", fake_run)
+    plan = FilmPlan(clips=[relative], total_seconds=2.0)
+    compose_mod.render_film(plan, ffmpeg="ffmpeg")
+
+    content = captured["content"]
+    assert str(clip.resolve().as_posix()) in content.replace("\\", "/")
+    assert "file 'clip.mp4'" not in content, "相对路径会让 ffmpeg 按列表目录解析"

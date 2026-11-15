@@ -1014,3 +1014,43 @@ test('画面生成页：有失败任务时给出「重试全部失败」', () =>
   assert.match(html, /data-act="retry-failed"/);
   assert.match(html, /重试全部失败（2）/);
 });
+
+test('一键成片执行器：按「锁定 → 关键帧 → 等 → 视频 → 等 → 合成」的顺序调用服务端', async () => {
+  const app = harness();
+  const p = app.project();
+  // 两镜：一镜草稿、一镜已锁定但都没图 → 先锁定，再出关键帧，再出视频
+  p.shots = p.shots.slice(0, 2);
+  p.shots[0].state = 'draft';
+  p.shots[1].state = 'locked';
+  p.shots.forEach(s => { s.imageUrl = ''; s.videoUrl = ''; });
+  app.DB.activeProjectId = p.id;
+  app.DB.tasks = [];
+
+  const calls = [];
+  app.remoteMode = () => true;
+  app.applyState = () => {};
+  app.render = () => {};
+  app.toast = () => {};
+  app.flattenResult = r => r;
+  app.timeoutFor = () => 1000;
+  app.refreshState = () => Promise.resolve();
+  app.remote = {
+    action: (name, args) => {
+      calls.push(name);
+      if (name === 'submitTasks') {
+        // 服务端受理后出现两条排队任务；下一轮 refreshState 前收口
+        app.DB.tasks = [
+          {id: 'T1', projectId: p.id, shotId: p.shots[0].id, state: 'queued'},
+          {id: 'T2', projectId: p.id, shotId: p.shots[1].id, state: 'queued'},
+        ];
+        setTimeout(() => { app.DB.tasks = []; }, 10);
+      }
+      return Promise.resolve({state: {}, result: null});
+    },
+  };
+
+  await app.runOneClickFilm();
+  assert.equal(calls.join(','),
+    'toggleShotLock,submitTasks,submitVideoTasks,preview-film',
+    '顺序与「锁定 → 关键帧 → 视频 → 合成」不一致');
+});
