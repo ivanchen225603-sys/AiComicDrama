@@ -54,6 +54,34 @@ def use_byok(svc: DramaService, monkeypatch: pytest.MonkeyPatch) -> MockDramaPro
 # ---------------- 上游能拉到的公网地址 ----------------
 
 
+def test_public_url_carries_the_real_extension(tmp_path: Path):
+    """上游按**地址后缀**校验首帧格式。
+
+    实测上游原话（code=100050）：`startFrame must be jpg, jpeg, or png format`——
+    当时 Content-Type 已经是 image/png，唯一的问题就是地址没有 `.png`。
+    """
+    store = DramaMediaStore(tmp_path / "media_ext")
+    saved = store.store("alice", "image", b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+    asset_id = saved["url"].rsplit("/", 1)[-1]
+
+    url = store.public_url("https://demo.example.com", "alice", asset_id)
+    assert url.endswith(".png"), url
+    token = url.rsplit("/", 1)[-1]
+    assert store.resolve_public(token).read_bytes().startswith(b"\x89PNG")
+
+    # 后缀不参与签名：换一个不认识的扩展名取不到文件（签名错 → 404）
+    with pytest.raises(AppError):
+        store.resolve_public(token[: -len(".png")] + ".exe")
+
+
+def test_public_url_does_not_invent_a_suffix_when_the_file_is_gone(tmp_path: Path):
+    """素材文件不在时不要猜后缀：让上游报「不可访问」，别把它引到「格式不对」。"""
+    store = DramaMediaStore(tmp_path / "media_missing")
+    url = store.public_url("https://demo.example.com", "alice", "0123456789abcdef")
+    assert url.startswith("https://demo.example.com/api/v1/drama/public/")
+    assert not url.endswith((".png", ".jpg", ".jpeg", ".mp4"))
+
+
 def test_public_token_resolves_only_the_signed_file(tmp_path: Path):
     store = DramaMediaStore(tmp_path / "media")
     saved = store.store("alice", "image", b"\x89PNG\r\n\x1a\n" + b"0" * 64)

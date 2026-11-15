@@ -570,8 +570,8 @@ class RemoteDramaProvider:
                 503,
             )
         if owner and len(asset_id) == 16 and all(ch in "0123456789abcdef" for ch in asset_id):
-            # 素材文件：签发免登录、带有效期的地址，上游才拉得到。
-            return f"{base}/api/v1/drama/public/{self.media_store.public_token(owner, asset_id)}"
+            # 素材文件：签发免登录、带有效期的地址（带扩展名，见 public_url 的说明）。
+            return self.media_store.public_url(base, owner, asset_id)
         return f"{base}/api/v1/drama/assets/{asset_id}"
 
     def _t2i_prompt(self, prompt: str, settings: dict[str, Any]) -> str:
@@ -1018,9 +1018,7 @@ class RemoteDramaProvider:
                 "COMIC_DRAMA_PUBLIC_BASE_URL must be https, otherwise upstream cannot fetch it",
                 503,
             )
-        first_frame_url = (
-            f"{base}/api/v1/drama/public/{self.media_store.public_token(owner, asset_id)}"
-        )
+        first_frame_url = self.media_store.public_url(base, owner, asset_id)
         # 上游的 duration 是离散枚举（5 / 10 秒），不是任意整数，且要字符串。
         # 分镜默认 `dur` 是 3 秒 —— 原样发 "3" 会被判参数非法（100050），
         # 所以向上取到最近的可选档：<=5 走 5 秒，超过走 10 秒。
