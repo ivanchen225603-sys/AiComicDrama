@@ -24,6 +24,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -54,6 +55,8 @@ from ..liblib.rate_limiter import RateLimiter
 from ..media_store import DramaMediaStore
 from ..sample_media import dimensions, prompt_with_settings
 from .base import result
+
+logger = logging.getLogger(__name__)
 
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _SHOT_DEFAULTS: dict[str, Any] = {
@@ -220,9 +223,10 @@ class RemoteDramaConfig:
     i2v_model: str = "kling-v2-5-turbo"
     i2v_mode: str = "pro"  # v2-5 / v2-6 的 mode 必须是 pro
     i2v_sound: str = "off"  # 原生音效只有 v2-6 及以上支持
-    # 官方通道只接受公网可访问的首帧图 URL：传本地路径或相对地址会返回
-    # 100030「图片地址无法访问」。开放平台实测没有图片上传接口，
-    # 所以由部署方给出对外基址，我们把 /api/v1/drama/assets/<id> 拼上去。
+    # 官方通道只接受公网可访问的图片 URL：传本地路径或相对地址会返回
+    # 100030「图片地址无法访问」。**优先用上游的文件上传接口**（见 liblib.client.upload），
+    # 上传后的 postUrl/key 就是稳定地址，不依赖部署方有没有公网入口。
+    # public_base_url 现在是**退回方案**：没有凭据 / 上传失败时才用自建公网地址。
     public_base_url: str = ""
     media_timeout: float = 900.0
     poll_seconds: float = 2.0
@@ -643,7 +647,11 @@ class RemoteDramaProvider:
                 400,
             )
         # 不切片：顺序就是用户引用顺序，重排或截断都会让「出图内容」和用户理解不一致。
-        reference_images = [self._public_url(asset_id, owner) for asset_id in reference_asset_ids]
+        # 参考图与首帧同一条策略：优先上传到上游 OSS，失败才退回自建公网地址。
+        # 这样「角色一致性」不再依赖部署方有没有公网入口。
+        reference_images = [
+            self._first_frame_url(owner, asset_id)[0] for asset_id in reference_asset_ids
+        ]
 
         extra: dict[str, Any] = {
             "model": self.cfg.t2i_official_model,
@@ -1057,6 +1065,60 @@ class RemoteDramaProvider:
             saved = self.media_store.store(owner, "image", target.read_bytes())
             return str(saved["asset_id"]), f"scaled:{source.name}->{saved['asset_id']}"
 
+    def _first_frame_url(self, owner: str, asset_id: str) -> tuple[str, str]:
+        """首帧 -> (上游能访问的地址, 来源)。优先上传到上游 OSS，失败再退回自建公网入口。
+
+        为什么优先上传：上传拿到的地址在上游自己的存储里，不依赖部署方有没有公网入口，
+        也不受执行侧网络策略影响。实测自建隧道会让任务在**执行阶段**失败、
+        只回一句 `[-1]执行异常` 且不扣费，从应用侧无法归因；而上传没有这个变量。
+        没有凭据（测试 / 未配置）时直接走退回路径，不发任何网络请求。
+        """
+        try:
+            data = self.media_store.resolve(owner, asset_id).read_bytes()
+        except AppError:
+            # 文件不在（素材被清理 / 调用方给的是脚手架 id）：不在这里失败，
+            # 交给退回路径——它会拼出没有后缀的地址，让上游报「不可访问」。
+            data = b""
+        if data and self._libtv_credentials():
+            try:
+                uploader = LibTVMediaProvider(
+                    base_url=self.cfg.libtv_base_url,
+                    access_key_env=self.cfg.access_key_env,
+                    secret_key_env=self.cfg.secret_key_env,
+                    template_uuid=self.cfg.i2v_official_template_uuid or "upload",
+                    prompt_mode="plain",
+                    submit_path="/api/generate/video/kling/img2video",
+                    status_path="/api/generate/status",
+                    rate_limiter=self._limiter,
+                    credentials=self._libtv_credentials(),
+                )
+                return asyncio.run(uploader.upload("first_frame.png", data)), "uploaded"
+            except (ProviderError, OSError) as exc:
+                logger.warning(
+                    "first frame upload failed, falling back to public url: %s", str(exc)[:200]
+                )
+        base = self.cfg.public_base_url.strip().rstrip("/")
+        if not base:
+            raise AppError(
+                "drama_config",
+                "official image-to-video needs either the upstream file upload API "
+                "(credentials required) or COMIC_DRAMA_PUBLIC_BASE_URL: Liblib only accepts "
+                "a publicly reachable first-frame URL (a local path returns 100030)",
+                503,
+            )
+        if not base.startswith("https://"):
+            raise AppError(
+                "drama_config",
+                "COMIC_DRAMA_PUBLIC_BASE_URL must be https, otherwise upstream cannot fetch it",
+                503,
+            )
+        is_media = owner and len(asset_id) == 16 and all(c in "0123456789abcdef" for c in asset_id)
+        if not is_media:
+            # 不是本机素材 id（例如恢复的旧引用）：退回需要登录的素材路由，
+            # 而不是给一个签不出来的 token 把生成整体打成 400。
+            return f"{base}/api/v1/drama/assets/{asset_id}", "public_url"
+        return self.media_store.public_url(base, owner, asset_id), "public_url"
+
     def _image_to_video_official(
         self,
         shot: dict[str, Any],
@@ -1079,23 +1141,9 @@ class RemoteDramaProvider:
                 "but none is attached to this shot",
                 503,
             )
-        base = self.cfg.public_base_url.strip().rstrip("/")
-        if not base:
-            raise AppError(
-                "drama_config",
-                "official image-to-video needs COMIC_DRAMA_PUBLIC_BASE_URL: "
-                "Liblib only accepts a publicly reachable first-frame URL "
-                "(a local path returns 100030)",
-                503,
-            )
-        if not base.startswith("https://"):
-            raise AppError(
-                "drama_config",
-                "COMIC_DRAMA_PUBLIC_BASE_URL must be https, otherwise upstream cannot fetch it",
-                503,
-            )
         asset_id, frame_how = self._publishable_first_frame(owner, asset_id)
-        first_frame_url = self.media_store.public_url(base, owner, asset_id)
+        first_frame_url, frame_source = self._first_frame_url(owner, asset_id)
+        frame_how = f"{frame_how}|{frame_source}"
         # 上游的 duration 是离散枚举（5 / 10 秒），不是任意整数，且要字符串。
         # 分镜默认 `dur` 是 3 秒 —— 原样发 "3" 会被判参数非法（100050），
         # 所以向上取到最近的可选档：<=5 走 5 秒，超过走 10 秒。
