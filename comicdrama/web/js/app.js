@@ -264,7 +264,11 @@
       }});
   }
   function modalRelease(taskId){
-    A.openModal({title:"释放任务",
+    /* 谁能把任务打成 held（注入故障 / 上游超时都会），谁就能把它解开：
+       服务端不再要求管理员。代价是自己判断「上游是否执行过」，所以原因必填。 */
+    A.openModal({title:"释放任务（确认上游未执行）",
+      note:"释放会把这条任务的预占积分全额退回余额。只有确认上游**没有**执行过才应该释放；"
+        + "如果上游其实已经出片，释放等于让平台白付一次上游费用。原因会写进流水备查。",
       body:A.fTextarea("原因", "reason", "", 3),
       submitLabel:"确认释放",
       onSubmit:function(f){ A.act.releaseHeld(taskId, f.reason); A.toast("已释放，冻结积分已退还"); }});
@@ -273,13 +277,13 @@
     var list = inFlight().filter(function(t){return !t.settled;});
     if(!list.length) throw new Error("没有仍持有预占的在途任务；请先提交镜头生成");
     A.openModal({title:"注入提交故障",
-      note:"两种上游故障：响应丢失转 held（禁止自动重提，需管理员带原因释放）；"
+      note:"两种上游故障：响应丢失转 held（禁止自动重提，由**你自己**带原因释放）；"
         + "明确拒绝转 failed（任务未执行，预占自动退还，可用同一 task_id 重试）。",
       body:A.fSelect("选择任务", "taskId", list.map(function(t){
         return {value:t.id, label:t.id.slice(-10)+" · "+projectShotLabel(t)};
       }), list[0].id)
         + A.fSelect("故障类型", "kind", [
-            {value:"lost", label:"响应丢失 → held（需管理员释放）"},
+            {value:"lost", label:"响应丢失 → held（需自己确认后释放）"},
             {value:"reject", label:"明确拒绝 → failed（自动退还，可重试）"}
           ], "lost"),
       submitLabel:"注入故障",
@@ -287,7 +291,7 @@
         A.act.injectFault(f.taskId, f.kind);
         A.toast(f.kind === "reject"
           ? "任务已转 failed，预占已退还，可点「重试同一任务」"
-          : "任务已转 held，请到管理后台释放");
+          : "任务已转 held，请到任务页点「释放」并填写原因");
       }});
   }
 
@@ -1138,8 +1142,9 @@
     A.toast("开始下载");
   };
 
-  /* 复核「上游结果未知」的凭据。只有管理员能点（服务端也会 403，双保险）。
-     这不是「重试」：它决定那笔冻结的钱算花了还是退回，必须由人看一眼上游账单。 */
+  /* 复核「上游结果未知」的凭据。结论由**钱的主人**给（服务端不再要求管理员）：
+     这笔冻结是算花了还是退回，只有当事人知道上游到底跑没跑。
+     这不是「重试」：它决定那笔钱算不算花掉，所以必须二次确认。 */
   A.ACTIONS["resolve-charge"] = function(el, d){
     var outcome = d.outcome === "failed" ? "failed" : "succeeded";
     var text = outcome === "failed"

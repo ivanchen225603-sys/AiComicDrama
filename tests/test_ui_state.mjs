@@ -805,3 +805,46 @@ test('模型设置页有配音卡片，配置后只显示打码密钥', () => {
   assert.match(html, /data-scope="tts"/);
   assert.match(html, /配音服务/);
 });
+
+test('删除守卫：上游可能已在执行的镜头 / 资产 / 项目都拦得住，并给出人话原因', () => {
+  const app = harness();
+  const p = app.project();
+  const shot = p.shots[0];
+  const asset = p.assets.characters[0];
+  app.DB.charges = [
+    {id: 'CH-1', state: 'in_flight', projectId: p.id, target: 'shot:' + shot.id, cap: 360},
+    {id: 'CH-2', state: 'pending_review', projectId: p.id, target: 'asset:' + asset.id, cap: 360},
+  ];
+  app.DB.tasks = [{id: 'T-9', state: 'held', projectId: p.id, shotId: p.shots[1].id}];
+  assert.match(app.blockingWork('shot', shot.id), /CH-1/);
+  assert.match(app.blockingWork('asset', asset.id), /CH-2/);
+  assert.match(app.blockingWork('shot', p.shots[1].id), /T-9/, 'held 任务同样挡删除');
+  assert.equal(app.blockingWork('shot', p.shots[2].id), null, '没有在途工作的镜头不该被拦');
+  assert.match(app.blockingProject(p.id), /CH-1/);
+  // 已收口的凭据不再拦：守卫不能变成「永远删不掉」。
+  app.DB.charges = [{id: 'CH-1', state: 'settled', projectId: p.id, target: 'shot:' + shot.id}];
+  assert.equal(app.blockingWork('shot', shot.id), null);
+});
+
+test('删除守卫真的挡住了本地删除动作，避免先乐观删掉再被 409 回滚', () => {
+  const app = harness();
+  const p = app.project();
+  const shot = p.shots[0];
+  app.DB.charges = [{id: 'CH-1', state: 'in_flight', projectId: p.id,
+    target: 'shot:' + shot.id, cap: 360}];
+  assert.throws(() => app.act.deleteShot(shot.id), /CH-1/);
+  assert.ok(app.project().shots.some(s => s.id === shot.id), '被拦下时镜头必须还在');
+});
+
+test('积分页：待复核凭据直接给出「退回 / 结算」两个本人可用的出口', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.charges = [{id: 'CH-9', state: 'pending_review', projectId: p.id,
+    action: 'image-to-video', cap: 360, price: 300, cost: 0, day: '11-15',
+    target: 'shot:' + p.shots[0].id, upstreamTaskId: null}];
+  const html = app.pages.credits(p);
+  assert.match(html, /data-act="resolve-charge" data-id="CH-9" data-outcome="failed"/);
+  assert.match(html, /data-act="resolve-charge" data-id="CH-9" data-outcome="succeeded"/);
+  assert.match(html, /未执行，退回/);
+  assert.equal(unbalanced(html), '');
+});

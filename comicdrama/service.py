@@ -298,6 +298,29 @@ def _fail(code: str, message: str, status: int = 400) -> NoReturn:
 # 否则 assets[typ] 会 KeyError 抛 500。
 ASSET_TYPES: tuple[str, ...] = ("characters", "scenes", "props")
 
+# 「上游可能已经拿到请求」的状态。这些东西未收口之前，它们锁定的对象**不允许删除**：
+# 删掉之后产物没有落点、钱却可能已经在上游花掉，是典型的资金错位
+# （见 docs/ROADMAP.md 的「已核实未修」两条）。
+#
+# 刻意**不含** `queued`：排队中的任务还没出网，删掉它只是把预占退回余额，
+# 不会产生任何上游费用，所以保持原来「删项目自动释放预占」的行为。
+# `running` 是历史版本的在途标记，老库里可能还有；按最保守的一侧处理
+# （`cancelTask` 能取消它，所以用户仍有出口）。
+UNSETTLED_TASK_STATES: tuple[str, ...] = ("running", "in_flight", "held")
+UNSETTLED_CHARGE_STATES: tuple[str, ...] = ("in_flight", "pending_review")
+
+# 这些状态的任务**真的还占着 frozen**。`failed` / `released` / `cancelled` 都已退过
+# 款，只是 `reserve` 字段还留着给人看；批量退款若只判「未结算 + reserve>0」，
+# 会把这些任务再退一次 —— 实测「先 releaseHeld 再删项目」守恒变成 1016 ≠ 980。
+RESERVE_HOLDING_STATES: tuple[str, ...] = (
+    "queued",
+    "running",
+    "in_flight",
+    "held",
+    "draft",
+    "quoted",
+)
+
 
 def _as_int(value: Any, field: str, minimum: int | None = None) -> int:
     """把请求体里的值转成整数，失败时抛可读的 400 而不是 500。"""
@@ -1710,6 +1733,38 @@ class DramaService:
         if name in ("generateAssetCandidates", "asset-candidates"):
             return f"asset:{at(1)}" if at(1) else ""
         return ""
+
+    @staticmethod
+    def _blocking_work(
+        state: dict[str, Any], *, target: str = "", project_id: str = ""
+    ) -> str | None:
+        """该目标（或整个项目）上有没有「上游可能已经在执行」的工作。
+
+        返回一句能直接给用户看的原因；没有则 None。删除类动作在动手前必须问它：
+        上游已经拿到请求的对象一旦被删，产物就没有落点写回，而钱已经在上游花掉。
+        这是「镜头被删 → 续跑 404 → 退款 → 上游白干」那条资金错位的**根因**，
+        堵在这里比事后补救便宜得多。
+
+        两个过滤条件是有意的：
+        - 只看 `in_flight` / `pending_review` 凭据与 `running` / `in_flight` /
+          `held` 任务：`queued` 还没出网，删它只是退预占，不算错位；
+        - `target` 与 `project_id` 二选一：按镜头删就查目标，按项目删就查项目。
+        """
+        for charge in state.get("charges", []):
+            if charge.get("state") not in UNSETTLED_CHARGE_STATES:
+                continue
+            if (project_id and charge.get("projectId") == project_id) or (
+                target and str(charge.get("target") or "") == target
+            ):
+                return f"凭据 {charge.get('id')} 停在「{charge.get('state')}」"
+        for task in state.get("tasks", []):
+            if task.get("state") not in UNSETTLED_TASK_STATES:
+                continue
+            if (project_id and task.get("projectId") == project_id) or (
+                target and f"shot:{task.get('shotId')}" == target
+            ):
+                return f"任务 {task.get('id')} 停在「{task.get('state')}」"
+        return None
 
     @staticmethod
     def _remember(proj: dict[str, Any], action: str, item: dict[str, Any]) -> None:
@@ -3144,6 +3199,17 @@ class DramaService:
             if len(s["projects"]) <= 1:
                 _fail("last_project", "至少保留一个项目")
             gone = str(arg(0))
+            # 排队中的任务可以随项目一起退预占（还没出网，没有上游费用）；
+            # 但**已经在出网 / 结果未知**的任务与凭据不行：删掉项目等于把
+            # 「上游可能已执行」这笔账的落点抹掉。请先在任务页收口。
+            blocked = self._blocking_work(s, project_id=gone)
+            if blocked:
+                _fail(
+                    "project_busy",
+                    f"该项目有未收口的工作（{blocked}），现在删除会丢掉已付费的产物。"
+                    "请先在任务页取消 / 释放该任务，或到积分页确认那笔待复核凭据。",
+                    409,
+                )
             survivors = [t for t in s["tasks"] if t["projectId"] != gone]
             # 分两种处理，少一种都会破坏守恒：
             # 1) 已结算任务的 cost 随行一起消失 -> 累计进 retiredCost，守恒基数才不变；
@@ -3155,7 +3221,9 @@ class DramaService:
                     continue
                 if task["settled"]:
                     retired += int(task["cost"])
-                else:
+                elif task["state"] in RESERVE_HOLDING_STATES:
+                    # 只退「还占着冻结」的任务：已释放 / 已失败 / 已取消的任务
+                    # 早就退过款了，reserve 只是展示字段，再退一次就是凭空造钱。
                     reserve = int(task.get("reserve") or 0)
                     if reserve > 0:
                         ledger["frozen"] = max(0, int(ledger["frozen"]) - reserve)
@@ -3358,6 +3426,15 @@ class DramaService:
             item = next((x for x in items if x["id"] == aid), _MISSING)
             if item is None:
                 return None
+            # 与 deleteShot 同一条不变式：候选锚点图还在出，资产就不能消失。
+            blocked = self._blocking_work(s, target=f"asset:{aid}")
+            if blocked:
+                _fail(
+                    "target_busy",
+                    f"该资产上游可能正在执行（{blocked}），现在删除会丢掉已付费的候选图。"
+                    "请等这次生成结束再删。",
+                    409,
+                )
             label = "@角色" if typ == "characters" else ("@场景" if typ == "scenes" else "@道具")
             used = sum(
                 1 for sh in need_project()["shots"] if f"{label}:{item['name']}" in sh["refs"]
@@ -3469,6 +3546,16 @@ class DramaService:
             return None
         if name == "deleteShot":
             proj = need_project()
+            # 上游可能已经拿到这个镜头的生成请求：删掉就没地方写回产物，
+            # 而钱已经花了。等它结束、或在任务页取消/释放该任务后再删。
+            blocked = self._blocking_work(s, target=f"shot:{arg(0)}")
+            if blocked:
+                _fail(
+                    "target_busy",
+                    f"该镜头上游可能正在执行（{blocked}），现在删除会丢掉已付费的产物。"
+                    "请等这次生成结束，或先在任务页取消 / 释放该任务。",
+                    409,
+                )
             proj["shots"] = [x for x in proj["shots"] if x["id"] != arg(0)]
             proj["timeline"]["order"] = [x["id"] for x in proj["shots"]]
             proj["frames"].pop(arg(0), None)
@@ -3497,6 +3584,16 @@ class DramaService:
             proj = need_project()
             drafts = [x for x in proj["shots"] if x["state"] != "locked"]
             kept = [x for x in proj["shots"] if x["state"] == "locked"]
+            # 未锁定镜头会被整批替换。已有素材丢失已经靠 discardGenerated 显式确认；
+            # 但「还在出网」的镜头连确认都不该给出口——替换掉就是钱花了、产物没了。
+            busy_shots = [d for d in drafts if self._blocking_work(s, target=f"shot:{d['id']}")]
+            if busy_shots:
+                _fail(
+                    "target_busy",
+                    f"有 {len(busy_shots)} 个镜头仍在生成中（上游可能已执行），"
+                    "换一版分镜会丢掉它们的产物。请等生成结束，或先在任务页取消 / 释放。",
+                    409,
+                )
             # 未锁定镜头会被整批替换，它们已生成的关键帧 / 视频随之丢失，而那是花过
             # 积分的（实测：4 个各 30 积分的视频被无提示丢弃）。必须由调用方
             # 显式确认；检查放在调 Provider 之前，拒绝时预占原样退回、不产生扣费。
@@ -3847,7 +3944,12 @@ class DramaService:
             )
             return None
         if name == "releaseHeld":
-            self._require_admin(c["owner"], "releaseHeld")
+            # **不做管理员闸门**：谁能把任务打成 held（`injectFault` 对所有账号开放、
+            # 上游超时也会自动打），谁就必须能把它解开。原来的闸门并没有提供
+            # 「管理员替别人解冻」的能力——动作只操作调用者自己的 state，管理员也
+            # 只改自己的数据，于是非管理员账号的冻结额**没有任何出口**，只能重启。
+            # 代价是用户自己判断「上游是否执行过」，所以必须带原因，且写进流水，
+            # 事后可由对账报表追。若接真实支付，这里要回到人工复核（见 ROADMAP）。
             reason = str(arg(1) or "").strip()
             if not reason:
                 _fail("reason_required", "释放必须填写原因")
@@ -3855,7 +3957,7 @@ class DramaService:
             if task is None or task["state"] != "held":
                 _fail("not_held", "只有 held 任务可以释放", 409)
             task["state"] = "released"
-            task["note"] = "管理员确认不重提 / 原因：" + reason
+            task["note"] = "确认不重提 / 原因：" + reason
             reserve = int(task.get("reserve") or 0)
             if reserve > 0:
                 ledger["frozen"] = max(0, ledger["frozen"] - reserve)
@@ -3865,7 +3967,7 @@ class DramaService:
                 "release",
                 f"held 释放 · {task['id'][-6:]}",
                 reserve,
-                "管理员带原因释放 / " + reason,
+                "本人确认上游未执行、带原因释放 / " + reason,
                 projectId=task["projectId"],
                 taskId=task["id"],
             )
@@ -4139,7 +4241,10 @@ class DramaService:
         if name == "resolveCharge":
             # 待复核凭据的**兜底出口**。自动结算与这里共用 _settle_pending_charge，
             # 且结算后 state 不再是 pending_review，因此不可能重复入账。
-            self._require_admin(c["owner"], "resolveCharge")
+            #
+            # 与 `releaseHeld` 同理不做管理员闸门：凭据属于调用者自己，管理员本来
+            # 也够不到别人的凭据，闸门只会让这笔冻结永久无解。用户自己确认上游
+            # 是否执行，结论与原因都写进流水与凭据备注，可由对账报表复核。
             charge = next((x for x in s.get("charges", []) if x["id"] == arg(0)), _MISSING)
             if charge is None:
                 _fail("charge_missing", "凭据不存在", 404)

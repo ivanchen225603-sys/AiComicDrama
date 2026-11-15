@@ -85,6 +85,8 @@ All images and audio in the screenshots are local sample media; every frame is l
 | Sample media only when no key is set, labelled in the frame | Silently fall back to samples when a real call fails | A silent fallback hides real failures and charges for fake results, so a configured key that fails returns an error |
 | No platform credits when users bring their own keys | Charge platform prices regardless | The cost already lands on the user's own provider account; charging credits too would bill twice |
 | One lock per account, provider call outside it | One global lock | A global lock serialises every user's every action; with per-account locks a 2-second provider call never blocks someone else saving a script |
+| Objects the provider is already working on cannot be deleted (409) | Allow deletion and refund on resume | Deleting the target leaves the product nowhere to land while the money is already spent upstream. Blocking at the delete step is cheaper than repairing afterwards, and the user sees "wait for the run" instead of "it succeeded but the clip is gone". Queued work (never sent) does not block, so deleting a project still refunds its reservation |
+| The owner settles their own frozen credits | Only admins may release or resolve | Actions only touch the caller's own state, so an admin could never reach someone else's charge; the allowlist only meant a non-admin's frozen credits had no exit at all. The rule is now "whoever can put it into that state can take it out", with a recorded reason — and both must return to human review if real payments are ever added |
 
 **Considered and deliberately not built** (no real need, only added complexity):
 
@@ -142,7 +144,7 @@ Reaping orphaned in-flight charges belongs to the same layer: `reap_stale_in_fli
 
 ## Tests and quality
 
-- **31 Python test files (548 tests) + 1 frontend test file (33 tests)**, about 12,500 lines of test code, about 92% coverage.
+- **32 Python test files (556 tests) + 1 frontend test file (36 tests)**, about 12,500 lines of test code, about 92% coverage.
 - **Offline and deterministic**: providers are replaced by local fake servers (including real HTTP signature checks); sample media is byte-identical for the same input.
 - **Static assertions against drift**: e.g. every online action declared by the frontend must have a server branch, frontend and backend price tables must match, `pricing.py` must not import other business modules, and the moderation module must not import a network client.
 - **Regression tests**: every money-related bug that was fixed (rerolls bypassing budgets, double charges after timeouts, conservation failing after project deletion, ...) has a counter-example test.

@@ -507,6 +507,56 @@ App.busyTargets = function(pid, kind){
 App.isBusy = function(pid, kind, id){
   return App.busyTargets(pid, kind).indexOf(kind + ":" + id) >= 0;
 };
+/* 删除守卫：上游可能已经在执行的对象不能删。
+   判据与服务端 `service._blocking_work` 完全一致，这里只负责提前给一句人话：
+   in_flight / pending_review 的凭据，running / in_flight / held 的任务。
+   本地先拦一次有两个作用：离线态同样正确；在线态也避免「先乐观删掉、
+   再被 409 回滚」那次闪动与假成功提示。 */
+App.blockingWork = function(kind, id){
+  var target = kind + ":" + id;
+  var charges = (App.DB && App.DB.charges) || [];
+  for(var i=0;i<charges.length;i++){
+    var c = charges[i];
+    var pending = c.state === "in_flight" || c.state === "pending_review";
+    if(pending && String(c.target || "") === target){
+      return "该" + (kind === "shot" ? "镜头" : "资产") + "上游可能正在执行（凭据 " + c.id
+        + " 停在「" + c.state + "」），现在删除会丢掉已付费的产物。"
+        + "请等生成结束，或先在任务页取消 / 释放该任务。";
+    }
+  }
+  if(kind !== "shot") return null;
+  var tasks = (App.DB && App.DB.tasks) || [];
+  for(var j=0;j<tasks.length;j++){
+    var t = tasks[j];
+    var busy = t.state === "running" || t.state === "in_flight" || t.state === "held";
+    if(busy && String(t.shotId || "") === String(id)){
+      return "该镜头上游可能正在执行（任务 " + t.id + " 停在「" + t.state + "」），"
+        + "现在删除会丢掉已付费的产物。请等生成结束，或先在任务页取消 / 释放该任务。";
+    }
+  }
+  return null;
+};
+App.blockingProject = function(pid){
+  var charges = (App.DB && App.DB.charges) || [];
+  for(var i=0;i<charges.length;i++){
+    var c = charges[i];
+    var pending = c.state === "in_flight" || c.state === "pending_review";
+    if(pending && c.projectId === pid){
+      return "该项目有未收口的工作（凭据 " + c.id + " 停在「" + c.state + "」），"
+        + "现在删除会丢掉已付费的产物。请先到任务页或积分页处理它。";
+    }
+  }
+  var tasks = (App.DB && App.DB.tasks) || [];
+  for(var j=0;j<tasks.length;j++){
+    var t = tasks[j];
+    var busy = t.state === "running" || t.state === "in_flight" || t.state === "held";
+    if(busy && t.projectId === pid){
+      return "该项目有未收口的工作（任务 " + t.id + " 停在「" + t.state + "」），"
+        + "现在删除会丢掉已付费的产物。请先到任务页取消 / 释放该任务。";
+    }
+  }
+  return null;
+};
 /* 管理动作（改定价 / 导入 / 复核 / 加余额）在页面上必须按身份出现：
    非管理员看不到按钮，也点不动。 */
 App.isAdmin = function(){
