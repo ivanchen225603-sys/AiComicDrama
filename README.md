@@ -49,33 +49,30 @@ flowchart LR
 5. 出网在锁外进行；回来后重新进锁，按结果结算、退差或转人工复核。
 6. 产物（图片、视频、音频）立即转存到本机，成片由本机 FFmpeg 合成。
 
-## 快速开始
+## 快速开始（三步）
 
-```bash
-docker compose up -d --build        # 或见下方「本机运行」
+```sh
+# 1. 装（Python 3.11–3.13）
+python -m pip install -e .
+# 2. 跑
+python -m comicdrama          # 打开 http://127.0.0.1:8001
+# 3. 填密钥：左侧「模型设置」→ 填 Liblib 的 AccessKey / SecretKey → 点「检测连接」
 ```
 
-浏览器打开 <http://127.0.0.1:8001/>，注册账号后即可使用；不填密钥时所有生成都使用本机示例素材。
+填完密钥就能出图、出视频。**不需要改任何配置文件、不需要开隧道**——
+视频首帧会先上传到 Liblib 自己的对象存储（官方文件上传接口），所以没有公网入口也能跑。
 
-**本机运行**（Python 3.11–3.13；合成成片需要 FFmpeg）：
+只有一个本机依赖：**ffmpeg**（合成成片与首帧归一化用）。缺了不影响出图出视频，
+首页会明确提示「还差 1 项」并给出各平台安装命令：
 
-```bash
-python -m venv .venv
-. .venv/bin/activate          # Windows: .\.venv\Scripts\activate
-python -m pip install -r requirements.lock
-python -m pip install --no-deps .
-python -m comicdrama
+```sh
+winget install Gyan.FFmpeg      # Windows
+brew install ffmpeg             # macOS
+sudo apt install ffmpeg         # Debian / Ubuntu
 ```
 
-本机访问无需登录；接口文档在 <http://127.0.0.1:8001/docs>。
-
-| 项目总览 | 分镜 | 画面生成 |
-|---|---|---|
-| ![项目总览](screenshots/overview.png) | ![分镜](screenshots/storyboard.png) | ![画面生成](screenshots/generate.png) |
-| **剪辑** | **配音与字幕** | **模型设置** |
-| ![剪辑](screenshots/timeline.png) | ![配音与字幕](screenshots/audio.png) | ![模型设置](screenshots/models.png) |
-
-截图中的画面与配音都是未填写密钥时的本机示例素材，画面内标有「示例，非模型生成」。
+想先看效果不想填密钥？直接跑就是**示例模式**：本地模拟 Provider 出假图假视频，
+流程、积分、待复核全都能演示，但不会产生真实内容。
 
 ## 功能
 

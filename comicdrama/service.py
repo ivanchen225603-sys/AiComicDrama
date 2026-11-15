@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import math
+import shutil
 import sqlite3
 import time
 import uuid
@@ -932,6 +933,30 @@ class DramaService:
             return "env"
         return "saved" if self._deploy_public_base_url() else "missing"
 
+    def self_check(self, provider_name: str, owner: str = "local") -> dict[str, Any]:
+        """本机能力自检。只回答「能不能跑」，不判断「值不值得跑」。"""
+
+        def has(tool: str) -> bool:
+            try:
+                return shutil.which(tool) is not None
+            except (OSError, ValueError):
+                return False
+
+        ffmpeg = has((self.remote_template.ffmpeg if self.remote_template else "") or "ffmpeg")
+        view = self.credentials.view(owner)
+        scopes = {scope: bool(view[scope]["configured"]) for scope in BYOK_SCOPES}
+        return {
+            # ffmpeg / ffprobe 缺了不影响「出图、出视频」，但会让「首帧归一化」退化成原图、
+            # 「合成成片」直接失败——所以这两个必须单独报，并说清影响哪一步。
+            "ffmpeg": ffmpeg,
+            "ffprobe": has("ffprobe"),
+            "liblib_keys": scopes.get("liblib", False),
+            "llm_keys": scopes.get("llm", False),
+            "tts_keys": scopes.get("tts", False),
+            "provider": provider_name,
+            "ready": ffmpeg and (provider_name != "mock"),
+        }
+
     async def config(self, owner: str) -> dict[str, Any]:
         state = await self.state(owner)
         day = time.strftime("%Y-%m-%d", time.localtime())
@@ -966,6 +991,9 @@ class DramaService:
             "public_base_url_source": self.public_base_url_source(),
             "public_base_url_set": bool(self.effective_public_base_url()),
             "tts_configured": bool(template is not None and template.tts_url) or byok_scopes["tts"],
+            # 首次自检：别人填完密钥就想用，所以「缺什么、缺了会影响哪一步」必须在第一屏说清，
+            # 而不是等他在合成那一步才看到 ffmpeg 报错。只做本地探测，不发任何网络请求。
+            "self_check": self.self_check(provider.name, owner),
             # 演示工具：示例模式默认开（教程要演示「上游超时 -> 待复核」），
             # 真实模式默认关——把正常任务打进人工复核不该出现在日常界面里。
             "dev_tools": bool(self.dev_tools or provider.name == "mock"),
