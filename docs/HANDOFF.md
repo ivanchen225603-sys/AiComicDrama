@@ -92,3 +92,29 @@
 
 Liblib 的 AccessKey / SecretKey 已经出现在聊天记录里。**建议今晚就去控制台重置 SecretKey**，
 然后在页面「模型设置」里改一次（页面只保存打码视图，不会回显原值）。重置后旧密钥立即失效。
+
+---
+
+## 七、闭环（2026-11-16 凌晨补充）
+
+**视频跑通了。** 关键发现来自官方 API 文档的错误码表：
+
+> 100032 图片下载失败 → 「可考虑使用我们的**文件上传接口**」
+
+也就是说开放平台**有文件上传接口**（仓库里那句「没有图片上传接口」是过期的）。三步：
+
+1. POST /api/generate/upload/signature 拿 OSS 直传签名
+2. multipart/form-data POST 到 postUrl（ile 必须是最后一个表单域）
+3. 图片地址 = postUrl + / + key → 填进 generateParams.startFrame
+
+实现后（liblib.client.upload + providers.remote._first_frame_url，t2i 参考图共用）：
+
+`
+image-to-video: HTTP 200  耗时 194.4s
+上游扣费 250  余额 450 → 200
+任务 30f7350514204104bca8e27654046b2b
+产物 H.264 / 1080×1920 / 5.04s / 121 帧 / 4.4MB
+`
+
+**结论**：之前所有 [-1]执行异常 都是「执行侧拉不到自建隧道的首帧」。
+上传到上游自己的 OSS 后这个变量消失了——隧道不再是必需项，public_base_url 降级为退回方案。

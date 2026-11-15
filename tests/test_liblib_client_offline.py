@@ -342,3 +342,63 @@ async def test_poll_without_points_keeps_cost_unconfirmed(provider):
     assert polled.cost_micro is None
     assert polled.upstream_points is None
     assert polled.account_balance is None
+
+
+# ---------------------------------------------------------------- 文件上传
+def test_multipart_keeps_the_file_field_last():
+    """OSS 直传要求 `file` 必须是最后一个表单域，顺序错了上传会失败。"""
+    from comicdrama.liblib.client import LibTVMediaProvider as Client
+
+    body, content_type = Client._multipart(
+        {"key": "dir/a.png", "policy": "p"}, "a.png", b"PNGDATA", media_type="image/png"
+    )
+    assert content_type.startswith("multipart/form-data; boundary=")
+    assert body.index(b'name="key"') < body.index(b'name="file"')
+    assert body.rstrip().endswith(b"--")
+    assert b"PNGDATA" in body
+
+
+def test_upload_returns_post_url_and_key(monkeypatch):
+    """上传成功后，公网地址就是 postUrl/key——这是首帧真正要交给上游的东西。"""
+    import asyncio
+
+    from comicdrama.liblib.client import LibTVMediaProvider as Client
+
+    client = Client(
+        base_url="https://openapi.example.com",
+        access_key_env="AK",
+        secret_key_env="SK",
+        template_uuid="t",
+        prompt_node="",
+        prompt_mode="plain",
+        submit_path="/s",
+        status_path="/st",
+        credentials=("ak", "sk"),
+    )
+    signature = {
+        "code": 0,
+        "data": {
+            "key": "aliyun-cn-prod/a.png",
+            "policy": "p",
+            "postUrl": "https://oss.example.com/",
+            "xOssDate": "20250101T000000Z",
+            "xOssExpires": 3600,
+            "xOssSignature": "sig",
+            "xOssCredential": "cred",
+            "xOssSignatureVersion": "OSS4-HMAC-SHA256",
+        },
+    }
+    monkeypatch.setattr(client, "_post", lambda path, payload, creds: signature)
+    seen = {}
+
+    def fake_raw(url, body, content_type):
+        seen.update(url=url, body=body, content_type=content_type)
+        return 204
+
+    monkeypatch.setattr(client, "_post_raw", fake_raw)
+
+    url = asyncio.run(client.upload("first.png", b"\x89PNG\r\n\x1a\n" + b"0" * 32))
+    assert url == "https://oss.example.com/aliyun-cn-prod/a.png"
+    assert seen["url"] == "https://oss.example.com"  # postUrl 去掉尾部斜杠后再拼 key
+    for field in (b"x-oss-signature", b"x-oss-date", b"policy"):
+        assert field in seen["body"]

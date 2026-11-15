@@ -39,6 +39,7 @@ import urllib.request
 import uuid
 from typing import Any
 
+from .assets import image_extension
 from .base import BaseMediaProvider
 from .contracts import (
     AssetKind,
@@ -228,6 +229,102 @@ class LibTVMediaProvider(BaseMediaProvider):
             return {"_http_error": exc.code}
         except (urllib.error.URLError, TimeoutError, OSError):
             return {"_transport_error": True}
+
+    # ---------------------------------------------------------------- 文件上传
+    # 官方文档《LiblibAI-API文件上传》给出的三步：
+    #   1) POST /api/generate/upload/signature 拿 OSS 直传签名（ak 签名规则与其他接口一致）
+    #   2) multipart/form-data POST 到返回的 postUrl，**file 必须是最后一个表单域**
+    #   3) 公网地址 = postUrl + "/" + key，直接填进 generateParams.startFrame
+    #
+    # 为什么必须有它：图生视频的首帧要求「上游能访问的公网地址」。自己搭隧道不仅多一个
+    # 组件，还会被执行侧的网络策略挡住——实测预校验能拉到图、执行阶段却报
+    # `[-1]执行异常` 且不扣费，从应用侧完全无法归因。上传到上游自己的 OSS 则没有这个变量。
+
+    UPLOAD_SIGNATURE_PATH = "/api/generate/upload/signature"
+    # OSS 直传要求的表单字段，顺序固定（file 另算，且必须最后）。
+    _UPLOAD_FIELDS: tuple[tuple[str, str], ...] = (
+        ("key", "key"),
+        ("policy", "policy"),
+        ("x-oss-date", "xOssDate"),
+        ("x-oss-expires", "xOssExpires"),
+        ("x-oss-signature", "xOssSignature"),
+        ("x-oss-credential", "xOssCredential"),
+        ("x-oss-signature-version", "xOssSignatureVersion"),
+    )
+
+    async def upload(self, filename: str, data: bytes) -> str:
+        """上传一张图片到上游 OSS，返回可公网访问的地址。"""
+        extension = image_extension(data)
+        if extension == "webp":
+            # 上传接口只收 jpg / jpeg / png；webp 必须先转码，不在这里偷偷改名。
+            raise ProviderError(
+                "upload_format", "upstream upload only accepts jpg/jpeg/png", outcome="rejected"
+            )
+        stem = str(filename or "frame").rsplit(".", 1)[0][:80].strip() or "frame"
+        credentials = self._credentials()
+        raw = await asyncio.to_thread(
+            self._post,
+            self.UPLOAD_SIGNATURE_PATH,
+            {"name": stem, "extension": extension},
+            credentials,
+        )
+        if "_transport_error" in raw or "_http_error" in raw:
+            raise ProviderError("upload_signature_failed", "上传签名请求失败", outcome="rejected")
+        payload, error = self._unwrap(raw)
+        if error:
+            raise ProviderError("upload_signature_failed", error, outcome="rejected")
+        post_url = str(payload.get("postUrl") or "").rstrip("/")
+        key = str(payload.get("key") or "")
+        if not post_url or not key:
+            raise ProviderError(
+                "upload_signature_failed", "上传签名缺少 postUrl 或 key", outcome="rejected"
+            )
+        form = {field: str(payload.get(source) or "") for field, source in self._UPLOAD_FIELDS}
+        body, content_type = self._multipart(
+            form, f"{stem}.{extension}", data, media_type=f"image/{extension}"
+        )
+        status = await asyncio.to_thread(self._post_raw, post_url, body, content_type)
+        if status != 204 and not (200 <= status < 300):
+            raise ProviderError(
+                "upload_failed", f"上传到 OSS 失败（HTTP {status}）", outcome="rejected"
+            )
+        return f"{post_url}/{key}"
+
+    @staticmethod
+    def _multipart(
+        fields: dict[str, str], filename: str, data: bytes, *, media_type: str
+    ) -> tuple[bytes, str]:
+        """拼 multipart/form-data。`file` 必须是**最后一个**表单域（上游硬要求）。"""
+        boundary = "----comicdrama" + uuid.uuid4().hex
+        parts: list[bytes] = []
+        for key, value in fields.items():
+            parts.append(
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n'
+                f"{value}\r\n".encode()
+            )
+        parts.append(
+            (
+                f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+                f'filename="{filename}"\r\nContent-Type: {media_type}\r\n\r\n'
+            ).encode()
+            + data
+            + b"\r\n"
+        )
+        parts.append(f"--{boundary}--\r\n".encode())
+        return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+    def _post_raw(self, url: str, body: bytes, content_type: str) -> int:
+        """把已拼好的 body 发出去，只回状态码（上传不需要解析响应体）。"""
+        request = urllib.request.Request(
+            url, data=body, headers={"Content-Type": content_type}, method="POST"
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                return int(response.status)
+        except urllib.error.HTTPError as exc:
+            return int(exc.code)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return 0
 
     @staticmethod
     def _unwrap(payload: dict) -> tuple[dict, str | None]:

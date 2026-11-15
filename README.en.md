@@ -81,6 +81,7 @@ All images and audio in the screenshots are local sample media; every frame is l
 | SQLite file, single process | PostgreSQL + Redis, multiple workers | No real concurrent load; a single process makes "read and write the snapshot under a lock" hold by construction, and deployment is one container. The cost is no horizontal scaling (see Known boundaries) |
 | One `action` endpoint | A REST resource per entity | All 60 online actions share the same auth, idempotency, budget gates, settlement and audit, so no path can skip a check. A REST layer can be added if the API is opened to third parties |
 | Write the reservation, then call out | Charge only after the provider succeeds | If the process dies mid-call, an `in_flight` charge is still in the database and goes to review on restart; the other order can spend money upstream with no local record |
+| Upload the first frame to the provider's OSS | Run a tunnel for the provider to fetch it | A tunnel can satisfy the provider's *pre-validation* and still fail in *execution* (`[-1]`, no charge, unattributable); the uploaded `postUrl/key` lives in the provider's own storage, which removes that variable |
 | Unknown outcome goes to manual review | Refund every failure automatically | After a timeout the provider may have run the job; refunding and letting the user retry runs it twice and pays twice |
 | Sample media only when no key is set, labelled in the frame | Silently fall back to samples when a real call fails | A silent fallback hides real failures and charges for fake results, so a configured key that fails returns an error |
 | No platform credits when users bring their own keys | Charge platform prices regardless | The cost already lands on the user's own provider account, so charging credits too would bill twice. Judged **per capability**: Liblib keys only free image/video/keyframes, text keys only free text actions, voice keys only free speech — one master switch would make a text-only user pay for images |
@@ -144,7 +145,7 @@ Reaping orphaned in-flight charges belongs to the same layer: `reap_stale_in_fli
 
 ## Tests and quality
 
-- **33 Python test files (574 tests) + 1 frontend test file (43 tests)**, about 12,500 lines of test code, about 92% coverage.
+- **34 Python test files (577 tests) + 1 frontend test file (43 tests)**, about 12,500 lines of test code, about 92% coverage.
 - **Offline and deterministic**: providers are replaced by local fake servers (including real HTTP signature checks); sample media is byte-identical for the same input.
 - **Static assertions against drift**: e.g. every online action declared by the frontend must have a server branch, frontend and backend price tables must match, `pricing.py` must not import other business modules, and the moderation module must not import a network client.
 - **Regression tests**: every money-related bug that was fixed (rerolls bypassing budgets, double charges after timeouts, conservation failing after project deletion, ...) has a counter-example test.
@@ -188,7 +189,7 @@ Configure them on the in-app *Model settings* page; no code changes or restart:
 |---|---|
 | `COMIC_REQUIRE_LOGIN=true` | Every visitor must sign in. **Required** behind a reverse proxy |
 | `COMIC_ALLOWED_HOSTS='["your.domain"]'` | Accept requests for your domain (only loopback names by default) |
-| `COMIC_DRAMA_PUBLIC_BASE_URL=https://your.domain` | Needed for video: the provider fetches first frames from this address. **It can also be filled in under Models → Public address**, effective immediately (the host allowlist follows); the environment variable wins and the page then becomes read-only |
+| `COMIC_DRAMA_PUBLIC_BASE_URL=https://your.domain` | **Optional**: first frames are uploaded to the provider's own object storage (official upload API) by default, so no public ingress is needed; this address is only a fallback when credentials are missing or the upload fails. It can also be filled in under Models → Public address |
 | `COMIC_CREDIT_ADMINS='["account_id"]'` | Accounts allowed to grant credits and resolve charges under review |
 
 See [.env.example](.env.example) for every option. The Docker image ships with FFmpeg and CJK fonts; data lives in the `comic_state` volume.

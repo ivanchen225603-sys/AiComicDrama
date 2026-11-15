@@ -622,3 +622,42 @@ def test_rejected_submit_is_a_known_failure_not_unknown(tmp_path, monkeypatch):
         )
     assert caught2.value.code == "drama_upstream"
     assert caught2.value.status == 502
+
+
+def test_official_i2v_prefers_the_upload_api_over_the_public_url(tmp_path, monkeypatch):
+    """有凭据时首帧先上传到上游 OSS：不依赖部署方的公网入口。
+
+    实测背景：自建隧道能让预校验拉到图，但执行侧拉不到，任务只回
+    `[-1]执行异常` 且不扣费。上传到上游自己的 OSS 则没有这个变量。
+    """
+    from comicdrama.liblib.client import LibTVMediaProvider as Client
+
+    saved_provider = _official(tmp_path, secrets={})
+    saved = saved_provider.media_store.store("local", "image", b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+    # 配置对象是 frozen dataclass：要带凭据就重建一个，别原地改字段。
+    provider = _official(
+        tmp_path,
+        secrets={"LIBTV_ACCESS_KEY": "ak", "LIBTV_SECRET_KEY": "sk"},
+    )
+
+    seen: dict[str, Any] = {}
+
+    async def fake_upload(self, filename, data):
+        seen["uploaded"] = (filename, len(data))
+        return "https://oss.example.com/aliyun-cn-prod/frame.png"
+
+    monkeypatch.setattr(Client, "upload", fake_upload)
+
+    def fake_generate(client, prompt, *, width=1024, height=1024, usage=None):
+        seen.update(dict(client.extra_nodes))
+        return MP4
+
+    monkeypatch.setattr(provider, "_generate", fake_generate)
+    item = provider.image_to_video(
+        {"id": "S1", "dur": 5, "first_frame_asset_id": saved["asset_id"]},
+        "9:16",
+        owner="local",
+    )
+    assert seen["startFrame"] == "https://oss.example.com/aliyun-cn-prod/frame.png"
+    assert seen["uploaded"][1] > 0, "应该真的读了本地首帧字节"
+    assert item["payload"]["first_frame_prepared"].endswith("|uploaded")
