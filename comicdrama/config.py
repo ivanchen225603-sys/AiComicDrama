@@ -38,6 +38,9 @@ class Settings(BaseSettings):
     rate_per_minute: int = Field(120, ge=1, le=100000)
     # 可以给账户加积分、处理待复核任务的管理员账号。
     credit_admins: list[str] = Field(default_factory=list)
+    # 结构化日志（一行一个 JSON，带 request_id / owner / action）。默认开：
+    # 这个项目最值得看的就是「谁在什么时候扣了多少钱」，文本日志拼不出这些字段。
+    json_logs: bool = True
 
     # ---------- Liblib 开放平台 ----------
     libtv_base_url: str = "https://openapi.liblibai.cloud"
@@ -107,11 +110,12 @@ class Settings(BaseSettings):
     drama_audit_blocklist: str = ""
     # 上游判定违规后的积分处理：hold = 冻结待复核；refund = 退回；settle = 照常结算。
     drama_audit_reject_action: Literal["hold", "refund", "settle"] = "hold"
-    # 成片字幕：soft = 字幕轨；burn = 烧录进画面。
-    drama_subtitle_mode: Literal["soft", "burn"] = "soft"
-    drama_output_resolution: Literal["source", "720p", "1080p"] = "source"
     # 生成素材保留天数（0 = 永久保留）。
     drama_media_retention_days: int = Field(0, ge=0, le=3650)
+    # 「出网中」凭据的存活上限。超过它仍停在 in_flight 就转待复核
+    # （见 DramaService.reap_stale_in_flight）。装配时会取它和
+    # `2 × COMIC_DRAMA_MEDIA_TIMEOUT` 的较大值，避免把正在跑的长任务误判成孤儿。
+    drama_in_flight_seconds: int = Field(1800, ge=60, le=86400)
     # 仅示例模式生效的一次性故障注入（逗号分隔动作名），用于演示「上游超时 -> 待复核」。
     drama_mock_fault: str = ""
 
@@ -121,20 +125,6 @@ class Settings(BaseSettings):
         """拼错时回退到积分可回滚的 hold，而不是让服务启动失败。"""
         text = str(value or "").strip().lower()
         return text if text in ("hold", "refund", "settle") else "hold"
-
-    @field_validator("drama_subtitle_mode", mode="before")
-    @classmethod
-    def _clamp_subtitle_mode(cls, value: object) -> str:
-        """拼错时回退到不需要重编码的 soft。"""
-        text = str(value or "").strip().lower()
-        return text if text in ("soft", "burn") else "soft"
-
-    @field_validator("drama_output_resolution", mode="before")
-    @classmethod
-    def _clamp_output_resolution(cls, value: object) -> str:
-        """拼错时回退到 source（不缩放）。"""
-        text = str(value or "").strip().lower()
-        return text if text in ("source", "720p", "1080p") else "source"
 
     @model_validator(mode="after")
     def safety(self):

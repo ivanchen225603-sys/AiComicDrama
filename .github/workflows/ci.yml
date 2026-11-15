@@ -81,6 +81,10 @@ jobs:
             sleep 1
           done
           curl -fsS http://127.0.0.1:8001/ | grep -q "<html"
+          # 就绪探针真写一次库：容器里 /state 不可写时这里会 503，而 liveness 仍 200。
+          curl -fsS http://127.0.0.1:8001/health/ready
+          # /metrics 是不需要会话的聚合量，容器里也必须可抓取。
+          curl -fsS http://127.0.0.1:8001/metrics | grep -q "drama_charge_reserved_points"
           # 容器里要求登录：未登录访问业务接口必须返回 401
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8001/api/v1/drama/config)" = "401"
           docker exec app ffmpeg -version | head -1

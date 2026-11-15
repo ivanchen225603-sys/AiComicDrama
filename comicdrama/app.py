@@ -12,11 +12,12 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.staticfiles import StaticFiles
 
+from . import obs
 from .accounts import SESSION_COOKIE, AccountStore
 from .accounts_http import mount_account_routes
 from .body_limit import BodyLimit
@@ -29,6 +30,7 @@ from .payments_http import mount_payment_routes
 from .providers import MockDramaProvider
 from .providers.remote import RemoteDramaConfig, RemoteDramaProvider
 from .service import DramaService
+from .store import SCHEMA_VERSION
 
 logger = logging.getLogger("comicdrama")
 WEB_ROOT = Path(__file__).parent / "web"
@@ -60,6 +62,10 @@ def _build_service(settings: Settings, admins: frozenset[str]) -> DramaService:
         audit_blocklist=settings.drama_audit_blocklist,
         audit_reject_action=settings.drama_audit_reject_action,
         retention_days=settings.drama_media_retention_days,
+        # 回收阈值必须大于「最长一次出网」，否则会把正在跑的长任务误判成孤儿、
+        # 转成待复核（用户的生成明明成功了，却看到 409）。真实出网的上限就是
+        # 媒体超时（最长 3600s），所以取两者较大值而不是相信配置里的小数字。
+        in_flight_seconds=max(settings.drama_in_flight_seconds, settings.drama_media_timeout * 2),
     )
     if settings.drama_provider == "mock" and settings.drama_mock_fault:
         drama.set_provider(MockDramaProvider(faults=settings.drama_mock_fault))
@@ -145,6 +151,11 @@ def _build_service(settings: Settings, admins: frozenset[str]) -> DramaService:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
+    # 结构化日志只装一次（重复调用无副作用）。刻意放在 create_app 而不是
+    # __main__：`uvicorn app:app` 这类启动方式会绕过 __main__，而它恰恰最需要
+    # 带 request_id 的日志。
+    if settings.json_logs:
+        obs.install()
     admins = _admins(settings)
     drama = _build_service(settings, admins)
     # 账户、会话与充值订单与项目数据共用同一个数据库。
@@ -216,6 +227,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     async def principal(request: Request) -> Principal:
         identity = await authenticate(request)
+        # 绑进日志上下文：此后同一请求里的每条日志都带 owner，不需要逐层传参。
+        obs.bind(owner=identity.owner)
         now = time.monotonic()
         count, start = rate.get(identity.owner, (0, now))
         if now - start >= 60:
@@ -229,17 +242,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.middleware("http")
     async def correlate(request, call_next):
         request.state.request_id = uuid.uuid4().hex
-        response = await call_next(request)
-        response.headers["X-Request-ID"] = request.state.request_id
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Content-Security-Policy"] = CSP
-        logger.info(
-            "http request=%s method=%s status=%s",
-            request.state.request_id,
-            request.method,
-            response.status_code,
+        # request_id 在这里进上下文：service 里经 asyncio.to_thread 跑的动作
+        # 会复制 contextvars，所以「这一条日志属于哪个请求」不用一路传参。
+        token = obs.bind(
+            request_id=request.state.request_id,
+            method=request.method,
+            path=request.url.path,
         )
-        return response
+        started = time.monotonic()
+        status = 500
+        try:
+            response = await call_next(request)
+            status = response.status_code
+            response.headers["X-Request-ID"] = request.state.request_id
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            response.headers["Content-Security-Policy"] = CSP
+            return response
+        finally:
+            # 访问日志补上耗时：原来只有 method/status，排查「哪一步慢」时
+            # 只能去猜，而本项目最慢的一步恰恰是几分钟的外部调用。
+            logger.info(
+                "http request",
+                extra={
+                    "status": status,
+                    "duration_ms": round((time.monotonic() - started) * 1000, 1),
+                },
+            )
+            obs.reset(token)
 
     @app.exception_handler(AppError)
     async def app_error(request, exc):
@@ -275,6 +304,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/health/live", include_in_schema=False)
     async def live():
         return {"live": True}
+
+    @app.get("/health/ready", include_in_schema=False)
+    async def ready():
+        """就绪探针：库可读**且可写**、结构版本与程序一致。
+
+        与 `/health/live` 的区别是它真的碰数据库：容器把只读卷挂上来、磁盘写满、
+        目录权限丢了，这些情况下 liveness 一定还是 200，而 ready 会变 503。
+        """
+        try:
+            version = await asyncio.to_thread(drama.store.probe)
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse(
+                {"ready": False, "error": "database_unavailable", "detail": type(exc).__name__},
+                status_code=503,
+            )
+        ok = version == SCHEMA_VERSION
+        return JSONResponse(
+            {
+                "ready": ok,
+                "schema_version": version,
+                "expected_schema_version": SCHEMA_VERSION,
+                # 「钱有没有悬着」的两个观察点，放在就绪页最容易被看见。
+                "pending_review_reaped": drama.reaped_total,
+                "pump_ticks": drama.pump_ticks,
+            },
+            status_code=200 if ok else 503,
+        )
+
+    @app.get("/metrics", include_in_schema=False)
+    async def metrics():
+        """Prometheus 文本格式。刻意不要求登录，所以只输出聚合量。
+
+        抓取端（Prometheus / VictoriaMetrics）不会带会话 Cookie，要求鉴权等于
+        让这个端点不可用；而这里没有 owner、项目名或请求体，泄露即无害。
+        这个取舍写在 `obs.py` 顶部第 3 条，改的时候别只改一边。
+        """
+        samples = await drama.metrics_samples()
+        return Response(obs.render(samples), media_type="text/plain; version=0.0.4; charset=utf-8")
 
     mount_drama_routes(app, lambda: drama, principal)
     mount_account_routes(app, accounts, same_origin, require_session, admins)
