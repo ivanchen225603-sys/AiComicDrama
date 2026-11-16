@@ -823,12 +823,20 @@ A.pages.overview = function(p){
                       cancelled:"已取消", released:"已释放"};
     list.slice().reverse().forEach(function(t){
       var proj = A.project(t.projectId);
-      h += '<tr><td>' + A.esc(proj ? proj.name : "—") + '</td>'
+      var rowCls = t.state === "failed" ? ' class="row-failed"'
+        : (t.state === "held" ? ' class="row-held"' : "");
+      h += '<tr' + rowCls + '><td>' + A.esc(proj ? proj.name : "—") + '</td>'
         + '<td>' + A.esc(proj ? shotLabel(proj, t.shotId) : t.shotId) + '</td>'
         + '<td>' + A.esc(String(t.type || "关键帧").replace(/\s*t2i/i, "")) + '</td>'
         + '<td>' + A.pill(t.state) + '</td>'
         + '<td class="mw110 hint" title="' + A.esc(String(t.note || "")) + '">'
-        + A.esc(STAGE_TEXT[t.state] || t.state) + '</td>'
+        + A.esc(STAGE_TEXT[t.state] || t.state)
+        /* 在飞/待复核的任务显示「已等待 X」：没有进度百分比，但用户至少知道等了多久。 */
+        + ((t.state === "queued" || t.state === "running" || t.state === "in_flight"
+            || t.state === "held")
+            ? '<div class="wait" data-since="' + A.esc(String(t.createdSeconds || 0)) + '"></div>'
+            : '')
+        + '</td>'
         + '<td>' + A.esc(t.createdAt || "") + '</td>'
         + '<td><div class="row-actions nowrap">'
         + (t.state === "held" ? '<button class="btn sm" data-act="release-held" data-id="' + A.esc(t.id) + '">释放</button>' : "")

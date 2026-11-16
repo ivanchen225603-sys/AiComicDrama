@@ -704,3 +704,13 @@ async def test_config_self_check_reports_what_is_missing(client):
     assert check["provider"] == config["provider"]
     # 示例模式且没有密钥：ready 必须是 False，否则首屏会假装「可以开跑」。
     assert check["ready"] is False
+
+
+async def test_tasks_carry_a_numeric_creation_time(client):
+    """前端要算「已等待 X」：`createdAt` 是展示字符串，必须另有数值时间。"""
+    session, _ = client
+    await session.post(f"{BASE}/action", json={"type": "submitTasks", "args": [None, 1]})
+    state = (await session.get(f"{BASE}/state")).json()
+    task = state["tasks"][0]
+    assert isinstance(task["createdSeconds"], float)
+    assert task["createdSeconds"] > 0

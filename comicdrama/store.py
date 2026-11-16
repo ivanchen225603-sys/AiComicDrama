@@ -451,6 +451,29 @@ def _j(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def _stamp_seconds(stamp: str) -> float:
+    """把 `MM-DD HH:MM` 这种**展示用**时间戳解析成秒级时间。
+
+    任务表里 `created_at` 存的是给人看的字符串（不是 ISO 时间），前端要算
+    「已等待 3:20」就必须有数值。这里集中解析一次，避免每个调用点各写一份。
+    年份用当前年推断；若解析结果落在未来（跨年），退一年再算。
+    """
+    import datetime as _dt
+
+    text = str(stamp or "").strip()
+    try:
+        month, rest = text.split("-", 1)
+        day, clock = rest.split(" ", 1)
+        hour, minute = clock.split(":", 1)
+        now = _dt.datetime.now()
+        then = _dt.datetime(now.year, int(month), int(day), int(hour), int(minute))
+        if then > now + _dt.timedelta(hours=1):
+            then = then.replace(year=now.year - 1)
+        return then.timestamp()
+    except (ValueError, TypeError):
+        return 0.0
+
+
 def _loads(text: str | None, fallback: Any) -> Any:
     if not text:
         return fallback
@@ -1002,6 +1025,8 @@ class DramaStore:
                 "upstreamTaskId": t["upstream_task_id"],
                 "note": t["note"],
                 "createdAt": t["created_at"],
+                # 数值时间：前端用它算「已等待 X」（字符串没法做差）。
+                "createdSeconds": _stamp_seconds(t["created_at"]),
                 "settledDay": t["settled_day"],
                 "sourceProvider": t["source_provider"],
                 # 上游真值读回来：`replace_in` 是唯一的整档重写入口，这里漏读，

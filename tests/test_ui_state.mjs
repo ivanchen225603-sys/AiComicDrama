@@ -1126,3 +1126,25 @@ test('画面生成页：没有关键帧或未锁定时，「生成视频」是�
   const ok = html.split('生成视频').length;
   assert.ok(ok >= 3, '三类镜头都应渲染出一个按钮位');
 });
+
+test('任务页：在飞/待复核显示「已等待」，失败与待复核行有视觉区分', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
+  app.DB.charges = [];
+  app.DB.tasks = [
+    {id: 'T1', projectId: p.id, shotId: p.shots[0].id, state: 'running', settled: false,
+     reserve: 0, type: '关键帧', createdAt: '11-16 03:00', createdSeconds: 1794846000,
+     percent: 0, frames: [], note: ''},
+    {id: 'T2', projectId: p.id, shotId: p.shots[1].id, state: 'failed', settled: false,
+     reserve: 0, type: '关键帧', createdAt: '11-16 03:00', createdSeconds: 1794846000,
+     percent: 0, frames: [], note: '上游拒绝：缺扩展名'},
+    {id: 'T3', projectId: p.id, shotId: p.shots[2].id, state: 'held', settled: false,
+     reserve: 36, type: '关键帧', createdAt: '11-16 03:00', createdSeconds: 1794846000,
+     percent: 0, frames: [], note: '结果未知'},
+  ];
+  const html = app.pages.tasks(p);
+  assert.match(html, /data-since="1794846000"/, '在飞任务要有等待时长的锚点');
+  assert.match(html, /class="row-failed"/, '失败行要能一眼看出来');
+  assert.match(html, /class="row-held"/, '待复核行要能一眼看出来');
+});
