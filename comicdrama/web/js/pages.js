@@ -257,7 +257,10 @@ A.pages.overview = function(p){
     var live = A.activeProjects();
     var h = A.pageHead("我的项目", "共 " + live.length + " 个项目",
       '<button class="btn primary" data-act="new-project">' + A.icon("plus") + '新建项目</button>');
-    if(!live.length){ h += A.empty('还没有项目，点击右上角「新建项目」开始创作。', "folder"); }
+    if(!live.length){
+      h += A.empty('还没有项目。从一个想法开始，或者先看看示例项目。', "folder",
+        '<button class="btn primary" data-act="new-project">新建项目</button>');
+    }
     else {
       h += '<div class="grid g3">';
       live.forEach(function(x, i){
@@ -398,7 +401,8 @@ A.pages.overview = function(p){
         + A.esc(x.name) + ' · ' + A.assetByType(p, x.key).length + '</button>';
     }).join("") + '</div>';
     var list = A.assetByType(p, tab);
-    if(!list.length) h += A.empty('还没有' + A.esc(type.name) + '，可以手动新增或从剧本提取。', "users");
+    if(!list.length) h += A.empty('还没有' + A.esc(type.name) + '，可以手动新增或从剧本提取。', "users",
+      '<button class="btn primary" data-act="extract-assets">从剧本提取</button>');
     else {
       h += '<div class="grid g3">';
       list.forEach(function(a){
@@ -516,15 +520,29 @@ A.pages.overview = function(p){
               + A.esc(String(c.createdAt || 0)) + '" data-action="' + A.esc(c.action) + '"></span></div>';
           }).join("") + '</div></div>';
     }
-    if(!p.shots.length){ h += A.empty('当前项目还没有分镜，请先完成分镜并锁定镜头。', "grid"); return h; }
+    if(!p.shots.length){
+      h += A.empty('当前项目还没有分镜，请先完成分镜并锁定镜头。', "grid",
+        '<button class="btn primary" data-act="go-step" data-n="4">去画分镜</button>');
+      return h;
+    }
+    /* 缩略图高度跟**画幅**走：这是竖屏漫剧，9:16 的图放进 168px 高的横条里，
+       `object-fit:cover` 会把头顶和脚都裁掉——构图全丢。 */
+    var tileH = p.ratio === "9:16" ? 300 : (p.ratio === "1:1" ? 220 : 168);
     h += '<div class="section-title"><h2>镜头</h2></div><div class="grid g4">';
     p.shots.forEach(function(s, i){
       var t = pts.filter(function(x){ return x.shotId === s.id && x.state !== "released"; }).slice(-1)[0];
       var busyShot = A.isBusy(p.id, "shot", s.id);
       var st = busyShot ? "running" : (s.videoUrl ? "succeeded" : (t ? t.state : s.state));
       h += '<div class="asset">'
-        + (s.videoUrl ? A.mediaTile(s.videoUrl, "video", (i + 1) * 7 + 2, 300, 168, "", undefined, s.imageUrl)
-           : A.mediaTile(s.imageUrl || "", "image", (i + 1) * 7 + 2, 300, 168, ""))
+        + (function(){
+            /* 角标写「5s · 近景」：缩略图本身就回答「多长、什么景别」，
+               不用再让眼睛去找下面那行小字。 */
+            var cap = (s.dur || "") + "s" + (s.size ? " · " + s.size : "");
+            return s.videoUrl
+              ? A.mediaTile(s.videoUrl, "video", (i + 1) * 7 + 2, 300, tileH, cap,
+                  undefined, s.imageUrl)
+              : A.mediaTile(s.imageUrl || "", "image", (i + 1) * 7 + 2, 300, tileH, cap);
+          })()
         + '<div class="meta"><div class="title"><b>镜头 ' + (i + 1) + '</b>' + A.pill(st) + '</div>'
         + '<small>' + A.esc(s.size) + ' · ' + s.dur + 's · ' + A.esc(s.desc.slice(0, 22)) + '</small>';
       if(s.auditRejected){
@@ -813,7 +831,11 @@ A.pages.overview = function(p){
         .map(function(x){ return '<button class="tab ' + (filter === x[0] ? "on" : "") + '" data-act="task-filter" data-filter="' + x[0] + '">' + x[1] + '</button>'; }).join("")
       + '</div>';
     var list = A.DB.tasks.filter(function(t){ return filter === "all" || t.state === filter; });
-    if(!list.length){ h += A.empty('暂无任务。', "list"); return h; }
+    if(!list.length){
+      h += A.empty('还没有任务。生成关键帧或视频后，这里会显示每一条的进度与结果。', "list",
+        '<button class="btn primary" data-act="nav" data-page="generate">去画面生成</button>');
+      return h;
+    }
     h += '<div class="card flush"><div class="scroll-x"><table><thead><tr>'
       + '<th>项目</th><th>镜头</th><th>类型</th><th>状态</th><th>阶段</th><th>创建时间</th><th></th></tr></thead><tbody>';
     /* 「阶段」列不画百分比：后端只在完成时置 100，中间的 0 画成进度条就是假信息。

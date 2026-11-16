@@ -1148,3 +1148,33 @@ test('任务页：在飞/待复核显示「已等待」，失败与待复核行�
   assert.match(html, /class="row-failed"/, '失败行要能一眼看出来');
   assert.match(html, /class="row-held"/, '待复核行要能一眼看出来');
 });
+
+test('画面生成页：竖屏项目的缩略图用竖向高度，并带「时长 · 景别」角标', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
+  app.DB.charges = [];
+  app.DB.tasks = [];
+  p.ratio = '9:16';
+  p.shots[0].imageUrl = 'k.png';
+  p.shots[0].dur = 5;
+  p.shots[0].size = '近景';
+  const html = app.pages.generate(p);
+  assert.match(html, /data-h="300"/, '9:16 的缩略图必须是竖屏高度，否则构图被裁');
+  assert.match(html, /近景/);
+  assert.match(html, /5s/);
+
+  const wide = Object.assign({}, p, {ratio: '16:9'});
+  assert.match(app.pages.generate(wide), /data-h="168"/, '横屏项目保持横条高度');
+});
+
+test('空状态给出「下一步点哪」，而不是只写「暂无」', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
+  app.DB.tasks = [];
+  assert.match(app.pages.tasks(p), /去画面生成/);
+
+  const noShots = Object.assign({}, p, {shots: []});
+  assert.match(app.pages.generate(noShots), /去画分镜/);
+});
