@@ -889,7 +889,7 @@ test('画面生成页：真实通道不显示候选张数（服务端只出一�
   app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: false});
   const real = app.pages.generate(p);
   assert.doesNotMatch(real, /task-candidates/, '真实通道显示多候选，点了必然 409');
-  assert.match(real, /真实通道一次 1 张/);
+  assert.match(real, /一次只出 1 张/);
 
   app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
   assert.match(app.pages.generate(p), /task-candidates/);
@@ -904,7 +904,7 @@ test('画面生成页不再画假进度条：只给「处在哪一段」和已�
   app.DB.charges = [];
   const html = app.pages.generate(p);
   assert.doesNotMatch(html, /class="prog"/, '后端只给 0/100，画进度条就是假信息');
-  assert.match(html, /排队中，尚未提交给上游|已提交给上游，等待结果/);
+  assert.match(html, /排队中，还没开始生成|正在生成，等待结果/);
 });
 
 test('批量生成关键帧：点下去之前先看到总额', () => {

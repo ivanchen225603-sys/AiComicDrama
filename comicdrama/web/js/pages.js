@@ -515,7 +515,7 @@ A.pages.overview = function(p){
       + (t2i ? '<span class="cost">' + t2i + ' / 镜</span>' : '') + '</button>'
       + '<button class="btn" data-act="submit-video-tasks">' + A.icon("film") + '生成全部视频</button>'
       + (realChannel
-          ? '<div class="head-field"><span class="hint">真实通道一次 1 张：多候选的上游返回格式未实测，暂不开放</span></div>'
+          ? '<div class="head-field"><span class="hint">真实通道一次只出 1 张，暂不支持多候选</span></div>'
           : '<form id="generate-batch-form" class="head-field">'
             + A.fSelect("候选张数", "task-candidates", [
                 {value:"1", label:"1 张（默认）"}, {value:"2", label:"2 张"},
@@ -574,7 +574,7 @@ A.pages.overview = function(p){
            画一条会涨的进度条等于假装知道进度，实际 2–5 分钟一直空着。
            这里改成不确定态：说明处在哪一段 + 已等待多久（data-since 由 ticker 刷新）。 */
         var flying = A.inFlightCharges(p.id).filter(function(c){ return c.target === "shot:" + s.id; })[0];
-        var stage = (t && t.state === "queued") ? "排队中，尚未提交给上游" : "已提交给上游，等待结果";
+        var stage = (t && t.state === "queued") ? "排队中，还没开始生成" : "正在生成，等待结果";
         h += '<small class="hint">' + stage + '</small>';
         if(flying){
           h += '<small class="hint" data-since="' + A.esc(String(flying.createdAt || 0))
@@ -667,7 +667,7 @@ A.pages.overview = function(p){
     if(failedTasks.length){
       h += '<div class="btnbar"><button class="btn sm" data-act="retry-failed">'
         + '重试全部失败（' + failedTasks.length + '）</button>'
-        + '<span class="hint">失败是「上游明确拒绝、未执行」，重试只会重新预占，不会二次扣上游</span></div>';
+        + '<span class="hint">失败是「生成请求被直接拒绝、没有真的执行」，重试不会再花一次钱</span></div>';
     }
     h += '<div class="gap16"></div>';
     var film = filmUrlOf(p);
@@ -878,7 +878,7 @@ A.pages.overview = function(p){
       + '<th>镜头</th><th>类型</th><th>状态</th><th>阶段</th><th>创建时间</th><th></th></tr></thead><tbody>';
     /* 「阶段」列不画百分比：后端只在完成时置 100，中间的 0 画成进度条就是假信息。
        这里给出人话的阶段，等待时长在任务卡的「已等待」里。 */
-    var STAGE_TEXT = {queued:"排队中", running:"已提交上游", in_flight:"已提交上游",
+    var STAGE_TEXT = {queued:"排队中", running:"正在生成", in_flight:"正在生成",
                       held:"结果未知", succeeded:"已完成", failed:"未执行",
                       cancelled:"已取消", released:"已释放"};
     list.slice().reverse().forEach(function(t){
@@ -1037,7 +1037,7 @@ A.pages.overview = function(p){
       : table('<th>日期</th>'
           + (A.activeProjects().length > 1 ? '<th>项目</th>' : '')
           + '<th>内容</th><th>状态</th><th class="num">冻结</th><th class="num">实扣</th>'
-          + '<th class="num" title="Liblib 实际扣掉的积分（自带密钥时这里是真金白银）">上游</th>',
+          + '<th class="num" title="Liblib 账户里实际扣掉的积分">Liblib</th>',
           charges.map(function(c){
             var proj = A.project(c.projectId);
             var st = c.state || "settled";
@@ -1059,8 +1059,8 @@ A.pages.overview = function(p){
                  调用者自己的 state），于是一笔冻结可以永久无解。现在由当事人
                  自己确认，按钮就在账单行上，避免钱看起来凭空消失。 */
               note = '<div class="hint">' + (c.upstreamTaskId
-                ? "正在向上游核实，确认后自动结算或原路退回；也可以现在就自己确认："
-                : "上游结果未知：这笔冻结需要你确认「到底跑没跑」，再决定结算还是退回。")
+                ? "正在向模型服务核实，确认后自动结算或原路退回；也可以现在就自己确认："
+                : "结果未知：这笔冻结需要你确认「到底跑没跑」，再决定结算还是退回。")
                 + '</div><div class="mt8">'
                 + '<button class="btn sm" data-act="resolve-charge" data-id="' + A.esc(c.id)
                 + '" data-outcome="failed" data-cap="' + c.cap + '">未执行，退回</button> '
@@ -1126,51 +1126,58 @@ A.pages.overview = function(p){
     A.accountProbe();
     var acc = A.account || {};
     var me = acc.me;
-    var h = A.pageHead("账户", "登录后可自助充值，并查看本账号的积分与消费记录");
+    var h = A.pageHead("账户", "本机访问无需登录；只有从其它设备访问时才需要账号");
 
-    if(!me){
-      var loginForm = '<form id="account-login-form">'
-        + A.fInput("账号", "username", "", {placeholder:"请输入账号"})
-        + A.fInput("密码", "password", "", {type:"password", placeholder:"请输入密码"})
+    /* 本机（localhost）访问时会话是隐式的：左下角已经写着「local · 管理员」。
+       把登录/注册摆在第一屏，会让人以为「不登录就不能用」。第一屏只回答
+       「我现在是谁」，登录表单收进折叠区。 */
+    h += card("当前身份", A.kv([
+      ["身份", me ? (me.username + (me.admin ? " · 管理员" : "")) : "local · 本机管理员"],
+      ["访问方式", A.remoteMode() ? "本机回环地址（无需登录）" : "离线示例"]
+    ]) + '<div class="hint mt8">从局域网或公网打开时才需要账号登录。</div>');
+
+    if(me){
+      /* /me 不带用户名（会话里只有 owner），所以优先用登录时拿到的账号名，
+         页面刷新后回落到 owner 尾号——两者都能让用户确认「现在是谁在用」。 */
+      var name = me.username || ("账户 " + String(me.owner || "").slice(-8));
+      var passwordForm = '<form id="account-password-form">'
+        + A.fInput("原密码", "old", "", {type:"password", placeholder:"请输入当前密码"})
+        + A.fInput("新密码", "next", "", {type:"password", placeholder:"至少 8 位字符"})
+        + A.fInput("确认新密码", "confirm", "", {type:"password", placeholder:"再输入一次"})
         + '</form>'
-        + '<div class="btnbar"><button class="btn primary" data-act="account-login">登录</button></div>';
-      var registerForm = '<form id="account-register-form">'
-        + A.fInput("账号", "username", "", {placeholder:"3–64 位字母、数字或 _ . -"})
-        + A.fInput("密码", "password", "", {type:"password", placeholder:"至少 8 位字符"})
-        + A.fInput("确认密码", "confirm", "", {type:"password", placeholder:"再输入一次"})
-        + '</form>'
-        + '<div class="hint">账号需为 3–64 位字母、数字或 _ . -</div>'
         + '<div class="hint">密码需为 8–128 位字符</div>'
-        + '<div class="btnbar"><button class="btn primary" data-act="account-register">注册</button></div>';
-      h += '<div class="row">'
-        + '<div>' + card("登录", loginForm) + '</div>'
-        + '<div>' + card("注册", registerForm) + '</div>'
-        + '</div>';
+        + '<div class="btnbar"><button class="btn primary" data-act="account-password">保存新密码</button></div>';
+      h += '<div class="split"><div>'
+        + card("当前账号", A.kv([
+            ["账号", name],
+            ["身份", me.admin ? "管理员" : "创作者"],
+            ["可用积分", A.DB.ledger.balance + " 积分"]]))
+        + card("修改密码", passwordForm)
+        + '</div><div>'
+        + card("退出登录",
+            '<div class="hint">退出后需要重新登录才能继续使用当前工作区。</div>'
+            + '<div class="btnbar"><button class="btn danger" data-act="account-logout">退出登录</button></div>')
+        + '</div></div>';
       return h;
     }
 
-    /* /me 不带用户名（会话里只有 owner），所以优先用登录时拿到的账号名，
-       页面刷新后回落到 owner 尾号——两者都能让用户确认「现在是谁在用」。 */
-    var name = me.username || ("账户 " + String(me.owner || "").slice(-8));
-    var passwordForm = '<form id="account-password-form">'
-      + A.fInput("原密码", "old", "", {type:"password", placeholder:"请输入当前密码"})
-      + A.fInput("新密码", "next", "", {type:"password", placeholder:"至少 8 位字符"})
-      + A.fInput("确认新密码", "confirm", "", {type:"password", placeholder:"再输入一次"})
+    var loginForm = '<form id="account-login-form">'
+      + A.fInput("账号", "username", "", {placeholder:"请输入账号"})
+      + A.fInput("密码", "password", "", {type:"password", placeholder:"请输入密码"})
       + '</form>'
-      + '<div class="hint">密码需为 8–128 位字符</div>'
-      + '<div class="btnbar"><button class="btn primary" data-act="account-password">保存新密码</button></div>';
-
-    h += '<div class="split"><div>'
-      + card("当前账号", A.kv([
-          ["账号", name],
-          ["身份", me.admin ? "管理员" : "创作者"],
-          ["可用积分", A.DB.ledger.balance + " 积分"]]))
-      + card("修改密码", passwordForm)
-      + '</div><div>'
-      + card("退出登录",
-          '<div class="hint">退出后需要重新登录才能继续使用当前工作区。</div>'
-          + '<div class="btnbar"><button class="btn danger" data-act="account-logout">退出登录</button></div>')
-      + '</div></div>';
+      + '<div class="btnbar"><button class="btn primary" data-act="account-login">登录</button></div>';
+    var registerForm = '<form id="account-register-form">'
+      + A.fInput("账号", "username", "", {placeholder:"3–64 位字母、数字或 _ . -"})
+      + A.fInput("密码", "password", "", {type:"password", placeholder:"至少 8 位字符"})
+      + A.fInput("确认密码", "confirm", "", {type:"password", placeholder:"再输入一次"})
+      + '</form>'
+      + '<div class="hint">账号需为 3–64 位字母、数字或 _ . -；密码需为 8–128 位字符</div>'
+      + '<div class="btnbar"><button class="btn primary" data-act="account-register">注册</button></div>';
+    h += '<details class="adv"><summary>从其它设备访问时登录 / 注册</summary>'
+      + '<div class="gap16"></div>'
+      + '<div class="row"><div>' + card("登录", loginForm) + '</div>'
+      + '<div>' + card("注册", registerForm) + '</div></div>'
+      + '</details>';
     return h;
   };
 
@@ -1207,7 +1214,7 @@ A.pages.overview = function(p){
       /* 这条必须说准：首帧是**上传**到上游对象存储的，公网地址只是退回方案。
          之前这里写「视频生成需要公网地址」，直接把新用户引去折腾隧道。 */
       h += A.banner("已接入 Liblib：图片与视频使用你自己的账户额度，平台不再扣积分。"
-        + "首帧会自动上传到上游对象存储，<b>不需要公网地址</b>；只有上传失败时才回退到下面的「对外地址」。",
+        + "首帧会自动上传到 Liblib 的对象存储，<b>不需要公网地址</b>；只有上传失败时才回退到下面的「对外地址」。",
         "ok");
     }
     /* 对外地址：上游拉首帧图时走的就是它。做成页面可改而不是只认环境变量，
@@ -1227,7 +1234,7 @@ A.pages.overview = function(p){
         + A.fInput("公网地址", "public_base_url", deployUrl,
             {placeholder:"https://xxx.trycloudflare.com"})
         + '</form>'
-        + '<div class="hint">平时不需要它：首帧会直接上传到上游。'
+        + '<div class="hint">平时不需要它：首帧会直接上传到 Liblib。'
         + '只有当上传失败（例如图片格式不被上传接口接受）时才用这里的公网地址兜底。'
         + '需要兜底时可以起一个临时隧道：</div>'
         + '<div class="hint mono">cloudflared tunnel --url http://127.0.0.1:8001</div>'
@@ -1347,7 +1354,8 @@ A.pages.overview = function(p){
     var pend = A.pendingChargesAll();
     var h = A.pageHead("系统管理", "");
     h += '<div class="split"><div>';
-    h += card("待复核", (!held.length && !pend.length) ? '<div class="hint">没有需要复核的记录。</div>'
+    h += card("待复核", (!held.length && !pend.length)
+      ? A.empty('没有需要复核的记录。结果未知的任务会出现在这里，由你确认。', "check")
       : table('<th>项目</th><th>内容</th><th class="num">冻结</th><th>时间</th><th></th>',
           held.map(function(t){
             var proj = A.project(t.projectId);
