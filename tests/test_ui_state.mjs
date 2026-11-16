@@ -742,8 +742,13 @@ test('项目设定：只改交付格式不算画面变更，不标脏已锁定�
 test('概览页：关掉新手引导后刷新不再出现', () => {
   const app = harness();
   app.DB.ui.onboardDismissed = undefined;
+  /* 引导只在「还没有任何生成产物」的项目上出现：先把种子项目的产物清掉。 */
+  const seeded = app.project();
+  seeded.exports = [];
+  seeded.film = null;
+  seeded.shots.forEach(s => { s.imageUrl = ''; s.videoUrl = ''; });
   const first = app.pages.overview(app.project());
-  assert.match(first, /data-act="onboard-dismiss"/, '首次进入要看到引导');
+  assert.match(first, /data-act="onboard-dismiss"/, '新项目要看到引导');
 
   app.ACTIONS['onboard-dismiss']();
   assert.equal(app.DB.ui.onboardDismissed, true);
@@ -1066,7 +1071,9 @@ test('首次使用卡片：缺密钥/缺 ffmpeg 时列出缺口，就绪后消�
     ffmpeg: false, ffprobe: false, liblib_keys: true, llm_keys: false, tts_keys: false, ready: false,
   };
   const html = app.pages.overview(p);
-  assert.match(html, /开始之前：还差 2 项/);
+  /* LLM / TTS 是可选项：不填也能走完流程（用内置示例），所以不能算成「缺口」。 */
+  assert.match(html, /开始之前：还差 1 项/, '只缺 ffmpeg 时是 1 项');
+  assert.match(html, /LLM 密钥/, '可选项仍然展示，只是不计入缺口');
   assert.match(html, /winget install Gyan.FFmpeg/);
   assert.match(html, /data-act="nav" data-page="models"/);
 

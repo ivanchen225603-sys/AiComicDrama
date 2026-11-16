@@ -124,14 +124,18 @@ function selfCheckCard(){
     [chk.llm_keys, "LLM 密钥", "剧本与分镜改用真实模型；不填就只有内置示例"],
     [chk.ffmpeg, "ffmpeg", "合成成片、首帧归一化；不装就只能出单张图 / 单条视频"]
   ];
-  var missing = rows.filter(function(r){ return !r[0]; });
+  /* 只有 Liblib 密钥和 ffmpeg 算「必需」：LLM / TTS 不填也能走完流程（用内置示例）。
+     把它们算成缺口，新用户会以为系统没配好。 */
+  var optional = { "LLM 密钥": true };
+  var missing = rows.filter(function(r){ return !r[0] && !optional[r[1]]; });
   if(!missing.length) return "";
   var h = '<div class="card"><div class="card-h"><b>开始之前：还差 '
     + missing.length + ' 项</b><span class="hint">填完即可开始，无需改配置文件</span></div>'
     + '<div class="list">';
   rows.forEach(function(r){
     var ok = r[0];
-    h += '<div class="row"><div><b>' + (ok ? "✓ " : "✗ ") + A.esc(r[1]) + '</b>'
+    /* 用 grid 而不是 .row：.row>*{flex:1} 会把按钮撑成整行（截图里就是这样）。 */
+    h += '<div class="sc-row"><div class="sc-text"><b>' + (ok ? "✓ " : "✗ ") + A.esc(r[1]) + '</b>'
       + '<div class="hint">' + A.esc(r[2]) + '</div></div>'
       + (ok ? '' : '<button class="btn sm" data-act="nav" data-page="models">去填写</button>')
       + '</div>';
@@ -161,7 +165,12 @@ A.pages.overview = function(p){
     /* 首次使用的引导：只在用户还没点过关掉时出现。关闭标记写在前端 ui 状态里
        （服务端没有这个字段），关掉后必须重绘一次才会消失。
        步骤名直接取 A.STEPS，免得改流程时这里和顶部步骤条对不上。 */
-    if(A.DB.ui && !A.DB.ui.onboardDismissed){
+    /* 只在**确实还是新手**的项目上出现：已经走完三步以上、或已经导出过成片，
+       再挂一张「第一次使用」就是噪音。关过一次也不再出现。 */
+    var hasMedia = p.shots.some(function(s){ return s.imageUrl || s.videoUrl; })
+      || !!(p.film && p.film.videoUrl);
+    var freshProject = !p.exports.length && !hasMedia;
+    if(A.DB.ui && !A.DB.ui.onboardDismissed && freshProject){
       var guide = [
         {t:"写剧本", sub:A.STEPS[0].name + " · " + A.STEPS[1].name,
          d:"一句话、一段小说或已有剧本都能起稿，定稿后进入下一步。"},
@@ -187,8 +196,12 @@ A.pages.overview = function(p){
       + '<div class="meta"><div><b>' + doneSteps + ' / 6</b>完成步骤</div>'
       + '<div><b>' + p.shots.length + '</b>分镜</div>'
       + '<div><b>' + totalDur(p) + 's</b>时长</div>'
-      + '<div><b>' + p.exports.length + '</b>成片</div></div></div>'
-      + '<button class="btn" data-act="go-step" data-n="' + (next + 1) + '">继续创作：'
+      /* 「成片」的口径：合成过一部就算 1 部。exports 是**导出记录**，两者不是一回事——
+         之前直接显示 exports.length，于是「成片已经合好」还写着 0 成片。 */
+      + '<div><b>' + ((p.film && p.film.videoUrl) ? 1 : 0) + '</b>成片'
+      + (p.exports.length ? ' <span class="hint">已导出 ' + p.exports.length + '</span>' : '')
+      + '</div></div></div>'
+      + '<button class="btn hero-ghost" data-act="go-step" data-n="' + (next + 1) + '">继续创作：'
       + A.esc(A.STEPS[next].name)
       + '</button>'
       + '<button class="btn primary" data-act="one-click-film">' + A.icon("sparkle")
@@ -217,9 +230,24 @@ A.pages.overview = function(p){
     }).join("") + '</div>');
     var film = filmUrlOf(p);
     if(film){
-      h += card("最新成片", A.filmPlayer(film, p),
-        '<button class="btn sm" data-act="download-film">' + A.icon("download") + '下载</button>'
-        + '<button class="btn sm primary" data-act="nav" data-page="qa">审片与导出</button>');
+      /* 左侧播放器 + 右侧元信息：竖屏成片在宽卡片里两侧会空掉一大片，
+         把「合成时间 / 画幅 / 过期提醒 / 重新合成」放进右边，既补白也是有效信息。 */
+      var filmInfo = p.film || {};
+      h += card("最新成片",
+        '<div class="film-card"><div class="film-stage">' + A.filmPlayer(film, p) + '</div>'
+        + '<div class="film-meta">'
+        + '<div class="kv"><span>合成时间</span><b>' + A.esc(filmInfo.at || "—") + '</b></div>'
+        + '<div class="kv"><span>画幅</span><b>' + A.esc(p.ratio) + '</b></div>'
+        + '<div class="kv"><span>镜头</span><b>' + p.shots.length + ' 个</b></div>'
+        + (filmInfo.stale
+          ? '<div class="banner mt8">剧本或镜头改过了，这版成片已过期——重新合成才是最新内容。</div>'
+          : '')
+        + '<div class="btnbar">'
+        + '<button class="btn sm" data-act="download-film">' + A.icon("download") + '下载</button>'
+        + '<button class="btn sm' + (filmInfo.stale ? ' primary' : '')
+        + '" data-act="preview-film">重新合成</button></div>'
+        + '</div></div>',
+        '<button class="btn sm primary" data-act="nav" data-page="qa">审片与导出</button>');
     }
     return h;
   };
