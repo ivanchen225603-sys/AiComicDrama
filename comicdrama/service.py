@@ -4617,7 +4617,13 @@ class DramaService:
             proj = need_project()
             order = proj["timeline"]["order"]
             i = order.index(arg(0)) if arg(0) in order else -1
-            j = i + _as_int(arg(1, 0), "offset", 0) if i >= 0 else -1
+            # offset 允许 **-1**：上移就是这个值。之前 `_as_int(..., 0)` 的下限是 0，
+            # 于是「↑」永远返回 invalid_field「offset 不能小于 0」——本地先乐观移动、
+            # 服务端再拒绝，界面就表现为「提示参数不合法且顺序没变」。
+            offset = _as_int(arg(1, 0), "offset", -1)
+            if offset not in (-1, 1):
+                offset = 0
+            j = i + offset if i >= 0 else -1
             if 0 <= j < len(order):
                 order[i], order[j] = order[j], order[i]
                 positions = {sid: n for n, sid in enumerate(order)}

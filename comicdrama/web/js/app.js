@@ -93,6 +93,14 @@
       }
     }
     var view = document.getElementById("view");
+    /* **内容没变就不重绘**：普通动作是「本地乐观渲染 + 服务端回包再渲染」两次，
+       第二次的 HTML 往往和第一次完全一样。整页重绘会把 <video> 销毁重建，
+       表现为「闪一下」。比一下 HTML 是最便宜的等价判断，且对所有动作生效。 */
+    if(view.__lastHtml === html){
+      A.updateTop();
+      return;
+    }
+    view.__lastHtml = html;
     /* 重绘会重建整个 DOM：正在输入的名字 / 描述会被替换掉元素，光标和焦点一起丢，
        用户下次输入就落到别处。这里记住「焦点在哪个 name、光标在哪」再恢复。 */
     var keep = null;

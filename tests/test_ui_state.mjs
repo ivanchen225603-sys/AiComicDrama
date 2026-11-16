@@ -456,8 +456,10 @@ test('成片过期：时间线与质检页都提示，导出按钮不会先报�
   app.act = realAct;
   p.shots.forEach(s => { s.videoUrl = '/api/v1/drama/assets/fedcba9876543210'; });
   assert.equal(app.filmStale(p), true);
-  assert.match(app.pages.timeline(p), /成片已过期/);
-  assert.match(app.pages.qa(p), /成片已过期/);
+  /* 文案改成「成片比内容旧了」，并且给出「立即重新合成」的按钮。 */
+  assert.match(app.pages.timeline(p), /成片比内容旧了/);
+  assert.match(app.pages.qa(p), /成片比内容旧了/);
+  assert.match(app.pages.timeline(p), /立即重新合成/);
 
   const toasts = [];
   app.toast = msg => toasts.push(msg);

@@ -714,3 +714,25 @@ async def test_tasks_carry_a_numeric_creation_time(client):
     task = state["tasks"][0]
     assert isinstance(task["createdSeconds"], float)
     assert task["createdSeconds"] > 0
+
+
+async def test_moving_a_clip_up_and_down_swaps_the_order(client):
+    """上移（offset=-1）曾经被 `_as_int` 的下限拦成 400：本地乐观移动后又被回滚，
+    用户看到的是「参数不合法」且顺序没变。"""
+    session, _ = client
+    state = (await session.get(f"{BASE}/state")).json()
+    project = next(x for x in state["projects"] if x["id"] == state["activeProjectId"])
+    order = list(project["timeline"]["order"])
+    moving = order[1]
+
+    up = await session.post(f"{BASE}/action", json={"type": "moveClip", "args": [moving, -1]})
+    assert up.status_code == 200, up.text
+    after = (await session.get(f"{BASE}/state")).json()
+    project = next(x for x in after["projects"] if x["id"] == after["activeProjectId"])
+    assert project["timeline"]["order"][:2] == [order[1], order[0]]
+
+    down = await session.post(f"{BASE}/action", json={"type": "moveClip", "args": [moving, 1]})
+    assert down.status_code == 200, down.text
+    back = (await session.get(f"{BASE}/state")).json()
+    project = next(x for x in back["projects"] if x["id"] == back["activeProjectId"])
+    assert project["timeline"]["order"][:2] == [order[0], order[1]]
