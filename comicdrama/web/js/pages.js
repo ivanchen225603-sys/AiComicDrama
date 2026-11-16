@@ -419,7 +419,7 @@ A.pages.overview = function(p){
               ' data-type="' + A.esc(tab) + '" data-id="' + A.esc(a.id) + '"' + (busy ? ' disabled' : ''), "sm primary")
           + '<button class="btn sm" data-act="edit-asset" data-type="' + tab + '" data-id="' + A.esc(a.id) + '">编辑</button>'
           + '<button class="btn sm" data-act="toggle-asset-lock" data-type="' + tab + '" data-id="' + A.esc(a.id) + '">' + (a.locked ? "解锁" : "锁定") + '</button>'
-          + '<button class="btn sm ghost danger" data-act="delete-asset" data-type="' + tab + '" data-id="' + A.esc(a.id) + '">删除</button>'
+          + '<button class="btn sm danger" data-act="delete-asset" data-type="' + tab + '" data-id="' + A.esc(a.id) + '">删除</button>'
           + '</div></div></div>';
       });
       h += '</div><div class="gap16"></div>';
@@ -681,12 +681,15 @@ A.pages.overview = function(p){
       : table('<th>角色</th><th>音色</th><th>试听</th><th class="num">台词</th><th></th>',
           p.audio.voices.map(function(v){
             return '<tr><td class="nowrap"><b>' + A.esc(v.character) + '</b></td><td class="nowrap">' + A.esc(v.voice) + '</td>'
-              + '<td>' + A.audioTile(v.audio_url) + '</td><td class="num">' + v.lines + '</td>'
+              /* 「—」看不出是「没生成」还是「不支持」：空态直接写「未生成」。 */
+              + '<td>' + (v.audio_url ? A.audioTile(v.audio_url) : '<span class="faint">未生成</span>') + '</td>'
+              /* 数字裸着像权重：补单位「句」。 */
+              + '<td class="num">' + v.lines + ' 句</td>'
               + '<td><div class="row-actions">'
               + A.genBtn("试听", "tts-preview", ' data-id="' + A.esc(v.id) + '"')
               /* 「换音色」已从界面移除：它走的是文本模型推荐、不调 TTS，出来的候选
                  并不能被验证，2 积分换一个猜。后端分支保留（不破坏既有数据与测试）。 */
-              + '<button class="btn sm ghost danger" data-act="delete-voice" data-id="' + A.esc(v.id) + '">删除</button>'
+              + '<button class="btn sm danger" data-act="delete-voice" data-id="' + A.esc(v.id) + '">删除</button>'
               + '</div></td></tr>';
           }).join(""));
     h += card("角色音色", voices, '<button class="btn sm" data-act="add-voice">' + A.icon("plus") + '新增音色</button>');
@@ -706,7 +709,7 @@ A.pages.overview = function(p){
               + '<td><div class="row-actions nowrap">'
               + A.genBtn(s.audio_url ? "重新配音" : "配音", "tts-preview", ' data-subtitle="' + A.esc(s.id) + '"')
               + '<button class="btn sm" data-act="toggle-subtitle" data-id="' + A.esc(s.id) + '">' + (s.checked ? "取消校对" : "校对") + '</button>'
-              + '<button class="btn sm ghost danger" data-act="delete-subtitle" data-id="' + A.esc(s.id) + '">删除</button></div></td></tr>';
+              + '<button class="btn sm danger" data-act="delete-subtitle" data-id="' + A.esc(s.id) + '">删除</button></div></td></tr>';
           }).join(""));
     }
     h += card("字幕与逐句配音", subs, '<button class="btn sm" data-act="add-subtitle">' + A.icon("plus") + '新增字幕</button>');
