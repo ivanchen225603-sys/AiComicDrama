@@ -329,3 +329,40 @@ td.amt{font-weight:600;color:var(--ink)} td.amt.pos{color:var(--ok)}
 p.confirm{margin:0;color:var(--ink-2)}
 .thumb{height:160px}
 .asset .thumb{flex:0 0 auto}
+
+/* ---------- 手感层：焦点、素材淡入、首屏骨架 ----------
+   这一层只做「看起来是成品」的细节，不改布局：
+   - 键盘用户必须看得见焦点在哪（:focus-visible，不影响鼠标点击的手感）；
+   - 真实素材大图先占位再淡入，避免灰块「闪一下」；
+   - 首屏数据到达前给骨架，而不是一片空白；
+   - 尊重系统的「减少动态效果」。 */
+:focus-visible{outline:2px solid var(--brand);outline-offset:2px;border-radius:6px}
+.btn:focus-visible,.navitem:focus-visible,.step:focus-visible,.linklike:focus-visible{outline-color:var(--brand-600)}
+::selection{background:rgba(91,91,214,.18)}
+
+/* 滚动条：细、静态，不抢视线 */
+.view::-webkit-scrollbar,.side::-webkit-scrollbar,.drawer::-webkit-scrollbar{width:10px;height:10px}
+.view::-webkit-scrollbar-thumb,.side::-webkit-scrollbar-thumb,.drawer::-webkit-scrollbar-thumb{
+  background:#d9dde8;border-radius:8px;border:3px solid transparent;background-clip:content-box}
+.view::-webkit-scrollbar-thumb:hover{background:#c3c9d8;background-clip:content-box}
+
+/* 真实素材淡入（.loaded 由 app.js 的事件代理加上，CSP 下没有内联脚本） */
+.thumb img.fill{opacity:0;transition:opacity .28s ease,transform .35s ease}
+.thumb img.fill.loaded{opacity:1}
+.thumb video.fill{opacity:1}
+.asset:hover .thumb img.fill.loaded{transform:scale(1.02)}
+
+/* 首屏骨架 */
+.boot{display:grid;gap:16px}
+.skel{background:linear-gradient(90deg,#eef1f7 25%,#f6f8fc 37%,#eef1f7 63%);
+  background-size:400% 100%;animation:shimmer 1.4s ease infinite;border-radius:10px}
+.skel.h24{height:24px;width:240px}
+.skel.h72{height:72px}
+.skel.h160{height:160px}
+@keyframes shimmer{0%{background-position:100% 0}100%{background-position:0 0}}
+
+@media (prefers-reduced-motion: reduce){
+  *,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;
+    transition-duration:.001ms!important}
+  .asset:hover .thumb img.fill.loaded{transform:none}
+}
