@@ -481,3 +481,15 @@ tr.row-quiet td{opacity:.55}
 
 /* 角色立绘是竖图：横向裁切会把脸裁掉，改成从上往下取景 */
 .asset .thumb img.fill{object-position:center top}
+
+/* 表单里跨两列的字段（单列时会自动变回一列） */
+.grid.g2 > .span2{grid-column:1 / -1}
+@media(max-width:720px){.grid.g2 > .span2{grid-column:auto}}
+
+/* 项目列表末尾的「新建」卡：虚线、低对比，hover 才变亮 */
+.new-tile{min-height:200px;display:flex;flex-direction:column;align-items:center;
+  justify-content:center;gap:8px;border:1px dashed var(--line);border-radius:var(--radius);
+  background:var(--panel-2);color:var(--muted);box-shadow:none;padding:20px}
+.new-tile:hover{border-color:var(--brand);color:var(--brand);background:var(--brand-soft)}
+.new-tile b{font-size:14px}
+.new-tile .ic{width:22px;height:22px}
