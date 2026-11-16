@@ -1120,8 +1120,12 @@ A.pages.overview = function(p){
       + '<div class="stat"><div class="l">' + A.icon("mic") + '配音</div><div class="v">'
       + status(cfg.tts_configured, "配音服务", lib.configured ? "未配置" : "内置语音") + '</div></div>'
       + '</div><div class="gap16"></div>';
-    if(lib.configured && !cfg.public_base_url_set){
-      h += A.banner("视频生成需要服务器的公网 https 地址：在下面「对外地址」里填一次即可（保存后立即生效）。");
+    if(lib.configured){
+      /* 这条必须说准：首帧是**上传**到上游对象存储的，公网地址只是退回方案。
+         之前这里写「视频生成需要公网地址」，直接把新用户引去折腾隧道。 */
+      h += A.banner("已接入 Liblib：图片与视频使用你自己的账户额度，平台不再扣积分。"
+        + "首帧会自动上传到上游对象存储，<b>不需要公网地址</b>；只有上传失败时才回退到下面的「对外地址」。",
+        "ok");
     }
     /* 对外地址：上游拉首帧图时走的就是它。做成页面可改而不是只认环境变量，
        是因为隧道域名每次启动都变——改环境变量要重启，重启后域名又变了。
@@ -1140,14 +1144,16 @@ A.pages.overview = function(p){
         + A.fInput("公网地址", "public_base_url", deployUrl,
             {placeholder:"https://xxx.trycloudflare.com"})
         + '</form>'
-        + '<div class="hint">本机调试可以用临时隧道，把它给出的 https 地址填到上面：</div>'
+        + '<div class="hint">平时不需要它：首帧会直接上传到上游。'
+        + '只有当上传失败（例如图片格式不被上传接口接受）时才用这里的公网地址兜底。'
+        + '需要兜底时可以起一个临时隧道：</div>'
         + '<div class="hint mono">cloudflared tunnel --url http://127.0.0.1:8001</div>'
         + '<div class="btnbar"><button class="btn primary sm" data-act="save-deploy">保存</button>'
         + '<button class="btn sm" data-act="copy-tunnel-cmd">复制隧道命令</button></div>';
     } else {
-      deployBody += '<div class="hint mt8">只有管理员可以修改；视频生成需要它，请联系部署人员。</div>';
+      deployBody += '<div class="hint mt8">只有管理员可以修改。它是退回方案：上传首帧失败时才会用到。</div>';
     }
-    h += card("对外地址 · 视频生成前提", deployBody);
+    h += card("对外地址（可选 · 上传失败时的兜底）", deployBody);
     h += '<div class="gap16"></div>';
     h += '<div class="grid g2"><div>';
     h += card("Liblib（图片与视频）", '<form id="liblib-form">'
