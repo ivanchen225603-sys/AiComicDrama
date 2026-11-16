@@ -724,7 +724,9 @@ A.pages.overview = function(p){
     if(!order.length){ h += A.empty('还没有片段，请先完成分镜。', "film"); return h; }
     var film = filmUrlOf(p);
     if(A.filmStale(p)){
-      h += '<div class="banner"><div><b>成片已过期</b>：合成之后内容有改动，请重新合成。</div></div>';
+      h += '<div class="banner"><div><b>成片比内容旧了</b>：改过顺序或时长后，需要重新合成一次，'
+        + '成片才会按新顺序排。</div>'
+        + '<button class="btn sm primary" data-act="preview-film">立即重新合成</button></div>';
     }
     if(film){
       h += card("成片预览", A.filmPlayer(film, p),
@@ -780,8 +782,9 @@ A.pages.overview = function(p){
         + ' 个镜头没有视频。</div><button class="btn sm" data-act="nav" data-page="generate">去生成</button></div>';
     }
     if(A.filmStale(p)){
-      h += '<div class="banner"><div><b>成片已过期</b>：合成之后内容有改动，请重新合成。</div>'
-        + '<button class="btn sm" data-act="nav" data-page="timeline">去剪辑</button></div>';
+      h += '<div class="banner"><div><b>成片比内容旧了</b>：你改过镜头顺序、时长或配音，'
+        + '但现在的成片还是改动前的那一版。重新合成一次，成片才会按新的顺序和时长排。</div>'
+        + '<button class="btn sm primary" data-act="preview-film">立即重新合成</button></div>';
     }
     var film = filmUrlOf(p);
     h += '<div class="split-wide"><div>';
