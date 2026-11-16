@@ -284,6 +284,9 @@ A.pages.overview = function(p){
           + '<button class="btn sm danger" data-act="delete-project" data-id="' + A.esc(x.id) + '">删除</button>'
           + '</div></div></div>';
       });
+      /* 只有一两个项目时右侧会空出一大片。放一张虚线「新建」卡：补白，也是入口。 */
+      h += '<button class="new-tile" data-act="new-project">' + A.icon("plus")
+        + '<b>新建项目</b><span class="hint">从一个想法、一篇小说开始</span></button>';
       h += '</div><div class="gap16"></div>';
     }
     var archived = A.DB.projects.filter(function(x){ return x.archived; });
@@ -323,18 +326,20 @@ A.pages.overview = function(p){
         ], p.outputResolution || "source")
       + A.fInput("集数", "eps", p.eps, {type:"number",min:1})
       + A.fInput("单集时长（秒）", "duration", p.duration, {type:"number",min:1})
-      + A.fInput("预算上限（积分）", "budget", p.budget, {type:"number",min:1})
+      + '<div class="span2">' + A.fInput("预算上限（积分）", "budget", p.budget,
+          {type:"number",min:1}) + '</div>'
       + '</div>'
       /* 只缩不放是刻意的：示例素材长边本来就 720（9:16 实际 405×720），
          选 1080p 也不会变大。放大只会用假分辨率骗人，所以代码不做上采样。 */
-      + '<div class="hint">分辨率只向下压、不放大：当前示例素材长边只有 720，所以选 720p 不会变化、'
-      + '选 1080p 也不会变大。要看到 1080p 效果需要素材本身达到该尺寸。</div>'
+      + '<div class="hint">分辨率只向下压、不放大：素材没到那个尺寸时，选项不会改变画质。</div>'
       + '</form></div>';
     h += card("项目概况", A.kv([
       ["剧本", p.script.frozenVersionId ? "已定稿" : "未定稿"],
       ["分镜锁定", p.shots.filter(function(s){ return s.state === "locked"; }).length + " / " + p.shots.length],
       ["待更新镜头", String(p.shots.filter(function(s){ return s.dirty; }).length)],
-      ["成片", p.exports.length + " 条"]])) + '</div>';
+      ["成片", (p.film && p.film.videoUrl)
+        ? ("已合成" + (p.exports.length ? " · 导出 " + p.exports.length + " 次" : ""))
+        : "未合成"]])) + '</div>';
     return h;
   };
 
