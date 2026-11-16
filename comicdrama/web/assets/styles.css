@@ -443,3 +443,14 @@ tr.row-held{background:#fffdf6}
   .crumb select{max-width:104px}
   .steps .step-line{min-width:10px;margin:0 2px}
 }
+
+/* ---------- 高级折叠区 ----------
+   可选项不该占第一屏：默认收起，需要的人点开即可（<details> 原生支持键盘与读屏）。 */
+details.adv{border:1px solid var(--line);border-radius:var(--radius);background:var(--panel-2)}
+details.adv>summary{cursor:pointer;padding:12px 16px;font-size:13px;color:var(--ink-2);
+  list-style:none;display:flex;align-items:center;gap:8px}
+details.adv>summary::-webkit-details-marker{display:none}
+details.adv>summary::before{content:"▸";color:var(--faint);transition:transform .15s}
+details.adv[open]>summary::before{transform:rotate(90deg)}
+details.adv>summary:hover{color:var(--ink)}
+details.adv .card{margin:0 12px 12px;box-shadow:none}
