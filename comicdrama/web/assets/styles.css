@@ -398,3 +398,48 @@ p.confirm{margin:0;color:var(--ink-2)}
 .film-meta{display:flex;flex-direction:column;gap:2px}
 .film-meta .banner{margin:0}
 @media(max-width:900px){.film-card{grid-template-columns:minmax(0,1fr)}}
+
+/* ---------- 任务表：失败与待复核要一眼看出来 ----------
+   之前失败行和成功行长得一样，只有 pill 颜色不同；行首加一道色条，
+   扫一眼就知道哪几条需要处理。 */
+tr.row-failed td:first-child{box-shadow:inset 3px 0 0 var(--danger)}
+tr.row-held td:first-child{box-shadow:inset 3px 0 0 var(--warn)}
+tr.row-failed{background:#fffafa}
+tr.row-held{background:#fffdf6}
+.wait{font-size:11.5px;color:var(--faint);margin-top:2px;font-variant-numeric:tabular-nums}
+
+/* ---------- 移动端手感（≤720px） ----------
+   触控目标不能小于 ~40px；表格与按钮在窄屏上要能点得准。 */
+@media(max-width:720px){
+  .btn.sm{height:34px;padding:0 12px;font-size:12.5px}
+  .btn{height:38px}
+  .navitem{padding:10px 10px;font-size:14px}
+  .step{gap:6px}
+  .toast{left:12px;right:12px;max-width:none;transform:translateY(-8px)}
+  .toast.show{transform:translateY(0)}
+  .page-head .btnbar{width:100%}
+  .page-head .btnbar .btn{flex:1 1 auto}
+  .asset .thumb{height:180px}
+  .sc-row{grid-template-columns:minmax(0,1fr);row-gap:8px}
+  .sc-row .btn{justify-self:flex-start}
+  .film-card{gap:12px}
+  .film-stage{justify-content:center}
+  .hero .btn{width:100%}
+  .hero>.btnbar>*, .hero>button{flex:1 1 auto}
+  tr.row-failed td:first-child, tr.row-held td:first-child{box-shadow:inset 2px 0 0 currentColor}
+}
+
+/* ---------- 顶部栏在窄屏的压缩顺序 ----------
+   430px 宽时「面包屑 + 钱包」会挤出屏幕，钱包被裁掉。让面包屑先收缩，
+   再隐藏「积分」单位字样，保证余额和账单按钮始终完整可见。 */
+@media(max-width:720px){
+  .crumb{flex:1 1 auto;min-width:0}
+  .crumb select{max-width:140px;min-width:0}
+}
+@media(max-width:480px){
+  .wallet{padding:3px 3px 3px 9px;gap:4px}
+  .wallet .unit{display:none}
+  .wallet .btn{height:26px;padding:0 8px;font-size:11.5px}
+  .crumb select{max-width:104px}
+  .steps .step-line{min-width:10px;margin:0 2px}
+}
