@@ -78,20 +78,6 @@
       try { html = A.pages[A.DB.ui.page](project); }
       catch(e){ html = A.banner('页面加载失败，请刷新后重试。', "danger"); }
     }
-    /* 真实素材加载完才淡入：load 不冒泡，只能用捕获阶段的事件代理。 */
-    if(!A._mediaWatched){
-      A._mediaWatched = true;
-      var viewNode = document.getElementById("view");
-      /* 测试用的假 DOM 没有事件系统：有就挂，没有就跳过（不能用 return 中断渲染）。 */
-      if(viewNode && typeof viewNode.addEventListener === "function"){
-        viewNode.addEventListener("load", function(ev){
-          var el = ev.target;
-          if(el && el.tagName === "IMG" && el.classList && el.classList.contains("fill")){
-            el.classList.add("loaded");
-          }
-        }, true);
-      }
-    }
     var view = document.getElementById("view");
     /* **内容没变就不重绘**：普通动作是「本地乐观渲染 + 服务端回包再渲染」两次，
        第二次的 HTML 往往和第一次完全一样。整页重绘会把 <video> 销毁重建，

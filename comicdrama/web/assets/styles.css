@@ -352,11 +352,11 @@ p.confirm{margin:0;color:var(--ink-2)}
   background:#d9dde8;border-radius:8px;border:3px solid transparent;background-clip:content-box}
 .view::-webkit-scrollbar-thumb:hover{background:#c3c9d8;background-clip:content-box}
 
-/* 真实素材淡入（.loaded 由 app.js 的事件代理加上，CSP 下没有内联脚本） */
-.thumb img.fill{opacity:0;transition:opacity .28s ease,transform .35s ease}
-.thumb img.fill.loaded{opacity:1}
-.thumb video.fill{opacity:1}
-.asset:hover .thumb img.fill.loaded{transform:scale(1.02)}
+/* 真实素材：**不做加载淡入**。
+   淡入依赖 img 的 load 事件加 .loaded，但缓存命中或事件早于监听时，
+   图片会一直停在 opacity:0——「画面空白」比「没有渐变」糟得多（实测踩到）。 */
+.thumb img.fill{opacity:1;transition:transform .35s ease}
+.asset:hover .thumb img.fill{transform:scale(1.02)}
 
 /* 首屏骨架 */
 .boot{display:grid;gap:16px}
@@ -370,7 +370,7 @@ p.confirm{margin:0;color:var(--ink-2)}
 @media (prefers-reduced-motion: reduce){
   *,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;
     transition-duration:.001ms!important}
-  .asset:hover .thumb img.fill.loaded{transform:none}
+  .asset:hover .thumb img.fill{transform:none}
 }
 
 /* ---------- 总览 hero 的按钮层级 ----------
@@ -478,3 +478,6 @@ table.compact th,table.compact td{padding:8px 12px}
 
 /* 账单里的「没花钱的已释放记录」：保留可查，但退到背景 */
 tr.row-quiet td{opacity:.55}
+
+/* 角色立绘是竖图：横向裁切会把脸裁掉，改成从上往下取景 */
+.asset .thumb img.fill{object-position:center top}
