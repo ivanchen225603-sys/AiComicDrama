@@ -670,7 +670,8 @@ test('积分页：结算部署下未通过审核的凭据必须写明已扣费�
   assert.match(html, /未通过审核/);
   assert.match(html, /该次生成未通过内容审核，本次已按规则结算，实际扣费 300 积分/);
   assert.doesNotMatch(html, /积分已全额退回/, '钱实际扣了，不能说已全额退回');
-  assert.match(html, /<td class="num">360<\/td><td class="num">300<\/td><\/tr>/, '实扣列必须是真实扣费');
+  /* 行尾多了「上游」列，用 360/300 相邻判断即可，不锁死整行结构。 */
+  assert.match(html, /<td class="num">360<\/td><td class="num">300<\/td>/, '实扣列必须是真实扣费');
 });
 
 /* 镜头卡片上的「未通过审核」提示同样不能把结算说成退款。
