@@ -457,3 +457,8 @@ details.adv .card{margin:0 12px 12px;box-shadow:none}
 
 /* 空状态里的行动按钮：居中，别贴边 */
 .empty .btnbar{justify-content:center;margin-top:14px}
+
+/* 成片卡片下方的元信息条：时间 / 规格 / 时长 / 重新合成 */
+.film-strip{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:12px;
+  padding-top:12px;border-top:1px solid var(--line-2);font-size:12px;color:var(--muted)}
+.film-strip .btn{margin-left:auto}
