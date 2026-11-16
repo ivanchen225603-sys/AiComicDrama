@@ -1161,8 +1161,9 @@ A.pages.overview = function(p){
     } else {
       deployBody += '<div class="hint mt8">只有管理员可以修改。它是退回方案：上传首帧失败时才会用到。</div>';
     }
-    h += card("对外地址（可选 · 上传失败时的兜底）", deployBody);
-    h += '<div class="gap16"></div>';
+    /* 对外地址是**兜底**，不是首次使用的必经步骤：先让用户看到该填的密钥，
+       把这块收进页尾的折叠区，避免「一个可选配置占满第一屏」。 */
+    var deployCard = card("对外地址（可选 · 上传失败时的兜底）", deployBody);
     h += '<div class="grid g2"><div>';
     h += card("Liblib（图片与视频）", '<form id="liblib-form">'
         + A.fInput("AccessKey", "access", "", {placeholder: lib.access_key || "在 Liblib 开放平台获取"})
@@ -1200,6 +1201,8 @@ A.pages.overview = function(p){
         + '</div>',
       status(llm.configured, "已配置", "未配置"));
     h += '</div></div>';
+    h += '<details class="adv mt14"><summary>高级：对外地址（可选）</summary>'
+      + '<div class="gap16"></div>' + deployCard + '</details>';
     return h;
   };
 
