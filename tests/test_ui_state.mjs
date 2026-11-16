@@ -778,7 +778,9 @@ test('模型设置页：未配置显示示例与内置，配置后只显示打�
   html = app.pages.models(app.project());
   assert.match(html, /placeholder="••••Mngyw"/);
   assert.match(html, /value=""/, '密钥输入框不回显原值');
-  assert.match(html, /公网 https 地址/);
+  /* 首帧是上传到上游 OSS 的，公网地址只是兜底：文案不能再说「必须填」。 */
+  assert.match(html, /不需要公网地址/);
+  assert.match(html, /上传失败时才回退/);
   assert.match(html, /data-act="clear-credentials" data-scope="liblib"/);
   assert.match(html, /data-act="test-credentials"/);
 });
