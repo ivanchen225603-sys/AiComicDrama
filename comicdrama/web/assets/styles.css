@@ -180,8 +180,13 @@ textarea{resize:vertical;min-height:88px;line-height:1.7}
 .media-row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:8px}
 .media-preview{max-width:260px;max-height:190px;border:1px solid var(--line);border-radius:8px;background:#000}
 .media-row audio{width:260px}
-.player{background:#0b1020;border-radius:12px;overflow:hidden}
-.player video{display:block;width:100%;max-height:440px;background:#000}
+/* 舞台上大多数成片是 9:16。之前 width:100% 把竖屏视频放进满宽黑盒，
+   两边大片黑边；现在让容器跟着视频比例走，播放器只包住画面本身。 */
+.player{background:#0b1020;border-radius:12px;overflow:hidden;width:max-content;
+  max-width:100%;margin:0 auto}
+.player video{display:block;width:auto;max-width:100%;max-height:min(60vh,460px);
+  background:#000}
+@media(max-width:720px){.player{width:100%}}
 
 /* ---------- 统计 / 流程 ---------- */
 .stat{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px;box-shadow:var(--shadow-sm)}
@@ -366,3 +371,29 @@ p.confirm{margin:0;color:var(--ink-2)}
     transition-duration:.001ms!important}
   .asset:hover .thumb img.fill.loaded{transform:none}
 }
+
+/* ---------- 总览 hero 的按钮层级 ----------
+   之前 .hero .btn 把所有按钮都变成白底，主 CTA（一键成片）和次按钮看起来一样。
+   现在：主 CTA 是实心白底 + 阴影，次按钮是半透明描边。 */
+.hero .btn.primary{background:#fff;color:var(--brand-600);border-color:#fff;font-weight:700;
+  box-shadow:0 8px 20px rgba(24,20,80,.22)}
+.hero .btn.primary:hover{background:#f6f5ff;color:var(--brand-600)}
+.hero .btn.hero-ghost{background:rgba(255,255,255,.16);color:#fff;border-color:rgba(255,255,255,.42)}
+.hero .btn.hero-ghost:hover{background:rgba(255,255,255,.26);color:#fff}
+.hero .meta b{display:inline;font-size:20px;margin-right:2px}
+.hero .meta .hint{opacity:.75;font-size:11px}
+
+/* 自检卡片的行：文字在左、按钮定宽在右（.row>*{flex:1} 会把按钮撑满） */
+.sc-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:center;
+  padding:10px 0;border-bottom:1px solid var(--line-2)}
+.sc-row:last-child{border-bottom:0}
+.sc-row .btn{white-space:nowrap}
+
+/* ---------- 最新成片：播放器 + 元信息 ---------- */
+.film-card{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:20px;align-items:start}
+.film-stage{background:transparent;display:flex;justify-content:flex-start}
+.film-stage .player{max-height:min(52vh,420px)}
+.film-stage .player{background:transparent;margin:0}
+.film-meta{display:flex;flex-direction:column;gap:2px}
+.film-meta .banner{margin:0}
+@media(max-width:900px){.film-card{grid-template-columns:minmax(0,1fr)}}

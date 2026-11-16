@@ -140,6 +140,11 @@
   /* 地址栏里的 #页面名 优先于上次停留的页面。 */
   A.pageFromHash = function(){
     var id = (typeof location !== "undefined" && location.hash || "").replace(/^#/, "");
+    /* 也接受 ?page=generate：没有前端路由的静态页里，查询串比 hash 更好用
+       （服务端日志、分享链接、自动化截图都会保留查询串）。 */
+    if(!id){
+      try{ id = new URLSearchParams(location.search).get("page") || ""; }catch(e){ id = ""; }
+    }
     return A.PAGES.some(function(p){ return p.id === id; }) ? id : "";
   };
   A.goStep = function(n){ A.DB.ui.step = n; A.nav(A.STEPS[n-1].page); };
