@@ -454,3 +454,6 @@ details.adv>summary::before{content:"▸";color:var(--faint);transition:transfor
 details.adv[open]>summary::before{transform:rotate(90deg)}
 details.adv>summary:hover{color:var(--ink)}
 details.adv .card{margin:0 12px 12px;box-shadow:none}
+
+/* 空状态里的行动按钮：居中，别贴边 */
+.empty .btnbar{justify-content:center;margin-top:14px}

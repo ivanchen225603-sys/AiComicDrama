@@ -58,8 +58,12 @@
       return '<div class="kv"><span>'+A.esc(r[0])+'</span><b>'+(r[2] ? r[1] : A.esc(r[1]))+'</b></div>';
     }).join("");
   };
-  A.empty = function(msg, icon){
-    return '<div class="empty">' + A.icon(icon || "inbox") + msg + '</div>';
+  /* 空状态要么告诉用户「下一步点哪」，要么就别出现——只写「暂无数据」等于把人晾在这。
+     `action` 是一段已经拼好的 HTML（调用方负责转义文案）。 */
+  A.empty = function(msg, icon, action){
+    return '<div class="empty">' + A.icon(icon || "inbox") + msg
+      + (action ? '<div class="btnbar" data-empty-action>' + action + '</div>' : '')
+      + '</div>';
   };
   A.banner = function(html, kind){
     return '<div class="banner' + (kind ? " " + kind : "") + '"><div>' + html + '</div></div>';
