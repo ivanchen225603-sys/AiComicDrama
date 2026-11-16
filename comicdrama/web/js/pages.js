@@ -448,14 +448,25 @@ A.pages.overview = function(p){
         + '<td class="nowrap">' + s.dur + 's</td><td class="nowrap">' + A.esc(s.size) + '</td>'
         + '<td class="mw200">' + A.esc(s.desc) + '</td>'
         + '<td class="hint mw120">' + A.esc(s.line || "—") + '</td><td class="nowrap">' + A.esc(s.move) + '</td>'
-        + '<td>' + s.refs.map(function(r){ return '<span class="tag">' + A.esc(String(r).replace(/^@[^:]*:/, "")) + '</span>'; }).join("") + '</td>'
+        + '<td><div class="refs">' + (function(){
+            /* 一行放不下就换行 → 行高忽高忽低。这里最多显示两个，其余收成 +N。 */
+            var list = s.refs.map(function(r){ return String(r).replace(/^@[^:]*:/, ""); });
+            var shown = list.slice(0, 2).map(function(r){
+              return '<span class="tag">' + A.esc(r) + '</span>';
+            }).join("");
+            var more = list.length > 2
+              ? '<span class="tag gray" title="' + A.esc(list.slice(2).join(" / ")) + '">+'
+                + (list.length - 2) + '</span>'
+              : "";
+            return shown + more;
+          })() + '</div></td>'
         + '<td>' + (busyShot ? A.pill("running") : A.pill(s.state)) + '</td>'
         + '<td><div class="row-actions nowrap">'
         + '<button class="btn sm" data-act="edit-shot" data-id="' + A.esc(s.id) + '">编辑</button>'
         + '<button class="btn sm" data-act="toggle-shot-lock" data-id="' + A.esc(s.id) + '">' + (s.state === "locked" ? "解锁" : "锁定") + '</button>'
-        + '<button class="btn sm ghost" data-act="move-shot" data-id="' + A.esc(s.id) + '" data-dir="-1" title="上移">↑</button>'
-        + '<button class="btn sm ghost" data-act="move-shot" data-id="' + A.esc(s.id) + '" data-dir="1" title="下移">↓</button>'
-        + '<button class="btn sm ghost danger" data-act="delete-shot" data-id="' + A.esc(s.id) + '">删除</button>'
+        + '<button class="btn sm icon-btn" data-act="move-shot" data-id="' + A.esc(s.id) + '" data-dir="-1" title="上移">↑</button>'
+        + '<button class="btn sm icon-btn" data-act="move-shot" data-id="' + A.esc(s.id) + '" data-dir="1" title="下移">↓</button>'
+        + '<button class="btn sm danger" data-act="delete-shot" data-id="' + A.esc(s.id) + '">删除</button>'
         + '</div></td></tr>';
     });
     h += '</tbody></table></div></div>';
@@ -852,8 +863,11 @@ A.pages.overview = function(p){
         '<button class="btn primary" data-act="nav" data-page="generate">去画面生成</button>');
       return h;
     }
-    h += '<div class="card flush"><div class="scroll-x"><table><thead><tr>'
-      + '<th>项目</th><th>镜头</th><th>类型</th><th>状态</th><th>阶段</th><th>创建时间</th><th></th></tr></thead><tbody>';
+    /* 只有一个项目时，「项目」列每行都写同一个名字——去掉它，把宽度让给真正有用的列。 */
+    var showProject = A.activeProjects().length > 1;
+    h += '<div class="card flush"><div class="scroll-x"><table class="compact"><thead><tr>'
+      + (showProject ? '<th>项目</th>' : '')
+      + '<th>镜头</th><th>类型</th><th>状态</th><th>阶段</th><th>创建时间</th><th></th></tr></thead><tbody>';
     /* 「阶段」列不画百分比：后端只在完成时置 100，中间的 0 画成进度条就是假信息。
        这里给出人话的阶段，等待时长在任务卡的「已等待」里。 */
     var STAGE_TEXT = {queued:"排队中", running:"已提交上游", in_flight:"已提交上游",
@@ -863,12 +877,16 @@ A.pages.overview = function(p){
       var proj = A.project(t.projectId);
       var rowCls = t.state === "failed" ? ' class="row-failed"'
         : (t.state === "held" ? ' class="row-held"' : "");
-      h += '<tr' + rowCls + '><td>' + A.esc(proj ? proj.name : "—") + '</td>'
+      h += '<tr' + rowCls + '>'
+        + (showProject ? (A.activeProjects().length > 1 ? '<td>' + A.esc(proj ? proj.name : "—") + '</td>' : '') : '')
         + '<td>' + A.esc(proj ? shotLabel(proj, t.shotId) : t.shotId) + '</td>'
         + '<td>' + A.esc(String(t.type || "关键帧").replace(/\s*t2i/i, "")) + '</td>'
         + '<td>' + A.pill(t.state) + '</td>'
         + '<td class="mw110 hint" title="' + A.esc(String(t.note || "")) + '">'
-        + A.esc(STAGE_TEXT[t.state] || t.state)
+        /* 终态不再重复写「已完成」——状态列已经说了。只有还在跑的才需要「阶段」。 */
+        + ((t.state === "succeeded" || t.state === "failed" || t.state === "cancelled"
+            || t.state === "released") ? '<span class="faint">—</span>'
+            : A.esc(STAGE_TEXT[t.state] || t.state))
         /* 在飞/待复核的任务显示「已等待 X」：没有进度百分比，但用户至少知道等了多久。 */
         + ((t.state === "queued" || t.state === "running" || t.state === "in_flight"
             || t.state === "held")
@@ -881,7 +899,7 @@ A.pages.overview = function(p){
         + ((t.state === "failed" || t.state === "held") ? '<button class="btn sm" data-act="retry-task" data-id="' + A.esc(t.id) + '">' + (t.state === "held" ? "重试（可能二次计费）" : "重试") + '</button>' : "")
         + ((t.state === "queued" || t.state === "running" || t.state === "draft" || t.state === "quoted") && !t.settled
             ? '<button class="btn sm danger" data-act="cancel-task" data-id="' + A.esc(t.id) + '">取消</button>' : "")
-        + (proj ? '<button class="btn sm ghost" data-act="goto-shot" data-id="' + A.esc(t.shotId) + '" data-project="' + A.esc(t.projectId) + '">查看镜头</button>' : "")
+        + (proj ? '<button class="btn sm" data-act="goto-shot" data-id="' + A.esc(t.shotId) + '" data-project="' + A.esc(t.projectId) + '">查看镜头</button>' : "")
         + '</div></td></tr>';
     });
     h += '</tbody></table></div></div>';
@@ -1008,7 +1026,10 @@ A.pages.overview = function(p){
     h += rechargeCard();
     h += ordersCard();
     h += card("消费记录", !charges.length ? '<div class="hint">暂无消费记录</div>'
-      : table('<th>日期</th><th>项目</th><th>内容</th><th>状态</th><th class="num">冻结</th><th class="num">实扣</th>',
+      : table('<th>日期</th>'
+          + (A.activeProjects().length > 1 ? '<th>项目</th>' : '')
+          + '<th>内容</th><th>状态</th><th class="num">冻结</th><th class="num">实扣</th>'
+          + '<th class="num" title="Liblib 实际扣掉的积分（自带密钥时这里是真金白银）">上游</th>',
           charges.map(function(c){
             var proj = A.project(c.projectId);
             var st = c.state || "settled";
@@ -1039,10 +1060,18 @@ A.pages.overview = function(p){
                 + '" data-outcome="succeeded" data-cap="' + c.cap + '">已执行，结算</button>'
                 + '</div>';
             }
-            return '<tr><td>' + A.esc(String(c.day || "")) + '</td><td>' + A.esc(proj ? proj.name : "—") + '</td>'
+            /* 「实扣」是平台积分（自带密钥时恒为 0），而用户真正花掉的是**上游积分**。
+               之前页面上一片 0，看起来像没花钱——补一列上游真值。 */
+            var upstream = (typeof c.upstreamPoints === "number" && c.upstreamPoints > 0)
+              ? String(c.upstreamPoints) : "—";
+            /* 已释放 / 已取消且没花上游钱的行：留着备查，但视觉上退到背景，别和真金白银抢注意力。 */
+            var quiet = (st === "released" || st === "cancelled") && upstream === "—";
+            return '<tr' + (quiet ? ' class="row-quiet"' : '') + '><td>' + A.esc(String(c.day || "")) + '</td>'
+              + (A.activeProjects().length > 1 ? '<td>' + A.esc(proj ? proj.name : "—") + '</td>' : '')
               + '<td>' + A.esc(A.actionLabel(c.action)) + note + '</td>'
               + '<td>' + A.pill(st, rejected ? "未通过审核" : (st === "pending_review" ? "待确认" : null)) + '</td>'
-              + '<td class="num">' + c.cap + '</td><td class="num">' + (st === "settled" ? c.cost : "—") + '</td></tr>';
+              + '<td class="num">' + c.cap + '</td><td class="num">' + (st === "settled" ? c.cost : "—") + '</td>'
+              + '<td class="num">' + upstream + '</td></tr>';
           }).join("")));
     h += card("积分流水", !L.tx.length ? '<div class="hint">暂无流水</div>'
       : table('<th>时间</th><th>类型</th><th>说明</th><th class="num">变动</th>',
