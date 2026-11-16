@@ -771,7 +771,8 @@ A.pages.overview = function(p){
   /* ---------- 10 审片与导出 ---------- */
   A.pages.qa = function(p){
     var passed = p.qa.filter(Boolean).length;
-    var h = A.pageHead("审片与导出", "",
+    var h = A.pageHead("审片与导出",
+      p.shots.length + " 个镜头 · 共 " + totalDur(p) + " 秒 · 已导出 " + p.exports.length + " 次",
       '<button class="btn danger" data-act="return-reshoot">退回重拍</button>'
       + '<button class="btn primary" data-act="export-film">' + A.icon("download") + '导出成片</button>');
     if(A.DB.datasource === "server" && p.shots.length && A.shotsWithoutVideo(p)){
@@ -785,9 +786,21 @@ A.pages.overview = function(p){
     var film = filmUrlOf(p);
     h += '<div class="split-wide"><div>';
     if(film){
-      h += card("成片", A.filmPlayer(film, p));
+      var info = p.film || {};
+      h += card("成片", A.filmPlayer(film, p)
+        + '<div class="film-strip">'
+        + '<span>合成于 ' + A.esc(info.at || "—") + '</span>'
+        + '<span>' + A.esc(p.ratio) + ' · ' + A.esc(p.res) + '</span>'
+        + '<span>' + totalDur(p) + ' 秒</span>'
+        + '<button class="btn sm" data-act="preview-film">重新合成</button>'
+        + '</div>');
+    } else {
+      h += card("成片", A.empty('还没有成片。所有镜头都有视频后会自动合成，也可以在这里手动合成。',
+        "film", '<button class="btn primary" data-act="preview-film">合成成片</button>'));
     }
-    h += card("导出记录（" + p.exports.length + "）", !p.exports.length ? A.empty('还没有导出记录。', "film")
+    h += card("导出记录（" + p.exports.length + "）",
+      !p.exports.length ? A.empty('还没有导出记录。导出的每个版本都会留在这里，方便对比与回滚。',
+        "film", '<button class="btn primary" data-act="export-film">导出成片</button>')
       : table('<th>时间</th><th>名称</th><th>规格</th><th class="num">镜头</th><th class="num">时长</th><th>AI 标识</th><th></th>',
           p.exports.map(function(e){
             /* 离线示例成片不是模型产物，不显示「AI 生成」；真实成片照常标注。
