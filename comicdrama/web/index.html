@@ -27,13 +27,17 @@
     </header>
     <nav class="steps" id="steps"></nav>
     <div class="busybar" id="busybar" hidden></div>
-    <main class="view"><div class="wrap" id="view"></div></main>
+    <main class="view"><div class="wrap" id="view"><div class="boot" aria-hidden="true">
+      <div class="skel h24"></div>
+      <div class="skel h72"></div>
+      <div class="skel h160"></div>
+    </div></div></main>
   </section>
 </div>
 
 <div class="drawer" id="drawer"></div>
-<div class="modal-mask" id="modal-mask" hidden><div class="modal" id="modal"></div></div>
-<div class="toast" id="toast"></div>
+<div class="modal-mask" id="modal-mask" role="dialog" aria-modal="true" hidden><div class="modal" id="modal"></div></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script src="js/core.js"></script>
 <script src="js/store.js"></script>

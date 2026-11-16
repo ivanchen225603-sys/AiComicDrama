@@ -558,23 +558,39 @@ A.pages.overview = function(p){
         }
         h += '</div>';
       }
-      h += '<div class="btnbar">'
-        /* 前置条件不满足时**不要让人点了才失败**：
-           没有锁定、没有关键帧都生成不了视频，按钮就该是禁用的，并把原因写在旁边。
-           （服务端仍会再校验一次——界面只负责省掉一次白点的等待。） */
-        + (function(){
-            if(!s.videoUrl && (s.state !== "locked" || !s.imageUrl)){
-              var why = s.state !== "locked" ? "先锁定镜头" : "先生成关键帧";
-              return A.genBtn("生成视频", "image-to-video",
-                ' data-id="' + A.esc(s.id) + '" disabled', "sm primary")
-                + '<span class="hint">' + A.esc(why) + '</span>';
-            }
-            return A.genBtn(s.videoUrl ? "重新生成视频" : "生成视频", "image-to-video",
-              ' data-id="' + A.esc(s.id) + '"' + (busyShot ? ' disabled' : ''), "sm primary");
-          })()
-        + (t && t.settled ? '<button class="btn sm" data-act="reroll-task" data-id="' + A.esc(t.id) + '">重绘关键帧</button>' : '')
-        + ((t && (t.state === "failed" || t.state === "held")) ? '<button class="btn sm" data-act="retry-task" data-id="' + A.esc(t.id) + '">' + (t.state === "held" ? "重试（可能二次计费）" : "重试") + '</button>' : '')
-        + (t && t.state === "held" ? '<button class="btn sm" data-act="release-held" data-id="' + A.esc(t.id) + '">释放</button>' : '')
+      /* 动作层级：一张卡只留**一个**「下一步」，其余降级为次要按钮。
+         之前四个按钮平铺（生成视频 / 重绘 / 重试 / 释放），用户要自己判断该点哪个；
+         按状态给出唯一主行动，卡片就从「按钮堆」变成流程上的下一步。 */
+      h += '<div class="btnbar">';
+      if(busyShot){
+        /* 保留按钮但禁用：布局不跳，用户也能看出「这里本来有个动作，现在在跑」。 */
+        h += '<button class="btn sm primary" disabled>生成中…</button>'
+          + '<span class="hint">完成后自动更新</span>';
+      } else if(s.state !== "locked"){
+        h += '<button class="btn sm primary" data-act="toggle-shot-lock" data-id="'
+          + A.esc(s.id) + '">锁定镜头</button>';
+      } else if(!s.imageUrl){
+        h += '<button class="btn sm primary" data-act="submit-tasks">生成关键帧</button>'
+          + '<span class="hint">按上方批量生成</span>';
+      } else if(!s.videoUrl){
+        h += A.genBtn("生成视频", "image-to-video",
+          ' data-id="' + A.esc(s.id) + '"', "sm primary");
+      } else {
+        h += '<button class="btn sm" data-act="toggle-shot-lock" data-id="' + A.esc(s.id)
+          + '">重新编辑</button>'
+          + A.genBtn("重新生成视频", "image-to-video",
+            ' data-id="' + A.esc(s.id) + '"', "sm");
+      }
+      h += (t && t.settled && s.imageUrl
+          ? '<button class="btn sm" data-act="reroll-task" data-id="' + A.esc(t.id) + '">重绘关键帧</button>'
+          : '')
+        + ((t && (t.state === "failed" || t.state === "held"))
+          ? '<button class="btn sm' + (t.state === "failed" ? ' primary' : '') + '" data-act="retry-task" data-id="'
+            + A.esc(t.id) + '">' + (t.state === "held" ? "重试（可能二次计费）" : "重试") + '</button>'
+          : '')
+        + (t && t.state === "held"
+          ? '<button class="btn sm" data-act="release-held" data-id="' + A.esc(t.id) + '">释放</button>'
+          : '')
         + '</div>'
         + (t && t.state === "failed"
             ? '<div class="hint mt8">上次失败：' + A.esc(shortNote(t.note))

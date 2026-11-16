@@ -641,7 +641,7 @@ App.mediaTile = function(url, kind, seed, w, h, cap, badge, poster){
         + label + '</div>';
     }
     return '<div class="thumb" data-h="'+h+'"><img src="'+App.esc(url)+'" alt="'+App.esc(cap||"真实素材")+'" '
-      + 'class="fill">'
+      + 'class="fill" loading="lazy" decoding="async">'
       + label + '</div>';
   }
   return App.art(seed, w, h, cap);

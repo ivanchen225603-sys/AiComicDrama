@@ -1111,8 +1111,8 @@ test('画面生成页：没有关键帧或未锁定时，「生成视频」是�
   p.shots[2].imageUrl = 'k.png';
   p.shots[2].videoUrl = '';
   const html = app.pages.generate(p);
-  assert.match(html, /先锁定镜头/, '草稿镜头要说清是没锁定');
-  assert.match(html, /先生成关键帧/, '锁定但没图的镜头要说清缺关键帧');
+  assert.match(html, /锁定镜头/, '草稿镜头的主行动应该是锁定');
+  assert.match(html, /生成关键帧/, '锁定但没图的镜头，主行动指向生成关键帧');
   // 已有关键帧的镜头：按钮可用，不带 disabled
   const ok = html.split('生成视频').length;
   assert.ok(ok >= 3, '三类镜头都应渲染出一个按钮位');

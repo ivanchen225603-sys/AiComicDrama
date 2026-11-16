@@ -78,6 +78,20 @@
       try { html = A.pages[A.DB.ui.page](project); }
       catch(e){ html = A.banner('页面加载失败，请刷新后重试。', "danger"); }
     }
+    /* 真实素材加载完才淡入：load 不冒泡，只能用捕获阶段的事件代理。 */
+    if(!A._mediaWatched){
+      A._mediaWatched = true;
+      var viewNode = document.getElementById("view");
+      /* 测试用的假 DOM 没有事件系统：有就挂，没有就跳过（不能用 return 中断渲染）。 */
+      if(viewNode && typeof viewNode.addEventListener === "function"){
+        viewNode.addEventListener("load", function(ev){
+          var el = ev.target;
+          if(el && el.tagName === "IMG" && el.classList && el.classList.contains("fill")){
+            el.classList.add("loaded");
+          }
+        }, true);
+      }
+    }
     var view = document.getElementById("view");
     /* 重绘会重建整个 DOM：正在输入的名字 / 描述会被替换掉元素，光标和焦点一起丢，
        用户下次输入就落到别处。这里记住「焦点在哪个 name、光标在哪」再恢复。 */
