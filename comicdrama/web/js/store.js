@@ -122,7 +122,7 @@
           {id:"x5", seed:true, time:"11-09 10:31", kind:"release", label:"生成失败释放预占", amount:60,   note:"上游明确拒绝，未执行"}
         ]
       },
-      ui:{page:"overview", step:1, assetTab:"characters", selectedShot:"S1", taskFilter:"all", navClosed:false}
+      ui:{page:"storyboard", step:4, assetTab:"characters", selectedShot:null, taskFilter:"all", navClosed:false}
     };
   };
 
