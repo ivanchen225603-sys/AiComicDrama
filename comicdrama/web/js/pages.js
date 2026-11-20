@@ -137,7 +137,7 @@
         + '<div class="hint mt8">每步右侧都有说明；完成一步会自动推进。</div>',
         '<button class="btn primary sm" data-act="onboard-dismiss">知道了，开始创作</button>');
     }
-    h += '<div class="hero"><div><h1>' + A.esc(p.name) + '</h1>'
+    h += '<div class="hero' + (/^p-demo(?:-|$)/.test(p.id) ? ' demo-hero' : '') + '"><div><h1>' + A.esc(p.name) + '</h1>'
       + '<p>第 ' + p.season + ' 季 · 第 ' + p.episode + ' 集 · ' + A.esc(p.episodeTitle) + ' · '
       + A.esc(p.style) + ' · ' + A.esc(p.ratio) + '</p>'
       + '<div class="meta"><div><b>' + doneSteps + ' / 6</b>完成步骤</div>'
@@ -344,55 +344,69 @@
   };
 
   /* ---------- 6 分镜 ---------- */
+  function sampleFrame(project, shot){
+    var match = /^S([1-8])(?:-|$)/.exec(shot.id);
+    if(!/^p-demo(?:-|$)/.test(project.id) || !match) return "";
+    return "assets/harbor/0" + match[1] + ".webp";
+  }
+
   A.pages.storyboard = function(p){
+    var tools = '<button class="btn sm" data-act="resplit-shots">按剧本更新</button>'
+      + A.genBtn("AI 重新分镜", "resplit-shots-v2", "", "sm")
+      + '<button class="btn sm accent" data-act="add-shot">' + A.icon("plus") + '新增镜头</button>';
+    if(!p.shots.length) return A.pageHead("分镜", "", tools) + A.empty("还没有镜头，可新增镜头或从剧本拆分。", "grid");
+
+    var s = A.shotById(p, A.DB.ui.selectedShot)
+      || p.shots.find(function(shot){ return /^S2(?:-|$)/.test(shot.id) && /^p-demo(?:-|$)/.test(p.id); })
+      || p.shots[0];
+    var idx = p.shots.indexOf(s);
+    var id = A.esc(s.id);
+    var number = String(idx + 1).padStart(2, "0");
+    var refImage = sampleFrame(p, s);
+    if(refImage === "assets/harbor/02.webp") refImage = "assets/harbor-letter.webp";
+    var media = s.videoUrl
+      ? '<video controls playsinline ' + (A.boardPlaying ? 'autoplay muted ' : '') + 'preload="metadata" src="' + A.esc(A.frameUrl(s.videoUrl)) + '"'
+          + (s.imageUrl ? ' poster="' + A.esc(s.imageUrl) + '"' : '') + '></video>'
+      : s.imageUrl || refImage
+        ? '<img class="' + (s.imageUrl ? '' : 'sample-image') + '" src="' + A.esc(s.imageUrl || refImage) + '" alt="' + A.esc(s.desc) + '">'
+        : '<div class="monitor-empty">' + A.icon("image") + '这个镜头还没有画面</div>';
+    var strip = p.shots.map(function(shot, i){
+      var src = shot.imageUrl || (!shot.videoUrl && sampleFrame(p, shot));
+      var busy = A.isBusy(p.id, "shot", shot.id);
+      return '<button class="take" data-act="select-shot" data-id="' + A.esc(shot.id)
+        + '" aria-pressed="' + (s === shot) + '" title="' + A.esc(shot.desc) + '"><span class="take-meta"><b>'
+        + String(i + 1).padStart(2, "0") + '</b><small>' + A.esc(shot.dur) + 's</small></span>'
+        + (src ? '<img src="' + A.esc(src) + '" alt="" loading="lazy">' : '<span class="take-empty">' + A.icon("film") + '</span>')
+        + '<small>' + A.esc(busy ? "生成中" : shot.size) + '</small></button>';
+    }).join("");
     var warns = A.continuityWarnings(p);
-    var h = A.pageHead("分镜", p.shots.length + " 个镜头 · 共 " + totalDur(p) + " 秒",
-      '<button class="btn" data-act="resplit-shots">按剧本更新</button>'
-      + A.genBtn("AI 重新分镜", "resplit-shots-v2", "", "")
-      + '<button class="btn primary" data-act="add-shot">' + A.icon("plus") + '新增镜头</button>');
-    if(warns.length) h += A.banner(warns.map(A.esc).join("<br>"));
-    if(!p.shots.length){ h += A.empty('还没有分镜，可以新增镜头，或在剧本完成后使用 AI 分镜。', "grid"); return h; }
-    h += '<div class="card flush">' + '<div class="scroll-x"><table><thead><tr>'
-      + '<th class="num">#</th><th>时长</th><th>景别</th><th>画面</th><th>台词</th><th>运镜</th><th>角色 / 场景</th><th>状态</th><th></th>'
-      + '</tr></thead><tbody>';
-    p.shots.forEach(function(s, i){
-      var sel = A.DB.ui.selectedShot === s.id;
-      var busyShot = A.isBusy(p.id, "shot", s.id);
-      h += '<tr' + (sel ? ' class="sel"' : '') + '>'
-        + '<td class="num"><button class="linklike" data-act="select-shot" data-id="' + A.esc(s.id) + '">' + (i + 1) + '</button></td>'
-        + '<td class="nowrap">' + s.dur + 's</td><td class="nowrap">' + A.esc(s.size) + '</td>'
-        + '<td class="mw200">' + A.esc(s.desc) + '</td>'
-        + '<td class="hint mw120">' + A.esc(s.line || "—") + '</td><td class="nowrap">' + A.esc(s.move) + '</td>'
-        + '<td>' + s.refs.map(function(r){ return '<span class="tag">' + A.esc(String(r).replace(/^@[^:]*:/, "")) + '</span>'; }).join("") + '</td>'
-        + '<td>' + (busyShot ? A.pill("running") : A.pill(s.state)) + '</td>'
-        + '<td><div class="row-actions nowrap">'
-        + '<button class="btn sm" data-act="edit-shot" data-id="' + A.esc(s.id) + '">编辑</button>'
-        + '<button class="btn sm" data-act="toggle-shot-lock" data-id="' + A.esc(s.id) + '">' + (s.state === "locked" ? "解锁" : "锁定") + '</button>'
-        + '<button class="btn sm ghost" data-act="move-shot" data-id="' + A.esc(s.id) + '" data-dir="-1" title="上移">↑</button>'
-        + '<button class="btn sm ghost" data-act="move-shot" data-id="' + A.esc(s.id) + '" data-dir="1" title="下移">↓</button>'
-        + '<button class="btn sm ghost danger" data-act="delete-shot" data-id="' + A.esc(s.id) + '">删除</button>'
-        + '</div></td></tr>';
-    });
-    h += '</tbody></table></div></div>';
-    var s = A.shotById(p, A.DB.ui.selectedShot) || p.shots[0];
-    if(s){
-      var idx = p.shots.indexOf(s);
-      var media = s.videoUrl ? A.mediaTile(s.videoUrl, "video", (idx + 1) * 7, 300, 220, "", undefined, s.imageUrl)
-        : A.mediaTile(s.imageUrl || "", "image", (idx + 1) * 7, 300, 220, "");
-      h += '<div class="split-wide"><div class="card"><div class="card-head"><h2>镜头 ' + (idx + 1) + '</h2>'
-        + '<div class="btnbar tight"><button class="btn sm" data-act="insert-shot-before" data-id="' + A.esc(s.id) + '">在前面插入</button>'
-        + '<button class="btn sm" data-act="edit-shot" data-id="' + A.esc(s.id) + '">编辑</button>'
-        + '<button class="btn sm primary" data-act="goto-generate-shot" data-id="' + A.esc(s.id) + '">生成画面</button></div></div>'
-        + '<div class="grid g2"><div>'
-        + A.kv([["时长", s.dur + " 秒"], ["景别", s.size], ["运镜", s.move],
-                ["状态", A.isBusy(p.id, "shot", s.id) ? "生成中" : (s.state === "locked" ? "已锁定" : (s.dirty ? "待更新" : "草稿"))]])
-        + '</div><div>'
-        + A.kv([["画面", s.desc], ["提示词", s.prompt || "—"], ["台词", s.line || "—"],
-                ["角色 / 场景", s.refs.length ? s.refs.join(" ") : "—"]])
-        + '</div></div></div>'
-        + card("画面预览", media) + '</div>';
+    function selectNeighbor(offset, label){
+      var neighbor = p.shots[idx + offset];
+      return '<button class="btn sm" aria-label="' + label + '" data-act="select-shot" '
+        + (neighbor ? 'data-id="' + A.esc(neighbor.id) + '"' : 'disabled') + '>' + (offset < 0 ? '‹' : '›') + '</button>';
     }
-    return h;
+    return (warns.length ? A.banner(warns.map(A.esc).join("<br>")) : "")
+      + '<div class="director"><div class="cut-column"><section class="monitor" aria-label="镜头预览"><div class="monitor-image">'
+      + media + '</div><div class="monitor-bar"><button class="btn sm" data-act="preview-board" data-id="' + id + '">'
+      + (A.boardPlaying ? "暂停" : "连播分镜") + '</button><b>镜头 ' + number + '</b><span>'
+      + A.esc(s.dur) + ' 秒</span><progress aria-label="镜头位置" value="' + (idx + 1) + '" max="' + p.shots.length + '"></progress><small>'
+      + (s.videoUrl ? "视频预览" : s.imageUrl ? "关键帧" : refImage ? "示例参考图" : "待生成") + '</small></div></section>'
+      + '<section class="reel"><div class="reel-head"><h2>分镜 <small>' + p.shots.length + ' 镜头 · 共 ' + totalDur(p)
+      + ' 秒</small></h2><div class="btnbar tight">' + tools + '</div></div><div class="take-list">' + strip + '</div></section></div>'
+      + '<aside class="inspector"><header>镜头设置</header><div class="inspect-body"><div class="inspect-title"><h1>'
+      + A.icon("film") + '镜头 ' + number + '</h1><div>' + selectNeighbor(-1,"上一镜") + selectNeighbor(1,"下一镜") + '</div></div>'
+      + A.kv([["时长", s.dur + " 秒"], ["景别", s.size], ["运镜", s.move], ["角色 / 场景", (s.refs || []).map(function(r){return r.replace(/^@[^:]*:/,"");}).join(" · ") || "—"],
+               ["状态", A.isBusy(p.id,"shot",s.id) ? "生成中" : A.pill(s.state), true]])
+      + '<h3>画面描述</h3><p>' + A.esc(s.desc || "—") + '</p><h3>画面提示词</h3><p>' + A.esc(s.prompt || "—")
+      + '</p><h3>台词</h3><p>' + A.esc(s.line || "无台词") + '</p>'
+      + '<div class="btnbar"><button class="btn" data-act="edit-shot" data-id="' + id + '">编辑镜头</button>'
+      + '<button class="btn" data-act="toggle-shot-lock" data-id="' + id + '">' + (s.state === "locked" ? "解锁" : "锁定") + '</button></div>'
+      + '<button class="btn primary render-shot" data-act="goto-generate-shot" data-id="' + id + '">' + A.icon("sparkle") + '生成画面</button>'
+      + '<details class="shot-more"><summary>镜头管理</summary><div class="btnbar">'
+      + '<button class="btn sm" data-act="insert-shot-before" data-id="' + id + '">在前面插入</button>'
+      + '<button class="btn sm" data-act="move-shot" data-dir="-1" data-id="' + id + '">前移</button>'
+      + '<button class="btn sm" data-act="move-shot" data-dir="1" data-id="' + id + '">后移</button>'
+      + '<button class="btn sm danger" data-act="delete-shot" data-id="' + id + '">删除</button></div></details></div></aside></div>';
   };
 
   /* ---------- 7 画面生成 ---------- */

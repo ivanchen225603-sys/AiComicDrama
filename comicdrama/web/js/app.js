@@ -81,6 +81,13 @@
     var view = document.getElementById("view");
     view.innerHTML = html;
     A.applyDyn(view);
+    if(A.DB.ui.page === "storyboard" && view.querySelector){
+      var picked = view.querySelector('.take[aria-pressed="true"]');
+      if(picked && picked.parentElement.scrollWidth > picked.parentElement.clientWidth){
+        var strip = picked.parentElement;
+        strip.scrollLeft = picked.offsetLeft - (strip.clientWidth - picked.offsetWidth) / 2;
+      }
+    }
   };
   /* ---------------- 窄屏适配 ----------------
      styles.css 把 ≤1024 的侧栏改成了覆盖式抽屉（position:fixed + translateX），
@@ -91,6 +98,7 @@
     return typeof window !== "undefined" && window.innerWidth <= A.NARROW_WIDTH;
   };
   A.nav = function(id){
+    stopBoardPreview();
     if(A.loginRequired && id !== "account"){
       id = "account";
       A.toast("请先登录");
@@ -476,7 +484,37 @@
   A.ACTIONS["edit-asset"] = function(el,d){ modalAsset(d.type, d.id); return false; };
   A.ACTIONS["delete-asset"] = function(el,d){ A.act.deleteAsset(d.type, d.id); A.toast("资产已删除"); };
   A.ACTIONS["toggle-asset-lock"] = function(el,d){ A.act.toggleAssetLock(d.type, d.id); };
-  A.ACTIONS["select-shot"] = function(el,d){ A.DB.ui.selectedShot = d.id; A.save(); };
+  var boardTimer;
+  function stopBoardPreview(){
+    clearTimeout(boardTimer);
+    A.boardPlaying = false;
+  }
+  A.ACTIONS["preview-board"] = function(el,d){
+    if(A.boardPlaying){ stopBoardPreview(); return; }
+    var project = A.project();
+    function play(id){
+      var p = A.project();
+      var shot = p && A.shotById(p, id);
+      if(!shot || p.id !== project.id || A.DB.ui.page !== "storyboard"){
+        stopBoardPreview(); return;
+      }
+      A.boardPlaying = true;
+      A.DB.ui.selectedShot = id;
+      A.render();
+      boardTimer = setTimeout(function(){
+        var current = A.project();
+        if(A.DB.ui.page !== "storyboard" || !current || current.id !== p.id){
+          stopBoardPreview(); return;
+        }
+        var shots = current.shots;
+        var i = shots.findIndex(function(item){ return item.id === id; });
+        if(i >= 0 && shots[i + 1]) play(shots[i + 1].id);
+        else { stopBoardPreview(); A.render(); }
+      }, Math.max(0.25, Number(shot.dur) || 1) * 1000);
+    }
+    play(d.id);
+  };
+  A.ACTIONS["select-shot"] = function(el,d){ stopBoardPreview(); A.DB.ui.selectedShot = d.id; A.save(); };
   A.ACTIONS["add-shot"] = function(){ modalShot(null); return false; };
   A.ACTIONS["insert-shot-before"] = function(el,d){
     var s = A.act.insertShotBefore(d.id);
