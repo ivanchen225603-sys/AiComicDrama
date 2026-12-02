@@ -122,7 +122,7 @@
           {id:"x5", seed:true, time:"11-09 10:31", kind:"release", label:"生成失败释放预占", amount:60,   note:"上游明确拒绝，未执行"}
         ]
       },
-      ui:{page:"overview", step:1, assetTab:"characters", selectedShot:"S1", taskFilter:"all", navClosed:false}
+      ui:{page:"generate", step:5, assetTab:"characters", selectedShot:null, taskFilter:"all", navClosed:false}
     };
   };
 
@@ -244,7 +244,10 @@
     Object.keys(p.frames || {}).forEach(function(k){ frames[smap[k] || k] = p.frames[k]; });
     p.frames = frames;
     Object.keys(p.assets || {}).forEach(function(t){
-      (p.assets[t] || []).forEach(function(a){ a.id = A.uid("a"); });
+      (p.assets[t] || []).forEach(function(a){
+        var oldId=a.id; a.id=A.uid("a");
+        p.shots.forEach(function(s){(s.referenceNeeds||[]).forEach(function(n){if(n.assetId===oldId) n.assetId=a.id;}); delete s.referencePlan;});
+      });
     });
     (p.exports || []).forEach(function(e){ e.id = A.uid("ex"); });
     ["voices","subtitles"].forEach(function(k){
@@ -268,6 +271,8 @@
   };
   localActs.deleteProject = function(id){
     if(A.DB.projects.length <= 1) throw new Error("至少保留一个项目");
+    var busy = A.blockingProject(id);
+    if(busy) throw new Error(busy);
     A.DB.projects = A.DB.projects.filter(function(p){ return p.id !== id; });
     A.DB.tasks = A.DB.tasks.filter(function(t){ return t.projectId !== id; });
     if(A.DB.activeProjectId === id) A.DB.activeProjectId = A.DB.projects[0].id;
@@ -368,11 +373,13 @@
     var p = A.project(), list = A.assetByType(p, type);
     var item = list.filter(function(a){return a.id===id;})[0];
     if(!item) throw new Error("资产不存在");
+    if(f.reviewView){ A.reviewReference(item,f.reviewView); A.save(); return; }
     var oldName = item.name;
     if(f.name && f.name.trim() && f.name !== oldName){
       if(list.some(function(a){return a.name===f.name && a.id!==id;})) throw new Error("同名资产已存在");
       var oldToken = A.assetLabel(type)+":"+oldName, newToken = A.assetLabel(type)+":"+f.name;
       p.shots.forEach(function(s){ s.refs = s.refs.map(function(r){ return r===oldToken ? newToken : r; }); });
+      if(type==="props") p.shots.forEach(function(s){(s.propBeats||[]).forEach(function(b){if(b.prop===oldName)b.prop=f.name.trim();});});
       item.name = f.name.trim();
     }
     ["sub","voice","note","prompt"].forEach(function(k){ if(f[k] != null) item[k] = f[k]; });
@@ -388,8 +395,10 @@
     var p = A.project(), list = A.assetByType(p, type);
     var item = list.filter(function(a){return a.id===id;})[0];
     if(!item) return;
+    var busy = A.blockingWork("asset", id);
+    if(busy) throw new Error(busy);
     var token = A.assetLabel(type)+":"+item.name;
-    var used = p.shots.filter(function(s){return s.refs.indexOf(token)>=0;}).length;
+    var used = p.shots.filter(function(s){return s.refs.includes(token) || (s.referenceNeeds||[]).some(n=>n.assetId===id) || (type==="props" && (s.propBeats||[]).some(b=>b.prop===item.name));}).length;
     if(used) throw new Error("该资产被 "+used+" 个镜头引用，请先移除引用");
     p.assets[type] = list.filter(function(a){return a.id!==id;});
     A.save();
@@ -417,6 +426,8 @@
     var shot = {id:A.uid("S"), dur:Math.max(1, Number(f.dur)||3), size:f.size||"中景",
       desc:f.desc||"待补充画面描述", prompt:f.prompt||"", line:f.line||"", move:f.move||"固定镜头",
       refs:(f.refs||"").split(/[,，\s]+/).filter(Boolean), state:"draft", dirty:false};
+    if(f.propBeats) shot.propBeats=f.propBeats;
+    if(f.referenceNeeds) shot.referenceNeeds=f.referenceNeeds;
     p.shots.push(shot); p.timeline.order.push(shot.id); A.save(); return shot;
   };
   /* 「在此镜前插入」：与「新增镜头」（追加到末尾）语义不同，保留原型里的插入位置。 */
@@ -432,17 +443,66 @@
     A.save();
     return shot;
   };
+  A.reviewFor = function(shot, kind){
+    var url = kind === "image" ? shot.imageUrl : shot.videoUrl;
+    return (shot.takeReviews || []).slice().reverse().find(function(r){return r.kind === kind && r.version === url;});
+  };
+  A.propFields = ["prop","location","state","visibility","change","endLocation","endState","transition"];
+  A.parseProps = function(raw){
+    var used = new Set();
+    return raw.split(/\r?\n/).filter(function(line){ return line.trim(); }).map(function(line){
+      var parts = line.split(/[|｜]/).map(function(v){return v.trim();});
+      if(parts.length < 4 || parts.length > 8 || !parts[0] || !parts[1] || !parts[2] ||
+         !["可见","画外"].includes(parts[3]) || used.has(parts[0]) || used.size>=32 || parts.some(function(v){return v.length>200;})){
+        throw new Error("每行填写：道具 | 位置 | 状态 | 可见或画外 | 变化原因；同镜道具不能重名");
+      }
+      used.add(parts[0]);
+      return Object.fromEntries(A.propFields.map(function(k,i){return [k,parts[i] || ""];}).filter(function(pair,i){return i<5 || pair[1];}));
+    });
+  };
+  localActs.reviewShotTake = function(id,r){
+    var s = A.shotById(A.project(),id);
+    if(!s || !r.version || (r.kind==="image"?s.imageUrl:s.videoUrl)!==r.version) throw new Error("画面版本已变，请重新查看");
+    if(!["image","video"].includes(r.kind) || !["通过","人物要改","道具要改","动作要改","剪辑要改"].includes(r.decision)) throw new Error("请选择有效的素材和审看结论");
+    var fix=r.fix==null?"":r.fix, keep=r.keep==null?"":r.keep;
+    if(typeof fix!=="string" || typeof keep!=="string" || fix.length>600 || keep.length>600) throw new Error("修改与保留说明各不超过 600 字");
+    if(r.decision!=="通过" && !fix.trim()) throw new Error("请说明需要修改的地方");
+    var duration=(A.reviewFor(s,r.kind)||{}).duration || s.dur;
+    if(r.at!=null && (r.kind!=="video" || !Number.isFinite(r.at) || r.at<0 || r.at>duration)) throw new Error("问题时间点须在本镜时长内");
+    var entry={kind:r.kind,version:r.version,decision:r.decision,fix:fix.trim(),keep:keep.trim(),at:r.at==null?null:r.at,duration:duration};
+    s.takeReviews=(s.takeReviews||[]).concat([entry]).slice(-100); A.save(); return entry;
+  };
+  localActs.decideVideoTake = function(id,data){
+    var s=A.shotById(A.project(),id);
+    if(!s || (s.videoUrl||"")!==data.current) throw new Error("时间线的采用版已变化");
+    var events=s.videoSelections||[], action=data.action, url=data.url;
+    var prior=events.slice().reverse().find(function(e){return e.action!=="reject";});
+    if(typeof data.reason!=="string" || !data.reason.trim() || data.reason.length>600) throw new Error("请填写选片理由");
+    if(action!=="undo" && !(s.videoTakes||[]).some(function(t){return t.url===url;}) && (s.mediaHistory||[]).some(function(h){return h.kind==="video" && h.url===url;})) s.videoTakes=(s.videoTakes||[]).concat([{url:url}]);
+    if(action==="undo"){
+      if(!prior || prior.action!=="adopt" || url!==prior.previous || s.videoUrl!==prior.url) throw new Error("采用记录已变化");
+    }else if(!["adopt","reject"].includes(action) || !(s.videoTakes||[]).some(function(t){return t.url===url;}) || url===s.videoUrl) throw new Error("请选择本镜候选");
+    var take=(s.videoTakes||[]).find(function(t){return t.url===url;});
+    if(action==="adopt" && take.frame && take.frame!==s.imageUrl && data.acknowledgeFrame!==(s.imageUrl||"")) throw new Error("请先核对候选使用的不同首帧");
+    if(action==="reject" && !["人物","手部动作","道具","运镜","连续性","其他"].includes(data.issue)) throw new Error("请选择弃用原因类别");
+    s.videoSelections=events.concat([{action:action,url:url,previous:s.videoUrl,reason:data.reason.trim(),issue:action==="reject"?data.issue:""}]);
+    if(action!=="reject"){s.videoUrl=url;s.mediaHistory=[{kind:"video",url:url,at:A.now()}].concat(s.mediaHistory||[]).slice(0,10);}
+    A.save();return s.videoUrl;
+  };
   localActs.updateShot = function(id, f){
     var p = A.project(), s = A.shotById(p, id);
     if(!s) return;
+    if(f.propBeats) s.propBeats = f.propBeats;
+    if(f.referenceNeeds) s.referenceNeeds = f.referenceNeeds;
     s.dur = Math.max(1, Number(f.dur)||s.dur);
-    s.size = f.size || s.size; s.desc = f.desc || s.desc; s.prompt = f.prompt || "";
-    s.line = f.line || ""; s.move = f.move || s.move;
-    s.refs = String(f.refs||"").split(/[,，\s]+/).filter(Boolean);
+    ["size","desc","prompt","line","move"].forEach(function(k){ if(f[k]!=null) s[k]=f[k]; });
+    if(f.refs!=null) s.refs=String(f.refs).split(/[,，\s]+/).filter(Boolean);
     A.save();
   };
   localActs.deleteShot = function(id){
     var p = A.project();
+    var busy = A.blockingWork("shot", id);
+    if(busy) throw new Error(busy);
     p.shots = p.shots.filter(function(s){return s.id!==id;});
     p.timeline.order = p.timeline.order.filter(function(x){return x!==id;});
     delete p.frames[id];
@@ -477,6 +537,18 @@
       if(p.shots[i].size === p.shots[i-1].size){ run++; if(run >= 3) out.push("镜头 "+(i+1)+"：连续 3 个同景别（"+p.shots[i].size+"）"); }
       else run = 1;
     }
+    var previous = new Map();
+    var byId=new Map(p.shots.map(function(s){return [s.id,s];}));
+    var order=[...new Set((p.timeline||{}).order||[])].map(id=>byId.get(id)).filter(Boolean);
+    var ordered=order.concat(p.shots.filter(s=>!order.includes(s)));
+    ordered.forEach(function(s,i){(s.propBeats || []).forEach(function(r){
+      var old=previous.get(r.prop);
+      if(((r.endLocation && r.endLocation!==r.location) || (r.endState && r.endState!==r.state)) && !r.transition) out.push("第 "+(i+1)+" 镜，"+r.prop+" 的镜内状态改变，请注明动作或剪辑依据");
+      if(old && !r.change && ((old.row.endLocation||old.row.location) !== r.location || (old.row.endState||old.row.state) !== r.state)){
+        out.push("第 "+old.n+" → "+(i+1)+" 镜，"+r.prop+" 从「"+[old.row.endLocation||old.row.location,old.row.endState||old.row.state].join("、")+"」变为「"+[r.location,r.state].join("、")+"」，请核对转场");
+      }
+      previous.set(r.prop,{n:i+1,row:r});
+    });});
     return out;
   };
 

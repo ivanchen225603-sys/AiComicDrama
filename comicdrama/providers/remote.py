@@ -24,15 +24,20 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from ..compose import (
     FilmPlan,
@@ -51,17 +56,11 @@ from ..liblib.rate_limiter import RateLimiter
 from ..media_store import DramaMediaStore
 from ..sample_media import dimensions, prompt_with_settings
 from .base import result
+from .structured import answer_content, opening, storyboard
 
-_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
-_SHOT_DEFAULTS: dict[str, Any] = {
-    "dur": 3,
-    "size": "中近景",
-    "desc": "",
-    "prompt": "",
-    "line": "",
-    "move": "微推",
-    "refs": [],
-}
+logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 # ---------------------------------------------------------------- seedreamV4 尺寸口径
 # 官方文生图（seedreamV4）接受的总像素区间，**已实测**：
@@ -217,9 +216,10 @@ class RemoteDramaConfig:
     i2v_model: str = "kling-v2-5-turbo"
     i2v_mode: str = "pro"  # v2-5 / v2-6 的 mode 必须是 pro
     i2v_sound: str = "off"  # 原生音效只有 v2-6 及以上支持
-    # 官方通道只接受公网可访问的首帧图 URL：传本地路径或相对地址会返回
-    # 100030「图片地址无法访问」。开放平台实测没有图片上传接口，
-    # 所以由部署方给出对外基址，我们把 /api/v1/drama/assets/<id> 拼上去。
+    # 官方通道只接受公网可访问的图片 URL：传本地路径或相对地址会返回
+    # 100030「图片地址无法访问」。**优先用上游的文件上传接口**（见 liblib.client.upload），
+    # 上传后的 postUrl/key 就是稳定地址，不依赖部署方有没有公网入口。
+    # public_base_url 现在是**退回方案**：没有凭据 / 上传失败时才用自建公网地址。
     public_base_url: str = ""
     media_timeout: float = 900.0
     poll_seconds: float = 2.0
@@ -235,6 +235,8 @@ class RemoteDramaConfig:
     secrets: dict[str, str] = field(default_factory=dict, repr=False)
     # 文本模型是否必需。按能力组合的部署里文本可以回落到内置规则，此时不要求配置。
     require_llm: bool = True
+    require_liblib_media: bool = True
+    shot_seconds: int = 3
 
 
 class RemoteDramaProvider:
@@ -243,12 +245,14 @@ class RemoteDramaProvider:
     def __init__(self, config: RemoteDramaConfig, media_store: DramaMediaStore) -> None:
         if config.require_llm and (not config.llm_base_url or not config.llm_model):
             raise ValueError("remote drama provider requires an LLM endpoint and model")
-        if config.t2i_channel == "official":
+        if config.require_liblib_media and config.t2i_channel == "official":
             # 官方通道不用工作流的模板/提示词节点，但必须有官方模板 UUID。
             # 要求工作流模板等于把「只想用官方文生图」的部署挡在启动之外。
             if not config.t2i_official_template_uuid:
                 raise ValueError("official t2i requires a templateUuid for seedreamV4")
-        elif not config.t2i_template_uuid or not config.t2i_prompt_node:
+        elif config.require_liblib_media and (
+            not config.t2i_template_uuid or not config.t2i_prompt_node
+        ):
             raise ValueError("remote drama provider requires a t2i templateUuid and prompt node")
         self.cfg = config
         self.media_store = media_store
@@ -297,7 +301,9 @@ class RemoteDramaProvider:
         try:
             envelope = json.loads(raw)
             content = envelope["choices"][0]["message"]["content"]
-            parsed = json.loads(_FENCE.sub("", content.strip()))
+            if not isinstance(content, str):
+                raise ValueError("missing message content")
+            parsed = json.loads(answer_content(content))
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             # 充值后第一件要核对的就是这里：端点是否支持 json_object、包装形态如何。
             raise AppError(
@@ -308,6 +314,23 @@ class RemoteDramaProvider:
         if not isinstance(parsed, dict) or any(k not in parsed for k in required):
             raise AppError("drama_llm_payload", f"LLM JSON missing required keys {required}", 502)
         return parsed
+
+    def _validated_chat(
+        self, system: str, user: str, key: str, validate: Callable[[dict[str, Any]], _T]
+    ) -> _T:
+        for attempt in range(2):
+            try:
+                return validate(self._chat(system, user, (key,)))
+            except AppError as exc:
+                if exc.code not in {"drama_llm_shape", "drama_llm_payload"} or attempt:
+                    raise
+                detail = exc.message
+            except ValueError as exc:
+                if attempt:
+                    raise AppError("drama_llm_payload", str(exc), 502) from exc
+                detail = str(exc)
+            system += f"\n上次输出未通过校验：{detail}。重新输出完整 JSON。"
+        raise AssertionError("unreachable")
 
     def _pick_voice(self, character: str, fallback: str) -> str:
         voices = [v for v in self.cfg.tts_voices if v]
@@ -406,12 +429,23 @@ class RemoteDramaProvider:
                 width=width,
                 height=height,
             )
+            # 任务编号在提交成功那一刻就有了，**先记下来**：之后无论哪一步失败，
+            # 管理员都能拿着这个编号去上游控制台查确切原因。
+            # `[-1] 执行异常` 这种上游文案没有编号就完全无法追。
+            if usage is not None:
+                usage["upstream_task_id"] = submitted.upstream_task_id
             deadline = time.monotonic() + self.cfg.media_timeout
             while time.monotonic() < deadline:
                 polled = await client.poll(submitted.upstream_task_id)
                 if polled.state == "failed":
-                    raise AppError(
-                        "drama_generation_failed", polled.error or "upstream generation failed", 502
+                    # 失败也要带上用量：编号与（若上游给了）已扣积分是收口依据。
+                    raise _with_usage(
+                        AppError(
+                            "drama_generation_failed",
+                            polled.error or "upstream generation failed",
+                            502,
+                        ),
+                        usage,
                     )
                 if polled.state == "held":
                     raise AppError("drama_generation_held", "upstream result is indeterminate", 503)
@@ -456,7 +490,17 @@ class RemoteDramaProvider:
             text = f"media task failed: {exc.code}"
             if detail:
                 text = f"{text}: {detail}"
-            error = AppError("drama_upstream", text, 502)
+            # **只有「提交阶段被拒」能断定未执行**：参数错、图片不可访问、限流这类
+            # 4xx 是上游亲口说「这单我没接」。而 `poll_rejected` / 下载失败是**提交之后**
+            # 才发生的，任务可能已经在跑，绝不能当「未执行」退款退掉。
+            # 实测代价：5 次真实失败里 3 次是确定性的提交拒绝，却全部落成待复核，
+            # 每次都要人工解锁才能重试。
+            rejected = exc.code == "upstream_rejected"
+            error = AppError(
+                "drama_upstream_rejected" if rejected else "drama_upstream",
+                text,
+                400 if rejected else 502,
+            )
             # 同上：上游可能已经扣了钱（例如素材下载失败），把已知用量挂上去，
             # 供服务层落成「待复核 + 上游已扣 N 积分」，而不是一个纯 0。
             raise _with_usage(error, usage) from exc
@@ -570,8 +614,8 @@ class RemoteDramaProvider:
                 503,
             )
         if owner and len(asset_id) == 16 and all(ch in "0123456789abcdef" for ch in asset_id):
-            # 素材文件：签发免登录、带有效期的地址，上游才拉得到。
-            return f"{base}/api/v1/drama/public/{self.media_store.public_token(owner, asset_id)}"
+            # 素材文件：签发免登录、带有效期的地址（带扩展名，见 public_url 的说明）。
+            return self.media_store.public_url(base, owner, asset_id)
         return f"{base}/api/v1/drama/assets/{asset_id}"
 
     def _t2i_prompt(self, prompt: str, settings: dict[str, Any]) -> str:
@@ -619,7 +663,11 @@ class RemoteDramaProvider:
                 400,
             )
         # 不切片：顺序就是用户引用顺序，重排或截断都会让「出图内容」和用户理解不一致。
-        reference_images = [self._public_url(asset_id, owner) for asset_id in reference_asset_ids]
+        # 参考图与首帧同一条策略：优先上传到上游 OSS，失败才退回自建公网地址。
+        # 这样「角色一致性」不再依赖部署方有没有公网入口。
+        reference_images = [
+            self._first_frame_url(owner, asset_id)[0] for asset_id in reference_asset_ids
+        ]
 
         extra: dict[str, Any] = {
             "model": self.cfg.t2i_official_model,
@@ -695,17 +743,14 @@ class RemoteDramaProvider:
         )
 
     def creative_start(self, kind: str, text: str, *, owner: str) -> dict[str, Any]:
-        data = self._chat(
+        layers = self._validated_chat(
             "你是短剧编剧。只输出 JSON："
             '{"layers":{"logline":"...","outline":"...","body":"..."}}。'
-            "body 用【场景 N · 地点 · 时间】分场，含对白行「角色：台词」。",
+            "三个字段均为非空字符串。body 分场并含对白行「角色：台词」。",
             json.dumps({"kind": kind, "text": text}, ensure_ascii=False),
-            ("layers",),
+            "layers",
+            opening,
         )
-        layers = data["layers"]
-        for key in ("logline", "outline", "body"):
-            if key not in layers:
-                raise AppError("drama_llm_payload", f"creative-start layers missing {key}", 502)
         return result(
             self.name,
             "creative-start",
@@ -744,25 +789,43 @@ class RemoteDramaProvider:
         )
 
     def resplit_shots(self, layers: dict[str, Any], *, owner: str) -> dict[str, Any]:
-        data = self._chat(
-            "把剧本拆成分镜。只输出 JSON："
-            '{"shots":[{"dur":3,"size":"中近景","desc":"..","prompt":"..",'
-            '"line":"..","move":"微推"}]}，最多 24 条。',
-            json.dumps(layers, ensure_ascii=False),
-            ("shots",),
+        layers = dict(layers)
+        seconds = layers.get("shot_seconds", self.cfg.shot_seconds)
+        count = layers.get("shot_count")
+        total = layers.get("total_seconds", count * seconds if count else 30)
+        count = count or (total + seconds - 1) // seconds
+        if not 1 <= count <= 24 or count > total:
+            raise AppError(
+                "invalid_storyboard_timing",
+                "时长须能排入 1 至 24 个正整数秒镜头，请调整镜数或单镜秒数",
+                422,
+            )
+        base, extra = divmod(total, count)
+        layers.update(
+            shot_count=count,
+            total_seconds=total,
+            durations=[base + int(i < extra) for i in range(count)],
         )
-        raw_shots = data.get("shots", [])[:24]
-        shots = []
-        for index, item in enumerate(raw_shots):
-            if not isinstance(item, dict):
-                continue
-            shot = dict(_SHOT_DEFAULTS) | {k: v for k, v in item.items() if k in _SHOT_DEFAULTS}
-            shot["desc"] = str(shot["desc"] or f"镜头 {index + 1}")
-            shot["dur"] = max(1, int(shot["dur"] or 3))
-            shot["refs"] = []
-            shots.append(shot)
-        if not shots:
-            raise AppError("drama_llm_payload", "storyboard returned no usable shots", 502)
+        shots = self._validated_chat(
+            "把剧本拆成分镜，只输出 JSON。shots 为数组，逐镜按 durations 中的整数秒数生成。"
+            "漫剧轻动态约束：人物有稳定支撑，每镜只安排一个轻动作。禁止快步走、大幅度转身和直接递物等复杂手部交互。"
+            "用缓推、缓拉或微摇配合雨滴、发丝、衣角或眼神变化。复杂交互必须拆成相邻的道具特写与人物近景，"
+            "交代道具所在位置和持有者，不在同镜交换。保持前后镜朝向、服饰、手持物和左右位置。每项格式："
+            '{"dur":3,"size":"中近景","desc":"镜头描述","prompt":"画面提示",'
+            '"line":"台词","move":"微推","refs":[]}。'
+            "如给出 shot_count 或 total_seconds，镜头数与 dur 总和须严格匹配。"
+            "重要道具逐镜输出 propBeats 数组，每项含 prop(名称)、location(持有人及左右手或台面位置)、state(形态)、"
+            "visibility(可见或画外)、change(相对上次位置或状态变化的原因，无变化留空)。同一道具复用名称。"
+            "location/state 写入镜时的状态。如镜内变化，补充 endLocation、endState 与 transition（可见动作或剪辑依据）。"
+            "每镜列 referenceNeeds 数组，每个需要单独参考的出镜角色或关键道具填 assetId（清单ID）、"
+            "look（造型或道具状态，普通填默认）、view（正面、侧面、背面、脸部近景或具体细节）。"
+            "按实际构图选择一个视图，镜间同一造型复用相同名字，不为背景摆件或画外物创建视图。"
+            "refs 必须逐镜列出实际出镜的角色、所在场景与所需道具，逐字复制 asset_catalog 内的 ref 或 id。"
+            "人物镜引用角色与场景。无人镜填写 framing 为「空镜」或「道具特写」，只引用实际出现的资产。清单为空时用空数组。禁止编造资产。",
+            json.dumps(layers, ensure_ascii=False),
+            "shots",
+            lambda data: storyboard(data, layers),
+        )
         return result(
             self.name,
             "resplit-shots",
@@ -981,6 +1044,112 @@ class RemoteDramaProvider:
             self._note(),
         )
 
+    # 首帧短边/长边归一化上限：长边 1920（即"1080p 一族"）。
+    # 为什么需要：文生图的官方像素下限逼着 9:16 走 1440×2560，而图生视频的上游
+    # 只接受常见档位。原图直接提交会在上游任务里失败，回来的只有一句
+    # `[-1] 执行异常`，从应用侧完全无法归因。这里"只缩不放"，缩图失败就用原图。
+    FIRST_FRAME_MAX_SIDE = 1920
+
+    def _publishable_first_frame(self, owner: str, asset_id: str) -> tuple[str, str]:
+        """首帧图 -> 可提交给上游的素材 id（必要时先缩到 ≤1920 长边）。
+
+        返回 `(asset_id, how)`，`how` 是给人看的口径：`original` /
+        `scaled:<from>-><to>` / `fallback:<原因>`。
+
+        失败一律降级为原图：缩图是优化，不该让整次生成失败——但要在结果里
+        写清"没缩成功"，免得下一次又变成无法归因的上游报错。
+        """
+        ffmpeg = str(self.cfg.ffmpeg or "").strip()
+        if not ffmpeg or not shutil.which(ffmpeg):
+            return asset_id, "fallback:ffmpeg_missing"
+        try:
+            source = self.media_store.resolve(owner, asset_id)
+        except AppError:
+            # 文件不在（素材被清理 / 调用方给的是脚手架 id）：照原样发布，
+            # 让上游报「图片不可访问」——那比「格式不对」更接近事实。
+            return asset_id, "fallback:asset_missing"
+        with tempfile.TemporaryDirectory(prefix="comic-frame-") as tmp:
+            target = Path(tmp) / "first_frame.png"
+            cap = self.FIRST_FRAME_MAX_SIDE
+            # 长边 ≤ cap、保持比例、只缩不放；`decrease` 让两张边同时受约束，
+            # 竖屏 1440×2560 → 1080×1920，横屏 2560×1440 → 1920×1080。
+            args = [
+                ffmpeg,
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                str(source),
+                "-vf",
+                f"scale=w='min(iw,{cap})':h='min(ih,{cap})':"
+                "force_original_aspect_ratio=decrease:flags=lanczos",
+                "-frames:v",
+                "1",
+                str(target),
+            ]
+            try:
+                done = subprocess.run(args, capture_output=True, timeout=120, check=False)
+            except (OSError, subprocess.SubprocessError) as exc:
+                return asset_id, f"fallback:{type(exc).__name__}"
+            if done.returncode != 0 or not target.is_file() or target.stat().st_size == 0:
+                return asset_id, "fallback:ffmpeg_failed"
+            saved = self.media_store.store(owner, "image", target.read_bytes())
+            return str(saved["asset_id"]), f"scaled:{source.name}->{saved['asset_id']}"
+
+    def _first_frame_url(self, owner: str, asset_id: str) -> tuple[str, str]:
+        """首帧 -> (上游能访问的地址, 来源)。优先上传到上游 OSS，失败再退回自建公网入口。
+
+        为什么优先上传：上传拿到的地址在上游自己的存储里，不依赖部署方有没有公网入口，
+        也不受执行侧网络策略影响。实测自建隧道会让任务在**执行阶段**失败、
+        只回一句 `[-1]执行异常` 且不扣费，从应用侧无法归因；而上传没有这个变量。
+        没有凭据（测试 / 未配置）时直接走退回路径，不发任何网络请求。
+        """
+        try:
+            data = self.media_store.resolve(owner, asset_id).read_bytes()
+        except AppError:
+            # 文件不在（素材被清理 / 调用方给的是脚手架 id）：不在这里失败，
+            # 交给退回路径——它会拼出没有后缀的地址，让上游报「不可访问」。
+            data = b""
+        if data and self._libtv_credentials():
+            try:
+                uploader = LibTVMediaProvider(
+                    base_url=self.cfg.libtv_base_url,
+                    access_key_env=self.cfg.access_key_env,
+                    secret_key_env=self.cfg.secret_key_env,
+                    template_uuid=self.cfg.i2v_official_template_uuid or "upload",
+                    prompt_mode="plain",
+                    submit_path="/api/generate/video/kling/img2video",
+                    status_path="/api/generate/status",
+                    rate_limiter=self._limiter,
+                    credentials=self._libtv_credentials(),
+                )
+                return asyncio.run(uploader.upload("first_frame.png", data)), "uploaded"
+            except (ProviderError, OSError) as exc:
+                logger.warning(
+                    "first frame upload failed, falling back to public url: %s", str(exc)[:200]
+                )
+        base = self.cfg.public_base_url.strip().rstrip("/")
+        if not base:
+            raise AppError(
+                "drama_config",
+                "official image-to-video needs either the upstream file upload API "
+                "(credentials required) or COMIC_DRAMA_PUBLIC_BASE_URL: Liblib only accepts "
+                "a publicly reachable first-frame URL (a local path returns 100030)",
+                503,
+            )
+        if not base.startswith("https://"):
+            raise AppError(
+                "drama_config",
+                "COMIC_DRAMA_PUBLIC_BASE_URL must be https, otherwise upstream cannot fetch it",
+                503,
+            )
+        is_media = owner and len(asset_id) == 16 and all(c in "0123456789abcdef" for c in asset_id)
+        if not is_media:
+            # 不是本机素材 id（例如恢复的旧引用）：退回需要登录的素材路由，
+            # 而不是给一个签不出来的 token 把生成整体打成 400。
+            return f"{base}/api/v1/drama/assets/{asset_id}", "public_url"
+        return self.media_store.public_url(base, owner, asset_id), "public_url"
+
     def _image_to_video_official(
         self,
         shot: dict[str, Any],
@@ -1003,24 +1172,9 @@ class RemoteDramaProvider:
                 "but none is attached to this shot",
                 503,
             )
-        base = self.cfg.public_base_url.strip().rstrip("/")
-        if not base:
-            raise AppError(
-                "drama_config",
-                "official image-to-video needs COMIC_DRAMA_PUBLIC_BASE_URL: "
-                "Liblib only accepts a publicly reachable first-frame URL "
-                "(a local path returns 100030)",
-                503,
-            )
-        if not base.startswith("https://"):
-            raise AppError(
-                "drama_config",
-                "COMIC_DRAMA_PUBLIC_BASE_URL must be https, otherwise upstream cannot fetch it",
-                503,
-            )
-        first_frame_url = (
-            f"{base}/api/v1/drama/public/{self.media_store.public_token(owner, asset_id)}"
-        )
+        asset_id, frame_how = self._publishable_first_frame(owner, asset_id)
+        first_frame_url, frame_source = self._first_frame_url(owner, asset_id)
+        frame_how = f"{frame_how}|{frame_source}"
         # 上游的 duration 是离散枚举（5 / 10 秒），不是任意整数，且要字符串。
         # 分镜默认 `dur` 是 3 秒 —— 原样发 "3" 会被判参数非法（100050），
         # 所以向上取到最近的可选档：<=5 走 5 秒，超过走 10 秒。
@@ -1076,6 +1230,9 @@ class RemoteDramaProvider:
                 "channel": "official",
                 "model": self.cfg.i2v_model,
                 "first_frame_url": first_frame_url,
+                # 首帧是怎么交给上游的：original / scaled:…->… / fallback:原因。
+                # 上游判「尺寸不支持」时，这一项是判断"缩图有没有生效"的唯一依据。
+                "first_frame_prepared": frame_how,
                 # 首帧字节仍报出来：official 通道实际用的是 URL，
                 # 这个数字只用于确认调用方确实选过一张图。
                 "first_frame_bytes": len(first_frame) if first_frame else 0,
@@ -1267,6 +1424,7 @@ class RemoteDramaProvider:
         # 资产编号拼不出可访问的图片地址，上游会报 100030。
         for asset_id in (
             str(shot.get("anchor_media_id") or ""),
+            *(shot.get("anchor_media_ids") or []),
             str(shot.get("first_frame_asset_id") or ""),
         ):
             if asset_id and asset_id not in reference_asset_ids:

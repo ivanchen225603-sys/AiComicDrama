@@ -18,6 +18,8 @@
     {method:"GET",  path:"/api/v1/drama/assets/{asset_id}", use:"真实素材本地留存下载"},
     {method:"POST", path:"/api/v1/drama/uploads",      use:"BGM / 参考图上传（raw body，不扣积分）"},
     {method:"DELETE", path:"/api/v1/drama/uploads/{upload_id}", use:"删除已上传素材"},
+    {method:"GET",  path:"/api/v1/drama/deploy",      use:"部署级设置（对外地址，只读）"},
+    {method:"PUT",  path:"/api/v1/drama/deploy",      use:"保存对外地址（管理员，热生效）"},
     {method:"GET",  path:"/api/v1/drama/reconcile",    use:"账本只读概览"}
   ];
 
@@ -29,7 +31,7 @@
     "Liblib 文生图（星流 seedreamV4）与图生视频（可灵）按官方接口实现；仓库内测试全部使用本地模拟服务，不含真实付费调用记录",
     "文本模型需支持 JSON 输出；不同厂商的响应包装形态需在首次接入时核对",
     "上游单次真实计费以平台账单为准；本系统积分按内部定价表计算",
-    "视频生成要求首帧图片可被公网访问，部署时需配置 https 公网地址",
+    "视频生成的首帧会先上传到上游 OSS（官方文件上传接口），不需要自建公网入口；只有无凭据或上传失败时才回退到部署方配置的 https 公网地址",
     "上游返回的素材链接有时效（约 7 天），生成后立即转存到本机",
     "内容审核只做文本关键词检查；图片与视频的画面审核需接入专门的审核服务"
   ];
@@ -91,6 +93,7 @@
     request: request,
     config: function(){ return request("/api/v1/drama/config"); },
     state: function(){ return request("/api/v1/drama/state"); },
+    animatic: function(pid){ return request("/api/v1/drama/projects/"+encodeURIComponent(pid)+"/animatic",{method:"POST",timeout:180000}); },
     /* opts.timeout 按动作分级；opts.requestId 是幂等键：
        服务端对同一 (owner, request_id) 只执行并扣费一次，重复提交回放上次结果。 */
     action: function(type, args, projectId, opts){
@@ -117,6 +120,12 @@
     testCredentials: function(){
       return request("/api/v1/drama/credentials/test", {method:"POST", timeout:30000});
     },
+    /* 部署级设置（对外地址）。不属于业务动作：它描述的是「别人怎么访问这台服务器」，
+       所以和凭据一样走独立路由，不进 60 个 action 的清单。 */
+    deploy: function(){ return request("/api/v1/drama/deploy"); },
+    saveDeploy: function(fields){
+      return request("/api/v1/drama/deploy", {method:"PUT", body:fields, timeout:20000});
+    },
     reconcile: function(){ return request("/api/v1/drama/reconcile", {timeout:20000}); },
     exportDoc: function(){ return request("/api/v1/drama/export", {timeout:30000}); },
     importDoc: function(doc){
@@ -130,6 +139,7 @@
         + "&name=" + encodeURIComponent(meta.name || "")
         + "&asset_type=" + encodeURIComponent(meta.asset_type || "")
         + "&asset_name=" + encodeURIComponent(meta.asset_name || "");
+      if(meta.view_asset_id) q += "&view_asset_id="+encodeURIComponent(meta.view_asset_id)+"&look="+encodeURIComponent(meta.look)+"&view="+encodeURIComponent(meta.view);
       return request("/api/v1/drama/uploads" + q,
         {method:"POST", raw:raw, timeout:120000});
     },

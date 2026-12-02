@@ -488,14 +488,27 @@ async def test_admin_actions_require_the_admin_allowlist(made):
     assert ledger_of(body)["balance"] == 1080
 
 
-async def test_release_held_requires_admin(made):
+async def test_release_held_is_scoped_to_the_owner(made):
+    """谁能把任务打成 held，谁就能把它解开；别人连这条任务都读不到。
+
+    刻意不考「管理员闸门」：see `releaseHeld` 的注释 —— 动作只操作调用者自己的
+    state，管理员也只改自己的数据，旧闸门唯一的效果是让非管理员的冻结额无解。
+    跨账号的保证由 owner 隔离给出，这里是它的服务层断言。
+    """
     service, _ = made
-    await act(service, "submitTasks", None)
-    task_id = (await service.state("local"))["tasks"][0]["id"]
+    submitted = await act(service, "submitTasks", None)
+    task = submitted["state"]["tasks"][0]
+    task_id, reserve = task["id"], int(task["reserve"])
+    frozen_before = ledger_of(submitted)["frozen"]
     await act(service, "injectFault", task_id, "lost")
     with pytest.raises(AppError) as exc:
         await act(service, "releaseHeld", task_id, "放行", owner="mallory")
-    assert exc.value.code == "forbidden"
+    assert exc.value.code == "not_held"
+    # 本人可以解开：只退回这条任务自己的预占，其他任务仍然冻着。
+    body = await act(service, "releaseHeld", task_id, "上游确认没执行")
+    assert ledger_of(body)["frozen"] == frozen_before - reserve
+    released = next(t for t in body["state"]["tasks"] if t["id"] == task_id)
+    assert released["state"] == "released"
 
 
 # ---------------------------------------------------------------- 分锁
@@ -785,3 +798,108 @@ def test_reconcile_summarises_the_ledger():
     assert doc["drama"]["totalBalance"] == 1029
     assert doc["drama"]["dailyUsed"] == 53
     assert doc["pointsPerCny"] == POINTS_PER_CNY
+
+
+# ---------------------------------------------------------------- held 重试
+async def test_held_task_retry_only_requeues_without_a_second_reservation(made):
+    """held 的预占本来就还冻着：重试只能重新排队，绝不能再冻一笔。
+
+    二次计费的风险（上游可能已经执行过）交给前端的确认弹窗，后端只保证
+    「钱不会被冻两遍、任务确实回到队列」。
+    """
+    service, _ = made
+    submitted = await act(service, "submitTasks", None)
+    task = submitted["state"]["tasks"][0]
+    task_id = task["id"]
+    frozen = ledger_of(submitted)["frozen"]
+    await act(service, "injectFault", task_id, "lost")
+
+    body = await act(service, "retryTask", task_id)
+    assert ledger_of(body)["frozen"] == frozen, "held 重试不该再预占一次"
+    retried = next(t for t in body["state"]["tasks"] if t["id"] == task_id)
+    assert retried["state"] == "queued"
+    assert "第二次上游费用" in retried["note"]
+
+
+async def test_settled_task_still_refuses_retry(made):
+    """已经结算的任务不能重试：那是白送一次上游调用。"""
+    service, _ = made
+    submitted = await act(service, "submitTasks", None)
+    task_id = submitted["state"]["tasks"][0]["id"]
+    for _ in range(6):
+        state = await act(service, "tick")
+    settled = next(t for t in state["state"]["tasks"] if t["id"] == task_id)
+    if not settled["settled"]:
+        pytest.skip("mock 下这条任务未能结算，跳过")
+    with pytest.raises(AppError) as caught:
+        await act(service, "retryTask", task_id)
+    assert caught.value.code == "not_retryable"
+
+
+async def test_rejected_upstream_releases_the_charge_without_creating_a_review(made, monkeypatch):
+    """上游明确拒绝：预占整笔退回、不留待复核——否则每次参数错都要人工解锁一次。"""
+    service, provider = made
+    state = await service.state("local")
+    shot = project_of({"state": state})["shots"][0]
+
+    def boom(*args, **kwargs):
+        raise AppError(
+            "drama_upstream_rejected",
+            "media task failed: upstream_rejected: upstream code=100050: bad format",
+            400,
+        )
+
+    monkeypatch.setattr(provider, "image_to_video", boom)
+    with pytest.raises(AppError) as caught:
+        await act(service, "image-to-video", shot["id"], "")
+    assert caught.value.status == 400
+
+    after = await service.state("local")
+    assert not [c for c in after["charges"] if c["state"] == "pending_review"]
+    assert after["ledger"]["frozen"] == 0, "明确拒绝必须把预占退回去"
+    rejected = [c for c in after["charges"] if c["action"] == "image-to-video"]
+    assert rejected and rejected[-1]["state"] == "released"
+
+
+@pytest.mark.needs_ffmpeg
+async def test_every_shot_with_a_video_gets_an_automatic_film(tmp_path):
+    """所有镜头都有视频后，服务端自己把成片合成出来。
+
+    一键成片的最后一步原本由前端调用：用户关掉标签页，任务照样跑完，
+    但永远不会有成片。这里断言那条「没人点也会发生」的路径。
+    """
+    # 用会真正跑 ffmpeg 的 Provider：EchoProvider 只回假字节，合成必然失败。
+    from comicdrama.providers import MockDramaProvider
+    from comicdrama.service import DramaService
+
+    service = DramaService(tmp_path / "drama.sqlite", provider=MockDramaProvider(), autopump=False)
+    service.store.install()
+    await act(service, "submitTasks", None)
+    body = await act(service, "tick")
+    for _ in range(40):
+        if not any(
+            t["state"] in ("queued", "running", "in_flight") for t in body["state"]["tasks"]
+        ):
+            break
+        body = await act(service, "tick")
+
+    project = project_of(body)
+    # 多条视频要各自预占 360：先把积分加够，否则会被预算闸门挡住。
+    await act(service, "adminCredit", 10000, "test top-up", "topup-auto-film")
+    for shot in project["shots"]:
+        await act(service, "image-to-video", shot["id"], "")
+
+    body = await act(service, "tick")
+    for _ in range(40):
+        if not any(
+            t["state"] in ("queued", "running", "in_flight") for t in body["state"]["tasks"]
+        ):
+            break
+        body = await act(service, "tick")
+
+    project = project_of(body)
+    assert all(shot.get("videoUrl") for shot in project["shots"]), "视频应当全部就位"
+
+    await service._maybe_auto_compose("local")
+    project = project_of(await act(service, "tick"))
+    assert (project.get("film") or {}).get("videoUrl"), "没人点合成也该有成片"

@@ -2,7 +2,7 @@
 (function(A){
   "use strict";
 
-  A.ACTIONS = {};
+  A.ACTIONS = A.ACTIONS || {};
 
   function collect(formId){
     var out = {}, nodes = document.querySelectorAll("#"+formId+" [name]");
@@ -18,40 +18,35 @@
   }
 
   /* ---------------- 渲染 ---------------- */
+  var sections = [
+    ["工作台", ["overview","projects","settings"]],
+    ["制作", ["script","assets","storyboard","generate"]],
+    ["后期", ["audio","timeline","qa"]]
+  ];
+  function navMenu(label, pages, extra){
+    var active = pages.indexOf(A.DB.ui.page) >= 0;
+    return '<details name="studio-menu" class="nav-menu ' + (extra || '') + (active ? ' current' : '')
+      + '"><summary>' + label + '</summary><div class="menu-items">' + pages.map(function(id){
+        var page = A.pageById(id);
+        return '<button data-act="nav" data-page="' + id + '"' + (id === A.DB.ui.page ? ' aria-current="page"' : '')
+          + '>' + A.icon(page.icon) + A.esc(page.name) + '</button>';
+      }).join("") + '</div></details>';
+  }
+  var lastNavMarkup;
   A.renderNav = function(){
-    var html = '<div class="brand"><div class="logo">漫</div><div><b>漫剧工作台</b><span>AI 漫剧创作</span></div></div>';
-    A.NAV_GROUPS.forEach(function(g){
-      html += '<div class="navgrp"><h4>'+g+'</h4>';
-      A.PAGES.filter(function(x){return x.group===g && !x.hidden;}).forEach(function(x){
-        html += '<button class="navitem '+(A.DB.ui.page===x.id?"on":"")+'" data-act="nav" data-page="'+x.id+'">'
-          + A.icon(x.icon) + '<span>'+A.esc(x.name)+'</span></button>';
-      });
-      html += '</div>';
-    });
-    var who = (A.DB.server && A.DB.server.config && A.DB.server.config.owner) || "我的工作区";
-    html += '<div class="sidefoot"><div class="avatar">' + A.esc(String(who).slice(0,1).toUpperCase()) + '</div>'
-      + '<div><b>' + A.esc(who) + '</b><span>' + (A.isAdmin() ? "管理员" : "创作者") + '</span></div></div>';
-    var el = document.getElementById("nav");
-    el.innerHTML = html;
-    el.className = "side" + (A.DB.ui.navClosed ? " closed" : "");
-  };
-  A.renderSteps = function(){
-    var p = A.project();
-    var states = (p && A.stepStates) ? A.stepStates(p) : [];
-    var page = A.DB.ui.page;
-    var cur = A.STEPS.filter(function(st){ return st.page === page; });
-    var on = cur.length ? (cur.some(function(st){ return st.n === A.DB.ui.step; }) ? A.DB.ui.step : cur[0].n) : 0;
-    var html = "";
-    A.STEPS.forEach(function(st,i){
-      var done = states[i] === "done";
-      html += '<button class="step '+(on===st.n?"on":"")+(done?" done":"")+'" '
-        + 'data-act="go-step" data-n="'+st.n+'"><i>'+(done && on!==st.n?"✓":st.n)+'</i><span>'+A.esc(st.name)+'</span></button>';
-      if(i < A.STEPS.length-1) html += '<span class="step-line'+(done?" done":"")+'"></span>';
-    });
-    var el = document.getElementById("steps");
-    el.innerHTML = html;
-    var pg = A.pageById(page);
-    el.hidden = !(page === "overview" || (pg.id === page && pg.group === "创作"));
+    var who = (A.DB.server && A.DB.server.config && A.DB.server.config.owner) || "账户";
+    var html = sections.map(function(group){return navMenu(group[0],group[1]);}).join("");
+    var count = inFlight().length;
+    html += '<button class="nav-tasks' + (A.DB.ui.page === "tasks" ? ' current' : '') + '" data-act="nav" data-page="tasks">'
+      + A.icon("list") + '任务' + (count ? ' (' + count + ')' : '') + '</button>';
+    var accountPages = ["account","credits","models"];
+    if(A.isAdmin()) accountPages.push("admin");
+    html += navMenu(A.icon("users") + A.esc(who), accountPages, "nav-account");
+    var nav = document.getElementById("nav");
+    if(lastNavMarkup !== html){
+      nav.innerHTML = html;
+      lastNavMarkup = html;
+    }
   };
   A.renderProjectSwitch = function(){
     var sel = document.getElementById("project-switch");
@@ -60,15 +55,11 @@
       return '<option value="'+A.esc(p.id)+'"'+(p.id===A.DB.activeProjectId?" selected":"")+'>'+A.esc(p.name)+'</option>';
     }).join("");
   };
-  A.updateTop = function(){
-    document.getElementById("top-balance").textContent = A.DB.ledger.balance;
-    document.getElementById("top-frozen").textContent = A.DB.ledger.frozen;
-  };
   A.render = function(){
-    A.renderNav(); A.renderSteps(); A.renderProjectSwitch(); A.updateTop();
+    A.renderNav(); A.renderProjectSwitch();
     var p = A.pageById(A.DB.ui.page);
-    document.getElementById("page-title").textContent = p.name;
     var project = A.project();
+    document.getElementById("page-title").textContent = project && project.episodeTitle || p.name;
     var html;
     /* 没有可用项目时必须给人话，不能把 TypeError 原样抛到页面上。
        触发场景：全部项目被归档、或服务端返回的 activeProjectId 与本地不一致。 */
@@ -79,25 +70,100 @@
       catch(e){ html = A.banner('页面加载失败，请刷新后重试。', "danger"); }
     }
     var view = document.getElementById("view");
+    /* **内容没变就不重绘**：普通动作是「本地乐观渲染 + 服务端回包再渲染」两次，
+       第二次的 HTML 往往和第一次完全一样。整页重绘会把 <video> 销毁重建，
+       表现为「闪一下」。比一下 HTML 是最便宜的等价判断，且对所有动作生效。 */
+    if(view.__lastHtml === html && view.className === "wrap route-" + p.id){
+      return;
+    }
+    view.__lastHtml = html;
+    /* 重绘会重建整个 DOM：正在输入的名字 / 描述会被替换掉元素，光标和焦点一起丢，
+       用户下次输入就落到别处。这里记住「焦点在哪个 name、光标在哪」再恢复。 */
+    var keep = null;
+    var active = document.activeElement;
+    if(active && active.name && view.contains && view.contains(active)){
+      keep = {name: active.name, start: active.selectionStart, end: active.selectionEnd};
+    }
+    view.className = "wrap route-" + p.id;
     view.innerHTML = html;
+    layoutSections(view,p.id);
     A.applyDyn(view);
+    if((p.id === "storyboard" || p.id === "generate") && view.querySelector){
+      var picked = view.querySelector('.take[aria-pressed="true"], .queue-shot[aria-pressed="true"]');
+      if(picked){
+        var strip = picked.parentElement;
+        if(strip.scrollWidth > strip.clientWidth && picked.offsetLeft + picked.offsetWidth > strip.clientWidth){
+          strip.scrollLeft = picked.offsetLeft - (strip.clientWidth - picked.offsetWidth) / 2;
+        }
+        if(strip.scrollHeight > strip.clientHeight && picked.offsetTop + picked.offsetHeight > strip.clientHeight){
+          strip.scrollTop = picked.offsetTop - (strip.clientHeight - picked.offsetHeight) / 2;
+        }
+      }
+    }
+    if(keep){
+      var again = view.querySelector('[name="' + keep.name + '"]');
+      if(again && again.focus){
+        try{
+          again.focus();
+          if(typeof again.setSelectionRange === "function"
+             && typeof keep.start === "number" && keep.start !== null){
+            again.setSelectionRange(keep.start, keep.end);
+          }
+        }catch(e){/* 只读控件或已卸载：忽略 */}
+      }
+    }
   };
-  /* ---------------- 窄屏适配 ----------------
-     styles.css 把 ≤1024 的侧栏改成了覆盖式抽屉（position:fixed + translateX），
-     抽屉默认展开就会盖住整页内容，所以首屏必须收起；≤720 只是栅格与内边距变化，
-     不需要 JS 参与。断点值必须与 styles.css 的媒体查询保持一致。 */
-  A.NARROW_WIDTH = 1024;
-  A.isNarrow = function(){
-    return typeof window !== "undefined" && window.innerWidth <= A.NARROW_WIDTH;
+  /* Longer pages keep their existing forms mounted when switching sections. */
+  function layoutSections(view, page){
+    var defaults = {script:"剧本编辑",audio:"字幕与逐句配音",timeline:"时间线",qa:"成片",
+      credits:"消费记录",models:"",admin:"待复核",account:"当前账号",settings:"项目参数"};
+    if(!(page in defaults) || !view.querySelectorAll) return;
+    var cards = Array.from(view.querySelectorAll(".card")).filter(function(card){
+      return !card.parentElement.closest(".card");
+    });
+    if(cards.length < 2) return;
+    var workspace = document.createElement("div");
+    workspace.className = "section-workspace";
+    var rail = document.createElement("nav"), detail = document.createElement("div");
+    rail.className = "section-rail"; detail.className = "section-detail";
+    rail.setAttribute("aria-label","页面内容");
+    workspace.append(rail,detail);
+    cards.forEach(function(card,i){
+      var heading = card.querySelector("h2");
+      var label = heading ? heading.textContent : ({script:"剧本编辑",settings:"项目参数"}[page] || "详情");
+      var button = document.createElement("button");
+      button.textContent = label; button.type = "button";
+      button.dataset.act = "open-section"; button.dataset.section = String(i);
+      rail.append(button); detail.append(card);
+      if(!heading){ var title = document.createElement("h2"); title.textContent = label; card.prepend(title); }
+    });
+    view.append(workspace);
+    var remembered = A.DB.ui.sectionIndex || {};
+    var initial = remembered[page];
+    if(!(initial >= 0 && initial < cards.length)){
+      initial = Array.from(rail.children).findIndex(function(btn){return defaults[page] && btn.textContent.startsWith(defaults[page]);});
+    }
+    showSection(workspace, Math.max(0,initial));
+  }
+  function showSection(workspace,index){
+    Array.from(workspace.querySelector(".section-detail").children).forEach(function(card,i){card.hidden = i !== index;});
+    Array.from(workspace.querySelector(".section-rail").children).forEach(function(btn,i){btn.setAttribute("aria-pressed",String(i === index));});
+  }
+  A.ACTIONS["open-section"] = function(el,d){
+    var index = Number(d.section);
+    var remembered = A.DB.ui.sectionIndex || (A.DB.ui.sectionIndex = {});
+    remembered[A.DB.ui.page] = index;
+    showSection(el.closest(".section-workspace"), index);
+    return false;
   };
   A.nav = function(id){
+    stopBoardPreview();
     if(A.loginRequired && id !== "account"){
       id = "account";
       A.toast("请先登录");
     }
     A.DB.ui.page = id;
-    /* 抽屉态下点完导航就地收起，否则每次跳页都要再点一次 ☰。 */
-    if(A.isNarrow()) A.DB.ui.navClosed = true;
+    A.closeNav();
     A.save(); A.render(); document.querySelector(".view").scrollTop = 0;
     /* 地址栏同步当前页（#script 等），刷新或分享链接能回到同一页。 */
     if(typeof history !== "undefined" && history.replaceState){
@@ -107,6 +173,11 @@
   /* 地址栏里的 #页面名 优先于上次停留的页面。 */
   A.pageFromHash = function(){
     var id = (typeof location !== "undefined" && location.hash || "").replace(/^#/, "");
+    /* 也接受 ?page=generate：没有前端路由的静态页里，查询串比 hash 更好用
+       （服务端日志、分享链接、自动化截图都会保留查询串）。 */
+    if(!id){
+      try{ id = new URLSearchParams(location.search).get("page") || ""; }catch(e){ id = ""; }
+    }
     return A.PAGES.some(function(p){ return p.id === id; }) ? id : "";
   };
   A.goStep = function(n){ A.DB.ui.step = n; A.nav(A.STEPS[n-1].page); };
@@ -117,7 +188,7 @@
     A._ticker = setInterval(function(){
       var had = inFlight().length > 0;
       var still = A.act.tick();
-      A.updateTop();
+      A.renderNav();
       var ae = document.activeElement;
       var editing = ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName);
       if(had && !editing) A.render();
@@ -253,18 +324,25 @@
         + A.fInput("时长（秒）", "dur", s?s.dur:3, {type:"number",min:1})
         + A.fSelect("景别", "size", ["全景","中景","中近景","近景","特写"], s?s.size:"中景")
         + A.fSelect("运镜", "move", ["固定镜头","缓慢下摇","缓慢横移","微推","后拉","上摇"], s?s.move:"固定镜头")
-        + A.fInput("角色 / 场景（如 @角色:林砚）", "refs", s?s.refs.join(" "):"")
+        + A.fInput("出镜资产（@角色、@场景、@道具）", "refs", s?s.refs.join(" "):"")
         + '</div>'
         + A.fTextarea("画面描述", "desc", s?s.desc:"", 2)
         + A.fTextarea("提示词", "prompt", s?s.prompt:"", 2)
-        + A.fTextarea("台词", "line", s?s.line:"", 2),
+        + A.fTextarea("台词", "line", s?s.line:"", 2)
+        + A.fTextarea("道具连续性（每行依次填写道具 | 入镜位置或持有人与手别 | 入镜状态 | 可见或画外 | 跨镜原因，可续填 | 镜末位置 | 镜末状态 | 镜内变化依据）","propText",
+          ((s && s.propBeats) || []).map(function(r){return A.propFields.map(function(k){return r[k]||"";}).join(" | ");}).join("\n"),3),
       onSubmit:function(f){
+        f.propBeats = A.parseProps(f.propText || "");
         if(s) { A.act.updateShot(id, f); A.toast("镜头已更新"); }
         else { A.act.addShot(f); A.toast("镜头已新增"); }
       }});
   }
   function modalRelease(taskId){
-    A.openModal({title:"释放任务",
+    /* 谁能把任务打成 held（注入故障 / 上游超时都会），谁就能把它解开：
+       服务端不再要求管理员。代价是自己判断「上游是否执行过」，所以原因必填。 */
+    A.openModal({title:"释放任务（确认上游未执行）",
+      note:"释放会把这条任务的预占积分全额退回余额。只有确认上游**没有**执行过才应该释放；"
+        + "如果上游其实已经出片，释放等于让平台白付一次上游费用。原因会写进流水备查。",
       body:A.fTextarea("原因", "reason", "", 3),
       submitLabel:"确认释放",
       onSubmit:function(f){ A.act.releaseHeld(taskId, f.reason); A.toast("已释放，冻结积分已退还"); }});
@@ -273,13 +351,13 @@
     var list = inFlight().filter(function(t){return !t.settled;});
     if(!list.length) throw new Error("没有仍持有预占的在途任务；请先提交镜头生成");
     A.openModal({title:"注入提交故障",
-      note:"两种上游故障：响应丢失转 held（禁止自动重提，需管理员带原因释放）；"
+      note:"两种上游故障：响应丢失转 held（禁止自动重提，由**你自己**带原因释放）；"
         + "明确拒绝转 failed（任务未执行，预占自动退还，可用同一 task_id 重试）。",
       body:A.fSelect("选择任务", "taskId", list.map(function(t){
         return {value:t.id, label:t.id.slice(-10)+" · "+projectShotLabel(t)};
       }), list[0].id)
         + A.fSelect("故障类型", "kind", [
-            {value:"lost", label:"响应丢失 → held（需管理员释放）"},
+            {value:"lost", label:"响应丢失 → held（需自己确认后释放）"},
             {value:"reject", label:"明确拒绝 → failed（自动退还，可重试）"}
           ], "lost"),
       submitLabel:"注入故障",
@@ -287,7 +365,7 @@
         A.act.injectFault(f.taskId, f.kind);
         A.toast(f.kind === "reject"
           ? "任务已转 failed，预占已退还，可点「重试同一任务」"
-          : "任务已转 held，请到管理后台释放");
+          : "任务已转 held，请到任务页点「释放」并填写原因");
       }});
   }
 
@@ -309,12 +387,6 @@
   /* ---------------- 动作分发 ---------------- */
   A.ACTIONS.nav = function(el,d){ A.nav(d.page); return false; };
   A.ACTIONS["go-step"] = function(el,d){ A.goStep(Number(d.n)); return false; };
-  /* 必须自己重绘侧栏：本动作返回 false 会让 dispatch 跳过 A.render()，
-     否则 navClosed 已写入但 .side.closed 永远不会生效。只重绘侧栏，不重绘整页，
-     避免打断用户正在填写的表单。 */
-  A.ACTIONS["toggle-nav"] = function(){
-    A.DB.ui.navClosed = !A.DB.ui.navClosed; A.save(); A.renderNav(); return false;
-  };
   A.ACTIONS["close-drawer"] = function(){ A.closeDrawer(); return false; };
   A.ACTIONS["close-modal"] = function(){ A.closeModal(); return false; };
   A.ACTIONS["modal-submit"] = function(){ A.submitModal(); return false; };
@@ -476,7 +548,108 @@
   A.ACTIONS["edit-asset"] = function(el,d){ modalAsset(d.type, d.id); return false; };
   A.ACTIONS["delete-asset"] = function(el,d){ A.act.deleteAsset(d.type, d.id); A.toast("资产已删除"); };
   A.ACTIONS["toggle-asset-lock"] = function(el,d){ A.act.toggleAssetLock(d.type, d.id); };
-  A.ACTIONS["select-shot"] = function(el,d){ A.DB.ui.selectedShot = d.id; A.save(); };
+  var boardTimer;
+  function stopBoardPreview(){
+    clearTimeout(boardTimer);
+    A.boardPlaying = false;
+  }
+  A.ACTIONS["preview-board"] = function(el,d){
+    if(A.boardPlaying){ stopBoardPreview(); return; }
+    var project = A.project();
+    function play(id){
+      var p = A.project();
+      var shot = p && A.shotById(p, id);
+      if(!shot || p.id !== project.id || A.DB.ui.page !== "storyboard"){
+        stopBoardPreview(); return;
+      }
+      A.boardPlaying = true;
+      A.DB.ui.selectedShot = id;
+      A.render();
+      boardTimer = setTimeout(function(){
+        var current = A.project();
+        if(A.DB.ui.page !== "storyboard" || !current || current.id !== p.id){
+          stopBoardPreview(); return;
+        }
+        var shots = current.shots;
+        var i = shots.findIndex(function(item){ return item.id === id; });
+        if(i >= 0 && shots[i + 1]) play(shots[i + 1].id);
+        else { stopBoardPreview(); A.render(); }
+      }, Math.max(0.25, Number(shot.dur) || 1) * 1000);
+    }
+    play(d.id);
+  };
+  A.ACTIONS["export-animatic"] = async function(el){
+    el.disabled=true;
+    try {
+      var project=A.project(), result=await A.remote.animatic(project.id);
+      if(A.project().id!==project.id) return false;
+      A.openModal({title:"分镜预演 · "+result.seconds+" 秒",body:'<video style="width:100%;max-height:55vh" controls playsinline src="'+A.esc(result.url)+'"></video><a class="btn" download="分镜预演.mp4" href="'+A.esc(result.url)+'">保存预演片</a>',submitLabel:"关闭",onSubmit:function(){}});
+    } finally {el.disabled=false;}
+    return false;
+  };
+  A.ACTIONS["open-reviewed-shot"] = function(el,d){
+    A.DB.ui.selectedShot=d.id;
+    A.nav("storyboard");
+  };
+  A.ACTIONS["review-take"] = function(el,d){
+    var s=A.shotById(A.project(),d.id), kind=d.kind, version=kind==="image"?s.imageUrl:s.videoUrl;
+    if(!version) return false;
+    var last=A.reviewFor(s,kind) || {}, video=document.querySelector(".monitor video");
+    var at=last.at!=null ? last.at : kind==="video" && video ? Math.min(s.dur, Math.round(video.currentTime*100)/100) : null;
+    if(video) video.pause();
+    var previous=(s.mediaHistory||[]).find(function(r){return r.kind===kind && r.url!==version;});
+    function preview(url,label){
+      var src=A.esc(A.frameUrl(url));
+      return '<figure><figcaption>'+label+'</figcaption>'+(kind==="image"?'<img alt="'+label+'" src="'+src+'">':'<video controls playsinline preload="metadata" src="'+src+'"></video>')+'</figure>';
+    }
+    A.openModal({title:kind==="video"?"审看本镜视频":"审看本镜首帧",body:'<div class="take-compare">'+(previous?preview(previous.url,"上一版"):"")+preview(version,"当前版本")+'</div>'
+      + A.fSelect("审看结论","decision",["通过","人物要改","道具要改","动作要改","剪辑要改"],last.decision||"通过")
+      + A.fTextarea("修改要求","fix",last.fix||"",2)
+      + A.fTextarea("需要保留","keep",last.keep||"",2)
+      + (kind==="video"?A.fInput("问题时间（本镜秒数）","at",at==null?"":at,{type:"number",min:0,max:last.duration||s.dur,step:0.01})+'<button class="btn sm" data-act="mark-review-time">标记到当前播放位置</button>':""),
+      submitLabel:"保存审看结论",onSubmit:async function(f){
+        if(f.decision!=="通过" && !String(f.fix||"").trim()) throw new Error("请说明需要修改的地方");
+        await A.act.reviewShotTake(s.id,{kind:kind,version:version,decision:f.decision,fix:f.fix||"",keep:f.keep||"",at:f.at==null||f.at===""?null:Number(f.at)});
+        A.toast("已记录当前版本的审看结论");
+      }});
+    if(kind==="video" && at>0){
+      var clip=document.querySelector("#modal .take-compare figure:last-child video");
+      if(clip){
+        function seekToMark(){clip.currentTime=Math.min(at,clip.duration);}
+        if(clip.readyState>=1) seekToMark();
+        else clip.addEventListener("loadedmetadata",seekToMark,{once:true});
+      }
+    }
+    return false;
+  };
+  A.ACTIONS["mark-review-time"] = function(){
+    var clip=document.querySelector("#modal .take-compare figure:last-child video");
+    var input=document.querySelector('#modal [name="at"]');
+    if(clip && input && clip.readyState>=1){
+      clip.pause(); input.value=String(Math.min(Number(input.max),Math.round(clip.currentTime*100)/100));
+    }
+    return false;
+  };
+  A.ACTIONS["inspect-video"] = function(el,d){
+    var v=document.querySelector(".monitor video");
+    if(!v || !Number.isFinite(v.duration)) { A.toast("请先载入视频"); return false; }
+    v.pause();
+    if (d.point==="loop") {v.loop=!v.loop; if(v.loop) v.play().catch(function(){}); el.setAttribute("aria-pressed",String(v.loop));}
+    else v.currentTime = d.point==="start"?0:d.point==="middle"?v.duration/2:Math.max(0,v.duration-0.001);
+    return false;
+  };
+  A.ACTIONS["select-shot"] = function(el,d){ stopBoardPreview(); A.DB.ui.selectedShot = d.id; A.save(); };
+  A.ACTIONS["production-tab"] = function(el,d){ A.DB.ui.productionTab = d.tab; A.save(); };
+  A.ACTIONS["generate-single"] = async function(el,d){
+    el.disabled = true;
+    try {
+      if(A.remoteMode()) await serverAct("submitTasks", [[d.id],1], A.DB.activeProjectId);
+      else A.act.submitTasks([d.id],1);
+      A.ensureTicker();
+      A.toast("关键帧任务已提交");
+    }
+    finally { el.disabled = false; }
+  };
   A.ACTIONS["add-shot"] = function(){ modalShot(null); return false; };
   A.ACTIONS["insert-shot-before"] = function(el,d){
     var s = A.act.insertShotBefore(d.id);
@@ -494,29 +667,48 @@
     var sel = document.querySelector('#page-task-candidates, [name="task-candidates"]');
     var n = sel ? parseInt(sel.value, 10) : 1;
     if(!(n >= 1 && n <= 4)) n = 1;
-    var count = A.act.submitTasks(null, n);
-    A.ensureTicker();
-    A.toast(n > 1
-      ? "已提交 " + count + " 个镜头，每镜 " + n + " 张候选，按张计费"
-      : "已提交 " + count + " 个镜头");
+
+    /* 花钱的动作必须先看到总额：一次 8 镜 × 4 候选就是近千积分，
+       而归档 / 删除 / 重置反倒都有确认。这里按「可生成镜头数 × 单价 × 张数」
+       先给一个总数，用户点头才提交。价格为 0（自带密钥）时不打扰。 */
+    var p = A.project();
+    var ready = p ? p.shots.filter(function(s){ return s.state === "locked" || s.state === "dirty"; }).length : 0;
+    var unit = A.keyframePrice();
+    var total = ready * unit * n;
+    var submit = function(){
+      var count = A.act.submitTasks(null, n);
+      A.ensureTicker();
+      A.toast(n > 1
+        ? "已提交 " + count + " 个镜头，每镜 " + n + " 张候选，按张计费"
+        : "已提交 " + count + " 个镜头");
+    };
+    if(!ready){ A.toast("没有可生成的镜头：请先在分镜页锁定镜头"); return false; }
+    if(total <= 0){ submit(); return false; }
+    A.confirmModal("确认生成关键帧",
+      ready + " 个镜头" + (n > 1 ? " × " + n + " 张候选" : "") + "，共 " + total + " 积分"
+        + "（" + unit + " / 张）。提交后按张预占，失败会退回。",
+      submit);
+    return false;
   };
   /* 批量图生视频。结果必须**如实分层**：queued 可能为 0（全部跳过），
      那不是失败，也不是成功——要把「跳过了几个、为什么」说清楚。
      全 busy 和全没关键帧是两种完全不同的处置，不能合并成一句「没有可提交的镜头」。 */
-  A.ACTIONS["submit-video-tasks"] = genGuard(async function(){
+  var runVideoBatch = genGuard(async function(){
     var r = await A.act.submitVideoTasks(null);
     var queued = Number((r && r.queued) || 0);
     var reserve = Number((r && r.reserve) || 0);
     var skipped = (r && r.skipped) || [];
-    var noKey = 0, busy = 0;
+    var noKey = 0, busy = 0, pendingReview = 0;
     skipped.forEach(function(x){
       if(!x) return;
       if(x.reason === "no_keyframe") noKey++;
       else if(x.reason === "busy") busy++;
+      else if(x.reason === "needs_review") pendingReview++;
     });
     if(!queued){
       if(noKey) A.toast("没有可提交的镜头：请先生成关键帧"
         + (busy ? "（另有 " + busy + " 个镜头已有在途任务）" : ""));
+      else if(pendingReview) A.toast("请在分镜页通过这 "+pendingReview+" 个镜头的首帧，再提交 14B");
       else if(busy) A.toast("这些镜头已有在途任务，请等完成后再提交");
       else A.toast("没有可提交的镜头");
       return;
@@ -526,6 +718,7 @@
     if(skipped.length){
       var parts = [];
       /* 某一类为 0 就不提：写「没生成关键帧 0 个 / 已有在途任务 2 个」只是噪声。 */
+      if(pendingReview) parts.push("首帧待审 "+pendingReview+" 个");
       if(noKey) parts.push("没生成关键帧 " + noKey + " 个");
       if(busy) parts.push("已有在途任务 " + busy + " 个");
       msg += "；跳过 " + skipped.length + " 个（" + parts.join(" / ") + "）";
@@ -534,6 +727,121 @@
     if(!reserve && !A.remoteMode()) msg += "（离线演示：不产出真实视频）";
     A.toast(msg);
   });
+  /* ---------------- 一键成片 ----------------
+     把「锁定 → 关键帧 → 视频 → 合成」串成一次点击。每一步都走**服务端真实动作**，
+     所以预占、闸门、幂等、失败处置一条都没绕过；这里只负责顺序、等待与报错。
+
+     刻意用 A.remote.action（等服务端回包）而不是乐观本地执行：乐观路径会立刻返回，
+     整条流水线会在服务端还没建任务时就冲进下一步。 */
+  function serverAct(name, args, projectId){
+    return A.remote.action(name, args, projectId || A.DB.activeProjectId, {
+      timeout: A.timeoutFor(name)
+    }).then(function(res){
+      if(res && res.state) A.applyState(res.state);
+      A.render();
+      return res ? A.flattenResult(res.result) : null;
+    });
+  }
+
+  /* 等所有任务收口（queued / running / in_flight 都算在飞）。超时就交给调用方报错，
+     绝不无限等——用户需要知道「它卡住了」而不是页面无声转圈。 */
+  function waitForTasks(timeoutMs){
+    var started = Date.now();
+    return new Promise(function(resolve){
+      var tick = function(){
+        var active = (A.DB.tasks || []).some(function(t){
+          return t.state === "queued" || t.state === "running" || t.state === "in_flight";
+        });
+        if(!active) return resolve(true);
+        if(Date.now() - started > timeoutMs) return resolve(false);
+        setTimeout(function(){ A.refreshState().then(tick, tick); }, 4000);
+      };
+      tick();
+    });
+  }
+
+  A.runOneClickFilm = async function(){
+    if(!A.remoteMode()) throw new Error("当前无法连接服务器，请稍后再试");
+    var project = A.project();
+    var plan = A.filmPlan(project);
+    if(!project || !plan) throw new Error("没有可用的项目");
+    if(!plan.shots) throw new Error("这个项目还没有镜头：请先在剧本页生成分镜");
+    var pid = project.id;
+
+    var drafts = project.shots.filter(function(s){ return s.state !== "locked"; });
+    if(drafts.length) A.toast("正在锁定 " + drafts.length + " 个草稿镜头…");
+    for(var i = 0; i < drafts.length; i++){
+      await serverAct("toggleShotLock", [drafts[i].id], pid);
+    }
+
+    if(plan.needKeyframes){
+      A.toast("正在提交 " + plan.needKeyframes + " 张关键帧…");
+      await serverAct("submitTasks", [null, 1], pid);
+      if(!await waitForTasks(20 * 60 * 1000)) throw new Error("关键帧等待超时，请到任务页查看");
+    }
+    if(plan.needVideos){
+      A.toast("正在提交 " + plan.needVideos + " 条视频…");
+      await serverAct("submitVideoTasks", [null], pid);
+      if(!await waitForTasks(40 * 60 * 1000)) throw new Error("视频等待超时，请到任务页查看");
+    }
+
+    A.toast("正在合成成片…");
+    await serverAct("preview-film", [], pid);
+    return true;
+  };
+
+  A.ACTIONS["one-click-film"] = function(){
+    var project = A.project();
+    var plan = A.filmPlan(project);
+    if(!plan){ A.toast("没有可用的项目"); return false; }
+    if(!plan.shots){ A.toast("这个项目还没有镜头：请先在剧本页生成分镜"); return false; }
+    if(plan.done && !plan.needKeyframes && !plan.needVideos && !plan.drafts){
+      A.toast("成片已是最新，直接到「审片与导出」下载即可");
+      return false;
+    }
+    var rows = plan.steps.map(function(step){
+      return '<div class="kv-row"><span>' + A.esc(step.label) + '</span><b>'
+        + (step.cost ? step.cost + ' 积分' : '免费') + '</b></div>';
+    }).join('');
+    var note = plan.total > 0
+      ? '共约 <b>' + plan.total + ' 积分</b>。生成是异步的：跑完会自动合成，中途可以离开页面，进度在「任务」页。'
+      : '不需要额外积分（自带密钥 / 示例通道）。跑完会自动合成成片。';
+    A.openModal({
+      title: '一键成片',
+      note: '按顺序执行下列步骤；已经很新的步骤会自动跳过。',
+      body: '<div class="plan-list">' + rows + '</div>'
+        + '<div class="hint mt8">' + note + '</div>',
+      submitLabel: '开始',
+      onSubmit: function(){
+        A.oneClickBusy = true; A.render();
+        A.runOneClickFilm()
+          .then(function(){ A.toast("成片已生成：到「审片与导出」下载"); })
+          .catch(function(e){ A.toast("一键成片中断：" + ((e && e.message) || "未知错误")); })
+          .finally(function(){ A.oneClickBusy = false; A.render(); });
+      }
+    });
+    return false;
+  };
+
+  /* 批量图生视频：先算总额再提交。单条 300 积分，8 镜就是 2400——
+     没有总额确认的批量花钱按钮是设计缺陷，与「归档要确认」自相矛盾。 */
+  A.ACTIONS["submit-video-tasks"] = function(){
+    var p = A.project();
+    var unit = A.priceOf("image-to-video");
+    var ready = p ? p.shots.filter(function(s){
+      return s.imageUrl && !s.videoUrl && !A.isBusy(p.id, "shot", s.id);
+    }).length : 0;
+    if(!ready){
+      /* 具体原因交给服务端：它会区分「没有关键帧」与「已有在途任务」。 */
+      return runVideoBatch();
+    }
+    if(!(unit > 0)) return runVideoBatch();
+    A.confirmModal("确认生成视频",
+      ready + " 个镜头 × " + unit + " 积分 = 共 " + (ready * unit) + " 积分。"
+        + "提交后按镜预占（含 20% 余量），失败会退回。",
+      function(){ runVideoBatch(); });
+    return false;
+  };
   /* 产物回退：把某个镜头换回它历史里用过的一版。会覆盖当前画面，
      所以先确认再发请求——误点一次就把辛苦调好的那一版换掉了。 */
   A.ACTIONS["restore-media"] = function(el, d){
@@ -541,6 +849,7 @@
     if(!id || !url){ A.toast("没有选中的历史产物"); return false; }
     var p = A.project();
     var shot = A.shotById(p, id);
+    if(shot && (shot.mediaHistory||[]).some(function(h){return h.kind==="video" && h.url===url;})){A.openVideoTakes(id,url);return false;}
     var idx = shot ? (p.shots.indexOf(shot) + 1) : 0;
     A.confirmModal("切换产物版本",
       "镜头" + (idx || "") + "的画面将换回你选中的那一版历史产物。当前这一版会留在历史里，随时可以再切回来。",
@@ -562,15 +871,51 @@
     return false;
   };
   A.ACTIONS["goto-generate-shot"] = function(el,d){
-    try { A.act.submitTasks([d.id]); A.ensureTicker(); A.nav("generate"); A.toast("已开始生成"); }
-    catch(e){ A.nav("generate"); A.toast(e.message); }
+    A.DB.ui.selectedShot = d.id; A.DB.ui.productionTab = "image"; A.nav("generate");
     return false;
   };
-  A.ACTIONS["inject-fault"] = function(){ modalFault(); return false; };
+  A.ACTIONS["inject-fault"] = function(){
+    if(!A.devTools()){ A.toast("演示工具未开启"); return false; }
+    modalFault(); return false;
+  };
   A.ACTIONS["inject-fault-task"] = function(el,d){ A.act.injectFault(d.id); };
   A.ACTIONS["release-held"] = function(el,d){ modalRelease(d.id); return false; };
-  A.ACTIONS["retry-task"] = function(el,d){ A.act.retryTask(d.id); A.ensureTicker(); A.toast("已重新提交"); };
-  A.ACTIONS["pick-frame"] = function(el,d){ A.act.pickFrame(d.id, Number(d.index)); };
+  /* 重试：failed 是「上游明确拒绝、未执行」，重试只是重新预占、没有二次上游费用；
+     held 是「上游可能已经执行过」，再提交一次就是**第二次花上游的钱**，
+     所以 held 必须先确认，并把代价写在按钮与弹窗里。 */
+  A.ACTIONS["retry-task"] = function(el, d){
+    var task = (A.DB.tasks || []).filter(function(t){ return t.id === d.id; })[0];
+    if(task && task.state==="held" && task.sourceProvider==="comfyui" && task.kind==="video"){
+      return serverAct("retryTask",[d.id],task.projectId).then(function(){A.ensureTicker();A.toast("已排队查询原任务");});
+    }
+    if(!task || task.state !== "held"){
+      A.act.retryTask(d.id); A.ensureTicker(); A.toast("已重新提交");
+      return false;
+    }
+    A.confirmModal("重试待复核任务",
+      "这条任务的结果未知：上游可能**已经执行过**。重试等于再提交一次，"
+        + "会产生第二次上游费用（自带密钥时由你的 Liblib 账户承担），而冻结的积分不变。"
+        + "如果只是想把钱退回来，请改用「释放」。",
+      function(){ A.act.retryTask(d.id); A.ensureTicker(); A.toast("已重新排队"); });
+    return false;
+  };
+  /* 批量重试失败项：只动 failed（上游明确拒绝、预占已退），不会碰 held。 */
+  A.ACTIONS["retry-failed"] = function(){
+    var project = A.project();
+    var failed = (A.DB.tasks || []).filter(function(t){
+      return t.projectId === (project && project.id) && t.state === "failed";
+    });
+    if(!failed.length){ A.toast("没有失败任务"); return false; }
+    failed.forEach(function(t){ A.act.retryTask(t.id); });
+    A.ensureTicker();
+    A.toast("已重新提交 " + failed.length + " 个失败任务");
+    return false;
+  };
+  A.ACTIONS["pick-frame"] = function(el,d){
+    var t=A.DB.tasks.find(function(x){return x.id===d.id;});
+    if(t && t.kind==="video"){A.openVideoTakes(t.shotId,t.frames[Number(d.index)]);return false;}
+    A.act.pickFrame(d.id, Number(d.index));
+  };
   A.ACTIONS["reroll-task"] = function(el,d){ A.act.rerollTask(d.id); A.ensureTicker(); A.toast("已开始重绘"); };
   function modalCancel(taskId){
     A.openModal({title:"取消任务",
@@ -898,6 +1243,31 @@
       });
     return false;
   };
+  /* 对外地址：上游要拉首帧图时的公网 https 基址。保存后立即生效（服务端热刷新
+     Host 白名单），不需要重启——这正是「填完就能跑」的关键一步。 */
+  A.ACTIONS["save-deploy"] = function(){
+    requireOnline();
+    var f = collect("deploy-form");
+    var value = String(f.public_base_url || "").trim().replace(/\/+$/, "");
+    if(value && value.indexOf("https://") !== 0){
+      A.toast("对外地址必须以 https:// 开头"); return false;
+    }
+    return A.remote.saveDeploy({public_base_url:value}).then(function(r){
+      return Promise.resolve(A.refreshState()).then(function(){
+        A.toast(r && r.public_base_url
+          ? "已保存：" + r.public_base_url + "（立即生效）"
+          : "已清除对外地址，视频生成将不可用");
+      });
+    });
+  };
+  A.ACTIONS["copy-tunnel-cmd"] = function(){
+    var cmd = "cloudflared tunnel --url http://127.0.0.1:8001";
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(cmd).then(function(){ A.toast("已复制命令"); },
+        function(){ A.toast(cmd); });
+    } else { A.toast(cmd); }
+    return false;
+  };
   A.ACTIONS["test-credentials"] = function(){
     requireOnline();
     A.toast("正在检测…");
@@ -1083,6 +1453,10 @@
     var shotId = d.id || (p.shots[0] && p.shots[0].id);
     if(!shotId){ A.toast("当前项目没有分镜"); return; }
     var shot = p.shots.filter(function(x){ return x.id === shotId; })[0];
+    if(A.remoteMode() && (shot.videoUrl || ((A.DB.server.config||{}).channels||{})["image-to-video"]==="comfyui")){
+      if(!shot.imageUrl){A.toast("请先生成本镜首帧");return false;}
+      A.openTakeRequest(shot); return false;
+    }
     // 首帧图可以选一个已生成锚点图的资产：这是真实可用的图，不是占位。
     var withImage = [];
     ["characters","scenes","props"].forEach(function(k){
@@ -1138,8 +1512,9 @@
     A.toast("开始下载");
   };
 
-  /* 复核「上游结果未知」的凭据。只有管理员能点（服务端也会 403，双保险）。
-     这不是「重试」：它决定那笔冻结的钱算花了还是退回，必须由人看一眼上游账单。 */
+  /* 复核「上游结果未知」的凭据。结论由**钱的主人**给（服务端不再要求管理员）：
+     这笔冻结是算花了还是退回，只有当事人知道上游到底跑没跑。
+     这不是「重试」：它决定那笔钱算不算花掉，所以必须二次确认。 */
   A.ACTIONS["resolve-charge"] = function(el, d){
     var outcome = d.outcome === "failed" ? "failed" : "succeeded";
     var text = outcome === "failed"
@@ -1214,9 +1589,6 @@
 
   A.init = function(){
     A.load();
-    /* 首屏侧栏按宽度决定：桌面常驻、窄屏收起。不沿用上次会话的状态，
-       否则在窄窗口里打开过一次，换到桌面也会一直是收起的。 */
-    A.DB.ui.navClosed = A.isNarrow();
     if(A.pageFromHash()) A.DB.ui.page = A.pageFromHash();
     if(typeof window !== "undefined" && window.addEventListener){
       window.addEventListener("hashchange", function(){
@@ -1227,6 +1599,7 @@
     document.addEventListener("click", function(e){
       var t = e.target;
       if(!t || !t.closest) return;
+      if(!t.closest(".nav-menu")) A.closeNav();
       var el = t.closest("[data-act]");
       if(!el) return;
       e.preventDefault();
@@ -1240,16 +1613,6 @@
     document.addEventListener("submit", function(e){ e.preventDefault(); });
     document.addEventListener("keydown", function(e){
       if(e.key === "Escape"){ A.closeModal(); A.closeDrawer(); A.closeNav(); }
-    });
-    /* 跨断点时只重绘侧栏：拉宽到桌面要还原常驻，缩窄到抽屉要收起，都不影响主内容。
-       用「断点状态是否翻转」做闸门，避免拖动窗口时每一帧都重绘。 */
-    var narrow = A.isNarrow();
-    window.addEventListener("resize", function(){
-      var now = A.isNarrow();
-      if(now === narrow) return;
-      narrow = now;
-      A.DB.ui.navClosed = now;
-      A.renderNav();
     });
     A.render();
     if(inFlight().length) A.ensureTicker();

@@ -388,9 +388,15 @@ def render_film(
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         listing = folder / "list.txt"
+        # **必须写绝对路径**：concat 解复用器按「列表文件所在目录」解析相对条目，
+        # 不是按进程 CWD。实测当数据目录是 `.runtime/...` 这种相对路径时，
+        # 列表里的 `.runtime/drama_media/local/x.mp4` 会被解析成
+        # `<临时目录>/.runtime/...`，ffmpeg 报 `Impossible to open`，
+        # 整集的成片在最后一步失败（前面 16 次生成全部白等）。测试里用 pytest 的
+        # 绝对 tmp_path，所以一直没暴露。
         listing.write_text(
             "".join(
-                f"file '{path.as_posix()}'\n"
+                f"file '{path.resolve().as_posix()}'\n"
                 + (
                     f"outpoint {plan.clip_seconds[i]:.3f}\n"
                     if i < len(plan.clip_seconds) and plan.clip_seconds[i] > 0

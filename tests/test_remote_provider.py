@@ -65,7 +65,12 @@ class _Stub(BaseHTTPRequestHandler):
                 }
             }
         elif "分镜" in system:
-            data = {"shots": [{"dur": 3, "desc": "对白近景", "prompt": "冷调"}]}
+            data = {
+                "shots": [
+                    {"dur": n, "desc": "对白近景", "prompt": "冷调"}
+                    for n in json.loads(body["messages"][1]["content"])["durations"]
+                ]
+            }
         elif "音色" in system:
             data = {"candidates": ["清冷女中音", "少年感"], "recommended": "少年感"}
         else:
@@ -498,3 +503,166 @@ def _public_asset_of(url: str) -> tuple[str, str]:
     body = url[len(prefix) :].split(".", 1)[0]
     owner, asset_id, _ = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode().split("|")
     return owner, asset_id
+
+
+# ---------------------------------------------------------------- 首帧归一化
+def test_first_frame_falls_back_when_the_asset_is_missing(tmp_path):
+    """素材不在时不要卡住 URL 构造：留给上游报「不可访问」，而不是本地 404。"""
+    provider = _official(tmp_path)
+    asset_id, how = provider._publishable_first_frame("local", "0123456789abcdef")
+    assert asset_id == "0123456789abcdef"
+    assert how == "fallback:asset_missing"
+
+
+def test_first_frame_falls_back_when_ffmpeg_is_unavailable(tmp_path):
+    """缩图是优化，不该成为生成的硬依赖。"""
+    provider = _official(tmp_path, ffmpeg="")
+    provider.media_store.store("local", "image", b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+    (asset,) = [p.name.split(".")[0] for p in (tmp_path / "media" / "local").glob("*.png")]
+    asset_id, how = provider._publishable_first_frame("local", asset)
+    assert asset_id == asset
+    assert how == "fallback:ffmpeg_missing"
+
+
+@pytest.mark.needs_ffmpeg
+def test_first_frame_is_scaled_down_to_1080p_family(tmp_path):
+    """1440×2560 的首帧会被缩到 1080×1920：上游只认常见档位。
+
+    实测失败原文：`[-1] 执行异常`——种子图是 1440×2560（官方文生图的像素下限），
+    直接当首帧提交会在上游任务里失败，且从应用侧无法归因。
+    """
+    import shutil
+    import subprocess
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not shutil.which("ffprobe"):
+        pytest.skip("需要 ffmpeg 与 ffprobe")
+
+    big = tmp_path / "big.png"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=navy:s=1440x2560",
+            "-frames:v",
+            "1",
+            str(big),
+        ],
+        check=True,
+    )
+    provider = _official(tmp_path, ffmpeg=ffmpeg)
+    saved = provider.media_store.store("local", "image", big.read_bytes())
+
+    asset_id, how = provider._publishable_first_frame("local", str(saved["asset_id"]))
+    assert asset_id != saved["asset_id"], "应产出缩过的派生素材"
+    assert how.startswith("scaled:"), how
+
+    scaled = provider.media_store.resolve("local", asset_id)
+    probe = subprocess.run(
+        [
+            shutil.which("ffprobe") or "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0",
+            str(scaled),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    width, height = (int(x) for x in probe.stdout.strip().split(","))
+    assert (width, height) == (1080, 1920)
+
+    # 归一化后的地址仍然带真实后缀（上游按后缀判格式）
+    url = provider.media_store.public_url("https://demo.example.com", "local", asset_id)
+    assert url.endswith(".png")
+
+
+def test_rejected_submit_is_a_known_failure_not_unknown(tmp_path, monkeypatch):
+    """上游明确拒绝（4xx）必须能断定「没执行」：不能落成待复核。
+
+    实测代价：5 次真实失败里有 3 次是确定性的参数错（格式、mode、模板），
+    却全部落成 pending_review，每次都要人工解锁才能重试。
+    """
+    from comicdrama.liblib.contracts import ProviderError
+
+    provider = _official(tmp_path)
+    provider.media_store.store("local", "image", b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+    (asset,) = [p.name.split(".")[0] for p in (tmp_path / "media" / "local").glob("*.png")]
+
+    async def rejected(*args, **kwargs):
+        raise ProviderError(
+            "upstream_rejected",
+            "upstream code=100050: startFrame must be jpg, jpeg, or png format",
+            outcome="rejected",
+        )
+
+    monkeypatch.setattr("comicdrama.liblib.client.LibTVMediaProvider.submit", rejected)
+    with pytest.raises(AppError) as caught:
+        provider.image_to_video(
+            {"id": "S1", "dur": 5, "first_frame_asset_id": asset}, "9:16", owner="local"
+        )
+    assert caught.value.code == "drama_upstream_rejected"
+    assert caught.value.status == 400, "4xx 才会被判成「可断定未执行」"
+    assert "100050" in caught.value.message, "上游原话必须带出来"
+
+    # 对照：结果未知仍然是 502（预占保留、转待复核）
+    async def lost(*args, **kwargs):
+        raise ProviderError("submit_response_lost", "提交结果未知", outcome="unknown")
+
+    monkeypatch.setattr("comicdrama.liblib.client.LibTVMediaProvider.submit", lost)
+    with pytest.raises(AppError) as caught2:
+        provider.image_to_video(
+            {"id": "S1", "dur": 5, "first_frame_asset_id": asset}, "9:16", owner="local"
+        )
+    assert caught2.value.code == "drama_upstream"
+    assert caught2.value.status == 502
+
+
+def test_official_i2v_prefers_the_upload_api_over_the_public_url(tmp_path, monkeypatch):
+    """有凭据时首帧先上传到上游 OSS：不依赖部署方的公网入口。
+
+    实测背景：自建隧道能让预校验拉到图，但执行侧拉不到，任务只回
+    `[-1]执行异常` 且不扣费。上传到上游自己的 OSS 则没有这个变量。
+    """
+    from comicdrama.liblib.client import LibTVMediaProvider as Client
+
+    saved_provider = _official(tmp_path, secrets={})
+    saved = saved_provider.media_store.store("local", "image", b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+    # 配置对象是 frozen dataclass：要带凭据就重建一个，别原地改字段。
+    provider = _official(
+        tmp_path,
+        secrets={"LIBTV_ACCESS_KEY": "ak", "LIBTV_SECRET_KEY": "sk"},
+    )
+
+    seen: dict[str, Any] = {}
+
+    async def fake_upload(self, filename, data):
+        seen["uploaded"] = (filename, len(data))
+        return "https://oss.example.com/aliyun-cn-prod/frame.png"
+
+    monkeypatch.setattr(Client, "upload", fake_upload)
+
+    def fake_generate(client, prompt, *, width=1024, height=1024, usage=None):
+        seen.update(dict(client.extra_nodes))
+        return MP4
+
+    monkeypatch.setattr(provider, "_generate", fake_generate)
+    item = provider.image_to_video(
+        {"id": "S1", "dur": 5, "first_frame_asset_id": saved["asset_id"]},
+        "9:16",
+        owner="local",
+    )
+    assert seen["startFrame"] == "https://oss.example.com/aliyun-cn-prod/frame.png"
+    assert seen["uploaded"][1] > 0, "应该真的读了本地首帧字节"
+    assert item["payload"]["first_frame_prepared"].endswith("|uploaded")

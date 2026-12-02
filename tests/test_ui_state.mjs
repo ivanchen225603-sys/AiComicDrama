@@ -14,7 +14,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 const DIR = new URL('../comicdrama/web/js/', import.meta.url);
-const FILES = ['core.js', 'store.js', 'datasource.js', 'ui.js', 'pages.js', 'app.js'];
+const FILES = ['core.js', 'store.js', 'datasource.js', 'ui.js', 'pages.js', 'references.js', 'app.js', 'video_takes.js'];
 
 function element(id = '') {
   return {
@@ -24,8 +24,7 @@ function element(id = '') {
 }
 
 /** 最小假 DOM + localStorage。够跑完 A.load / A.render / 页面函数，不做任何网络请求。 */
-function harness() {
-  const nodes = new Map();
+function harness(nodes = new Map()) {
   const node = id => {
     if (!nodes.has(id)) nodes.set(id, element(id));
     return nodes.get(id);
@@ -138,11 +137,11 @@ test('在线动作清单与后端同名，且不含重复项', () => {
   const app = harness();
   const remote = app.REMOTE_ACTS;
   assert.equal(new Set(remote).size, remote.length, 'REMOTE_ACTS 不能有重复项');
-  assert.equal(remote.length, 60);
+  assert.equal(remote.length, 62);
   for (const name of ['cancelTask', 'purgeMedia']) assert.ok(remote.includes(name), name);
   /* 三个交付动作必须真的走服务端：漏进 REMOTE_ACTS 会让它们在本地假执行，
      用户看到「已提交」而服务端什么都没发生。 */
-  for (const name of ['submitVideoTasks', 'restoreShotMedia', 'diffScriptVersions']) {
+  for (const name of ['submitVideoTasks', 'restoreShotMedia', 'diffScriptVersions','reviewShotTake']) {
     assert.ok(remote.includes(name), `REMOTE_ACTS 缺 ${name}`);
   }
 });
@@ -283,11 +282,21 @@ test('账本概览在系统管理页：无数据给按钮，有数据显示余�
   assert.match(html, /2026-11-10 12:00:00/);
 });
 
-test('窄屏断点与渲染入口存在，Esc 能收起抽屉式侧栏', () => {
-  const app = harness();
-  assert.equal(app.NARROW_WIDTH, 1024);
-  assert.equal(typeof app.isNarrow, 'function');
-  assert.equal(typeof app.closeNav, 'function');
+test('顶部导航覆盖所有公开工作页，管理员入口按身份显示', () => {
+  const nodes = new Map();
+  const app = harness(nodes);
+  const header = () => {
+    app.renderNav();
+    return nodes.get('nav').innerHTML;
+  };
+  const nav = header();
+  for (const page of app.PAGES.filter(p => !p.hidden && p.id !== 'admin')) {
+    assert.ok(nav.includes('data-page="' + page.id + '"'), page.id);
+  }
+  app.DB.server.config = {admin: false};
+  assert.doesNotMatch(header(), /data-page="admin"/);
+  app.DB.server.config.admin = true;
+  assert.match(header(), /data-page="admin"/);
 });
 
 /* 第 7 项：刷新页面后 pending[name] / busybar 都归零，唯一还在的真源是
@@ -456,8 +465,10 @@ test('成片过期：时间线与质检页都提示，导出按钮不会先报�
   app.act = realAct;
   p.shots.forEach(s => { s.videoUrl = '/api/v1/drama/assets/fedcba9876543210'; });
   assert.equal(app.filmStale(p), true);
-  assert.match(app.pages.timeline(p), /成片已过期/);
-  assert.match(app.pages.qa(p), /成片已过期/);
+  /* 文案改成「成片比内容旧了」，并且给出「立即重新合成」的按钮。 */
+  assert.match(app.pages.timeline(p), /成片比内容旧了/);
+  assert.match(app.pages.qa(p), /成片比内容旧了/);
+  assert.match(app.pages.timeline(p), /立即重新合成/);
 
   const toasts = [];
   app.toast = msg => toasts.push(msg);
@@ -668,7 +679,8 @@ test('积分页：结算部署下未通过审核的凭据必须写明已扣费�
   assert.match(html, /未通过审核/);
   assert.match(html, /该次生成未通过内容审核，本次已按规则结算，实际扣费 300 积分/);
   assert.doesNotMatch(html, /积分已全额退回/, '钱实际扣了，不能说已全额退回');
-  assert.match(html, /<td class="num">360<\/td><td class="num">300<\/td><\/tr>/, '实扣列必须是真实扣费');
+  /* 行尾多了「上游」列，用 360/300 相邻判断即可，不锁死整行结构。 */
+  assert.match(html, /<td class="num">360<\/td><td class="num">300<\/td>/, '实扣列必须是真实扣费');
 });
 
 /* 镜头卡片上的「未通过审核」提示同样不能把结算说成退款。
@@ -742,8 +754,13 @@ test('项目设定：只改交付格式不算画面变更，不标脏已锁定�
 test('概览页：关掉新手引导后刷新不再出现', () => {
   const app = harness();
   app.DB.ui.onboardDismissed = undefined;
+  /* 引导只在「还没有任何生成产物」的项目上出现：先把种子项目的产物清掉。 */
+  const seeded = app.project();
+  seeded.exports = [];
+  seeded.film = null;
+  seeded.shots.forEach(s => { s.imageUrl = ''; s.videoUrl = ''; });
   const first = app.pages.overview(app.project());
-  assert.match(first, /data-act="onboard-dismiss"/, '首次进入要看到引导');
+  assert.match(first, /data-act="onboard-dismiss"/, '新项目要看到引导');
 
   app.ACTIONS['onboard-dismiss']();
   assert.equal(app.DB.ui.onboardDismissed, true);
@@ -773,7 +790,9 @@ test('模型设置页：未配置显示示例与内置，配置后只显示打�
   html = app.pages.models(app.project());
   assert.match(html, /placeholder="••••Mngyw"/);
   assert.match(html, /value=""/, '密钥输入框不回显原值');
-  assert.match(html, /公网 https 地址/);
+  /* 首帧是上传到上游 OSS 的，公网地址只是兜底：文案不能再说「必须填」。 */
+  assert.match(html, /不需要公网地址/);
+  assert.match(html, /上传失败时才回退/);
   assert.match(html, /data-act="clear-credentials" data-scope="liblib"/);
   assert.match(html, /data-act="test-credentials"/);
 });
@@ -804,4 +823,445 @@ test('模型设置页有配音卡片，配置后只显示打码密钥', () => {
   assert.match(html, /placeholder="••••3456"/);
   assert.match(html, /data-scope="tts"/);
   assert.match(html, /配音服务/);
+});
+
+test('删除守卫：上游可能已在执行的镜头 / 资产 / 项目都拦得住，并给出人话原因', () => {
+  const app = harness();
+  const p = app.project();
+  const shot = p.shots[0];
+  const asset = p.assets.characters[0];
+  app.DB.charges = [
+    {id: 'CH-1', state: 'in_flight', projectId: p.id, target: 'shot:' + shot.id, cap: 360},
+    {id: 'CH-2', state: 'pending_review', projectId: p.id, target: 'asset:' + asset.id, cap: 360},
+  ];
+  app.DB.tasks = [{id: 'T-9', state: 'held', projectId: p.id, shotId: p.shots[1].id}];
+  assert.match(app.blockingWork('shot', shot.id), /CH-1/);
+  assert.match(app.blockingWork('asset', asset.id), /CH-2/);
+  assert.match(app.blockingWork('shot', p.shots[1].id), /T-9/, 'held 任务同样挡删除');
+  assert.equal(app.blockingWork('shot', p.shots[2].id), null, '没有在途工作的镜头不该被拦');
+  assert.match(app.blockingProject(p.id), /CH-1/);
+  // 已收口的凭据不再拦：守卫不能变成「永远删不掉」。
+  app.DB.charges = [{id: 'CH-1', state: 'settled', projectId: p.id, target: 'shot:' + shot.id}];
+  assert.equal(app.blockingWork('shot', shot.id), null);
+});
+
+test('删除守卫真的挡住了本地删除动作，避免先乐观删掉再被 409 回滚', () => {
+  const app = harness();
+  const p = app.project();
+  const shot = p.shots[0];
+  app.DB.charges = [{id: 'CH-1', state: 'in_flight', projectId: p.id,
+    target: 'shot:' + shot.id, cap: 360}];
+  assert.throws(() => app.act.deleteShot(shot.id), /CH-1/);
+  assert.ok(app.project().shots.some(s => s.id === shot.id), '被拦下时镜头必须还在');
+});
+
+test('积分页：待复核凭据直接给出「退回 / 结算」两个本人可用的出口', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.charges = [{id: 'CH-9', state: 'pending_review', projectId: p.id,
+    action: 'image-to-video', cap: 360, price: 300, cost: 0, day: '11-15',
+    target: 'shot:' + p.shots[0].id, upstreamTaskId: null}];
+  const html = app.pages.credits(p);
+  assert.match(html, /data-act="resolve-charge" data-id="CH-9" data-outcome="failed"/);
+  assert.match(html, /data-act="resolve-charge" data-id="CH-9" data-outcome="succeeded"/);
+  assert.match(html, /未执行，退回/);
+  assert.equal(unbalanced(html), '');
+});
+
+test('模型设置页：对外地址可填、给出隧道命令；非管理员只读', () => {
+  const app = harness();
+  const base = {offline: true, credentials: {liblib: {configured: true}, llm: {}, tts: {}},
+    tts_configured: false, public_base_url: '', public_base_url_source: 'missing'};
+  app.DB.server.config = Object.assign({}, base, {admin: true});
+  const admin = app.pages.models(app.project());
+  assert.match(admin, /对外地址/);
+  assert.match(admin, /data-act="save-deploy"/);
+  assert.match(admin, /cloudflared tunnel --url http:\/\/127\.0\.0\.1:8001/);
+  assert.match(admin, /name="public_base_url"/);
+
+  app.DB.server.config = Object.assign({}, base, {admin: false});
+  const viewer = app.pages.models(app.project());
+  assert.doesNotMatch(viewer, /data-act="save-deploy"/, '非管理员不该看到保存按钮');
+  assert.match(viewer, /只有管理员可以修改/);
+
+  // 环境变量优先时页面只读，不能让人以为保存能覆盖部署方配置
+  app.DB.server.config = Object.assign({}, base,
+    {admin: true, public_base_url: 'https://env.example.com', public_base_url_source: 'env'});
+  const env = app.pages.models(app.project());
+  assert.doesNotMatch(env, /data-act="save-deploy"/);
+  assert.match(env, /COMIC_DRAMA_PUBLIC_BASE_URL/);
+});
+
+test('画面生成页：真实通道不显示候选张数（服务端只出一张）', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: false});
+  const real = app.pages.generate(p);
+  assert.doesNotMatch(real, /task-candidates/, '真实通道显示多候选，点了必然 409');
+  assert.match(real, /一次只出 1 张/);
+
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
+  assert.match(app.pages.generate(p), /task-candidates/);
+});
+
+test('画面生成页不再画假进度条：只给「处在哪一段」和已等待', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
+  app.DB.tasks = [{id: 'T1', projectId: p.id, shotId: p.shots[0].id, state: 'queued',
+    percent: 0, frames: [], settled: false, createdAt: '11-16'}];
+  app.DB.charges = [];
+  const html = app.pages.generate(p);
+  assert.doesNotMatch(html, /class="prog"/, '后端只给 0/100，画进度条就是假信息');
+  assert.match(html, /排队中，还没开始生成|正在生成，等待结果/);
+});
+
+test('批量生成关键帧：点下去之前先看到总额', () => {
+  const app = harness();
+  const p = app.project();
+  p.shots.forEach(s => { s.state = 'locked'; });
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {},
+    {offline: true, keyframe_price: 30});
+  const seen = {calls: 0, text: ''};
+  app.confirmModal = (title, text) => { seen.calls += 1; seen.text = text; };
+  app.ACTIONS['submit-tasks']();
+  assert.equal(seen.calls, 1, '花钱的批量动作必须先确认');
+  assert.match(seen.text, new RegExp(p.shots.length + ' 个镜头'));
+  assert.match(seen.text, /共 \d+ 积分/);
+});
+
+test('批量生成视频：同样先给出总额（8 镜 = 2400 积分这种量级不能误点）', () => {
+  const app = harness();
+  const p = app.project();
+  p.shots.forEach(s => { s.imageUrl = 'x'; s.videoUrl = ''; s.state = 'locked'; });
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {},
+    {offline: true, prices: {'image-to-video': 300}});
+  const seen = {calls: 0, text: ''};
+  app.confirmModal = (title, text) => { seen.calls += 1; seen.text = text; };
+  const result = app.ACTIONS['submit-video-tasks']();
+  assert.equal(result, false, '等确认，不直接提交');
+  assert.equal(seen.calls, 1);
+  assert.match(seen.text, /共 \d+ 积分/);
+});
+
+test('held 任务的重试必须先确认：可能产生第二次上游费用', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.tasks = [{id: 'T-held', projectId: p.id, shotId: p.shots[0].id,
+    state: 'held', settled: false, reserve: 36}];
+  let confirmed = 0, retried = 0;
+  app.confirmModal = (title, text, onSubmit) => { confirmed += 1; onSubmit(); };
+  app.act = {retryTask: function(){ retried += 1; }};
+  /* 动作里会调 ensureTicker 起一个 setInterval：不 stub 掉 node --test 永远退不出。 */
+  app.ensureTicker = function(){};
+  app.toast = function(){};
+  const handled = app.ACTIONS['retry-task'](null, {id: 'T-held'});
+  assert.equal(handled, false, 'held 重试应停在确认框');
+  assert.equal(confirmed, 1);
+  assert.equal(retried, 1, '确认之后才真的重提');
+
+  // failed 是「上游明确拒绝、未执行」：不该多问一句
+  app.DB.tasks = [{id: 'T-failed', projectId: p.id, shotId: p.shots[0].id,
+    state: 'failed', settled: false, reserve: 0}];
+  confirmed = 0; retried = 0;
+  app.ACTIONS['retry-task'](null, {id: 'T-failed'});
+  assert.equal(confirmed, 0);
+  assert.equal(retried, 1);
+});
+
+test('任务页给 held 行也提供重试，并把二次计费的代价写在按钮上', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.tasks = [{id: 'T1', projectId: p.id, shotId: p.shots[0].id, state: 'held',
+    settled: false, reserve: 36, type: '关键帧', createdAt: '11-16', percent: 0, frames: []}];
+  app.DB.charges = [];
+  const html = app.pages.tasks(p);
+  assert.match(html, /data-act="retry-task"/);
+  assert.match(html, /可能二次计费/);
+  assert.doesNotMatch(html, /class="prog"/, '任务页也不该再有假进度条');
+});
+
+test('一键成片计划：步骤、跳过已完成、总额都算对', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {},
+    {offline: true, keyframe_price: 30, prices: {'image-to-video': 300}});
+  p.shots.forEach((s, i) => {
+    s.state = 'locked';
+    s.imageUrl = i < 2 ? 'x' : '';
+    s.videoUrl = i < 1 ? 'v' : '';
+  });
+  const plan = app.filmPlan(p);
+  // 8 镜：6 个还没有关键帧；7 个还没有视频（这一趟会先补关键帧，所以都要算）
+  assert.equal(plan.needKeyframes, 6);
+  assert.equal(plan.needVideos, 7);
+  assert.equal(plan.total, 6 * 30 + 7 * 300);
+  const keys = plan.steps.map(s => s.key);
+  assert.equal(keys.join(','), 'keyframes,videos,film');
+
+  // 草稿镜头会被要求先锁定（不算钱）
+  p.shots[0].state = 'draft';
+  const withDraft = app.filmPlan(p);
+  assert.equal(withDraft.steps[0].key, 'lock');
+  assert.equal(withDraft.drafts, 1);
+});
+
+test('总览页有「一键成片」入口，运行中有横幅', () => {
+  const app = harness();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
+  const html = app.pages.overview(app.project());
+  assert.match(html, /data-act="one-click-film"/);
+  assert.match(html, /一键成片/);
+  app.oneClickBusy = true;
+  assert.match(app.pages.overview(app.project()), /一键成片进行中/);
+});
+
+test('画面生成页：有失败任务时给出「重试全部失败」', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
+  app.DB.charges = [];
+  app.DB.tasks = [];
+  assert.doesNotMatch(app.pages.generate(p), /data-act="retry-failed"/);
+  app.DB.tasks = [
+    {id: 'T1', projectId: p.id, shotId: p.shots[0].id, state: 'failed', settled: false,
+     reserve: 0, type: '关键帧', createdAt: '11-16', percent: 0, frames: []},
+    {id: 'T2', projectId: p.id, shotId: p.shots[1].id, state: 'failed', settled: false,
+     reserve: 0, type: '关键帧', createdAt: '11-16', percent: 0, frames: []},
+  ];
+  const html = app.pages.generate(p);
+  assert.match(html, /data-act="retry-failed"/);
+  assert.match(html, /重试全部失败（2）/);
+});
+
+test('一键成片执行器：按「锁定 → 关键帧 → 等 → 视频 → 等 → 合成」的顺序调用服务端', async () => {
+  const app = harness();
+  const p = app.project();
+  // 两镜：一镜草稿、一镜已锁定但都没图 → 先锁定，再出关键帧，再出视频
+  p.shots = p.shots.slice(0, 2);
+  p.shots[0].state = 'draft';
+  p.shots[1].state = 'locked';
+  p.shots.forEach(s => { s.imageUrl = ''; s.videoUrl = ''; });
+  app.DB.activeProjectId = p.id;
+  app.DB.tasks = [];
+
+  const calls = [];
+  app.remoteMode = () => true;
+  app.applyState = () => {};
+  app.render = () => {};
+  app.toast = () => {};
+  app.flattenResult = r => r;
+  app.timeoutFor = () => 1000;
+  app.refreshState = () => Promise.resolve();
+  app.remote = {
+    action: (name, args) => {
+      calls.push(name);
+      if (name === 'submitTasks') {
+        // 服务端受理后出现两条排队任务；下一轮 refreshState 前收口
+        app.DB.tasks = [
+          {id: 'T1', projectId: p.id, shotId: p.shots[0].id, state: 'queued'},
+          {id: 'T2', projectId: p.id, shotId: p.shots[1].id, state: 'queued'},
+        ];
+        setTimeout(() => { app.DB.tasks = []; }, 10);
+      }
+      return Promise.resolve({state: {}, result: null});
+    },
+  };
+
+  await app.runOneClickFilm();
+  assert.equal(calls.join(','),
+    'toggleShotLock,submitTasks,submitVideoTasks,preview-film',
+    '顺序与「锁定 → 关键帧 → 视频 → 合成」不一致');
+});
+
+
+test('首次使用卡片：缺密钥/缺 ffmpeg 时列出缺口，就绪后消失', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
+
+  // 缺 llm + ffmpeg：要有卡片、要有安装提示、要能跳到密钥页
+  app.DB.server.config.self_check = {
+    ffmpeg: false, ffprobe: false, liblib_keys: true, llm_keys: false, tts_keys: false, ready: false,
+  };
+  const html = app.pages.overview(p);
+  /* LLM / TTS 是可选项：不填也能走完流程（用内置示例），所以不能算成「缺口」。 */
+  assert.match(html, /开始之前：还差 1 项/, '只缺 ffmpeg 时是 1 项');
+  assert.match(html, /LLM 密钥/, '可选项仍然展示，只是不计入缺口');
+  assert.match(html, /winget install Gyan.FFmpeg/);
+  assert.match(html, /data-act="nav" data-page="models"/);
+
+  // 全部就绪：卡片消失，不占版面
+  app.DB.server.config.self_check = {
+    ffmpeg: true, ffprobe: true, liblib_keys: true, llm_keys: true, tts_keys: true, ready: true,
+  };
+  assert.doesNotMatch(app.pages.overview(p), /开始之前：还差/);
+
+  app.DB.server.config.self_check.liblib_keys = false;
+  for (const keyframe of ["mock", "comfyui"]) {
+    app.DB.server.config.channels = {text: "llm", keyframe};
+    assert.doesNotMatch(app.pages.overview(p), /开始之前：还差/);
+  }
+
+  // 没有 self_check（老服务端）：静默跳过，不能报错
+  delete app.DB.server.config.self_check;
+  assert.doesNotMatch(app.pages.overview(p), /开始之前：还差/);
+});
+
+test('画面生成页：失败原因写在镜头卡上，而不是只留一个红叉', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
+  app.DB.charges = [];
+  app.DB.tasks = [{
+    id: 'T1', projectId: p.id, shotId: p.shots[0].id, state: 'failed', settled: false,
+    reserve: 0, type: '关键帧', createdAt: '11-16 03:00', percent: 0, frames: [],
+    note: '上游拒绝了这次请求（code=100050：startFrame must be jpg, jpeg, or png）',
+  }];
+  const html = app.pages.generate(p);
+  assert.match(html, /上次失败：/);
+  assert.match(html, /100050/);
+  assert.match(html, /预占已退回/);
+});
+
+test('画面生成页：没有关键帧或未锁定时，「生成视频」是禁用并写明原因', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
+  app.DB.charges = [];
+  app.DB.tasks = [];
+  p.shots[0].state = 'draft';
+  p.shots[0].imageUrl = '';
+  p.shots[1].state = 'locked';
+  p.shots[1].imageUrl = '';
+  p.shots[2].state = 'locked';
+  p.shots[2].imageUrl = 'k.png';
+  p.shots[2].videoUrl = '';
+  app.DB.ui.selectedShot = p.shots[0].id;
+  assert.match(app.pages.generate(p), /data-act="toggle-shot-lock"[^>]*>锁定镜头/);
+  app.DB.ui.selectedShot = p.shots[1].id;
+  assert.match(app.pages.generate(p), /data-act="generate-single"[^>]*>.*生成关键帧/);
+  app.DB.ui.productionTab = 'video';
+  assert.match(app.pages.generate(p), /data-act="image-to-video"[^>]*disabled/);
+  assert.match(app.pages.generate(p), /请先生成本镜关键帧/);
+  app.DB.ui.selectedShot = p.shots[2].id;
+  assert.doesNotMatch(app.pages.generate(p), /data-act="image-to-video"[^>]*disabled/);
+  assert.match(app.pages.generate(p), /data-act="review-take"/);
+  assert.match(app.pages.generate(p), /data-act="video-takes"/);
+  assert.match(app.pages.generate(p), /data-act="shot-reference-needs"/);
+});
+
+test('任务页：在飞/待复核显示「已等待」，失败与待复核行有视觉区分', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
+  app.DB.charges = [];
+  app.DB.tasks = [
+    {id: 'T1', projectId: p.id, shotId: p.shots[0].id, state: 'running', settled: false,
+     reserve: 0, type: '关键帧', createdAt: '11-16 03:00', createdSeconds: 1794846000,
+     percent: 0, frames: [], note: ''},
+    {id: 'T2', projectId: p.id, shotId: p.shots[1].id, state: 'failed', settled: false,
+     reserve: 0, type: '关键帧', createdAt: '11-16 03:00', createdSeconds: 1794846000,
+     percent: 0, frames: [], note: '上游拒绝：缺扩展名'},
+    {id: 'T3', projectId: p.id, shotId: p.shots[2].id, state: 'held', settled: false,
+     reserve: 36, type: '关键帧', createdAt: '11-16 03:00', createdSeconds: 1794846000,
+     percent: 0, frames: [], note: '结果未知'},
+  ];
+  const html = app.pages.tasks(p);
+  assert.match(html, /data-since="1794846000"/, '在飞任务要有等待时长的锚点');
+  assert.match(html, /class="row-failed"/, '失败行要能一眼看出来');
+  assert.match(html, /class="row-held"/, '待复核行要能一眼看出来');
+});
+
+test('画面生成页：竖屏项目的缩略图用竖向高度，并带「时长 · 景别」角标', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
+  app.DB.charges = [];
+  app.DB.tasks = [];
+  p.ratio = '9:16';
+  p.shots[0].imageUrl = 'k.png';
+  p.shots[0].dur = 5;
+  p.shots[0].size = '近景';
+  app.DB.ui.selectedShot = p.shots[0].id;
+  const html = app.pages.generate(p);
+  assert.match(html, /candidate-grid portrait/);
+  assert.match(html, /近景 · 5 秒/);
+  assert.match(html, /src="k.png"/);
+  const wide = Object.assign({}, p, {ratio: '16:9'});
+  assert.match(app.pages.generate(wide), /candidate-grid landscape/);
+});
+
+test('空状态给出「下一步点哪」，而不是只写「暂无」', () => {
+  const app = harness();
+  const p = app.project();
+  app.DB.server.config = Object.assign({}, app.DB.server.config || {}, {offline: true});
+  app.DB.tasks = [];
+  assert.match(app.pages.tasks(p), /去画面生成/);
+
+  const noShots = Object.assign({}, p, {shots: []});
+  assert.match(app.pages.generate(noShots), /去画分镜/);
+});
+
+
+test('审看片按当前版本生成返工清单，替换素材后不会沿用旧结论', () => {
+  const app=harness(), p=app.project(), s=p.shots[0];
+  s.imageUrl="frame-v1"; s.videoUrl="clip-v1"; s.dur=3;
+  const req={kind:"video",version:s.videoUrl,decision:"动作要改",fix:"手腕穿模",keep:"保留固定机位",at:1.35};
+  app.act.reviewShotTake(s.id,req);
+  assert.equal(app.reviewFor(s,"video").duration,3);
+  assert.match(app.pages.qa(p),/手腕穿模/);
+  assert.match(app.pages.qa(p),/1.35s/);
+  assert.throws(()=>app.act.reviewShotTake(s.id,{...req,at:4}),/时间点/);
+  s.videoUrl="clip-v2";
+  assert.throws(()=>app.act.reviewShotTake(s.id,req),/版本/);
+  assert.equal(app.reviewFor(s,"video"),undefined);
+  assert.doesNotMatch(app.pages.qa(p),/手腕穿模/);
+});
+
+test('道具经过画外镜头后仍能发现无依据的换手', () => {
+  const app=harness(), p=app.project();
+  const beats=t=>app.parseProps(t);
+  p.shots=[
+    {size:"近景",propBeats:beats("黑伞 | 林砚右手 | 收拢 | 可见")},
+    {size:"特写",propBeats:beats("黑伞 | 林砚右手 | 收拢 | 画外")},
+    {size:"中景",propBeats:beats("黑伞 | 周叙右手 | 收拢 | 可见")}
+  ];
+  assert.match(app.continuityWarnings(p).join(" "),/第 2 → 3 镜，黑伞/);
+  p.shots[2].propBeats[0].change="切镜前已放在伞架，周叙取走";
+  assert.equal(app.continuityWarnings(p).length,0);
+});
+
+
+test('选片按时间线取邻镜，重复问题只数不同候选，撤销恢复上一版', () => {
+  const a=harness(), p=a.project(), [x,y,z]=p.shots;
+  p.timeline.order=[z.id,y.id,x.id]; p.shots=[x,y,z];
+  assert.deepEqual(Array.from(a.takeNeighbors(p,y.id),s=>s.id),[z.id,x.id]);
+  assert.equal(a.takeNeighbors(p,z.id)[0],null);
+  y.videoUrl="A"; y.videoTakes=[{url:"A"},{url:"B"},{url:"C"}];
+  const edit=(action,url,cur="A")=>a.act.decideVideoTake(y.id,{action,url,current:cur,reason:"测试帧",issue:"道具"});
+  edit("reject","B");edit("reject","B");assert.equal(a.repeatedTakeIssue(y),"");
+  edit("reject","C");assert.equal(a.repeatedTakeIssue(y),"道具");
+  edit("adopt","B");assert.equal(a.repeatedTakeIssue(y),"");
+  assert.throws(()=>edit("adopt","C"),/变化/);
+  edit("undo","A","B");assert.equal(y.videoUrl,"A");
+});
+
+test('通用参考卡区分待审、已采用、缺道具卡，并按剪辑顺序比对镜末', () => {
+  const a=harness(), p=a.project(), actor=p.assets.characters[0], shot=p.shots[0];
+  actor.referenceViews=[{look:"冬装",view:"侧面",approved:"old",pending:"new"}];
+  a.reviewReference(actor,{look:"冬装",view:"侧面",url:"new",decision:"弃用"});
+  assert.equal(actor.referenceViews[0].approved,"old");
+  assert.throws(()=>a.reviewReference(actor,{look:"冬装",view:"侧面",url:"new",decision:"采用"}),/版本/);
+  const before=[shot.prompt,shot.line,JSON.stringify(shot.refs)];
+  a.act.updateShot(shot.id,{referenceNeeds:[{assetId:actor.id,look:"冬装",view:"侧面"}]});
+  assert.deepEqual([shot.prompt,shot.line,JSON.stringify(shot.refs)],before);
+  shot.referencePlan=[{type:"props",ref:"@道具:航海罗盘",assetId:"",status:"缺道具卡",look:"默认",view:"基础图"}];
+  assert.match(a.shotReferencePanel(shot), /data-name="航海罗盘"/);
+  const start={id:"A",size:"近景",propBeats:a.parseProps("罗盘 | 包中 | 合拢 | 可见 | | 台面 | 打开 | 摆上台面")},
+        end={id:"B",size:"特写",propBeats:a.parseProps("罗盘 | 台面 | 打开 | 可见")};
+  p.shots=[end,start];p.timeline.order=["A","B"];
+  assert.equal(a.continuityWarnings(p).length,0);
+  end.propBeats[0].location="向导左手";
+  assert.match(a.continuityWarnings(p)[0],/台面.*向导左手/);
 });

@@ -15,7 +15,7 @@ This README focuses on **how the system is engineered and why**. Generation cost
 ```mermaid
 flowchart LR
     UI["Browser<br/>vanilla JS SPA"] -->|"POST /api/v1/drama/action<br/>{type, args, request_id}"| API["FastAPI<br/>auth · same-origin · rate limit · CSP"]
-    API --> SVC["DramaService<br/>59 actions"]
+    API --> SVC["DramaService<br/>60 online actions"]
     SVC --> GATE{"Budget gates<br/>daily cap · project budget<br/>user limits · balance"}
     GATE -->|"pass: reservation written first"| DB[("SQLite<br/>drama.sqlite")]
     GATE --> PRV["Provider<br/>chosen per account"]
@@ -79,12 +79,15 @@ All images and audio in the screenshots are local sample media; every frame is l
 | Chosen | Not chosen | Why |
 |---|---|---|
 | SQLite file, single process | PostgreSQL + Redis, multiple workers | No real concurrent load; a single process makes "read and write the snapshot under a lock" hold by construction, and deployment is one container. The cost is no horizontal scaling (see Known boundaries) |
-| One `action` endpoint | A REST resource per entity | All 59 actions share the same auth, idempotency, budget gates, settlement and audit, so no path can skip a check. A REST layer can be added if the API is opened to third parties |
+| One `action` endpoint | A REST resource per entity | All 60 online actions share the same auth, idempotency, budget gates, settlement and audit, so no path can skip a check. A REST layer can be added if the API is opened to third parties |
 | Write the reservation, then call out | Charge only after the provider succeeds | If the process dies mid-call, an `in_flight` charge is still in the database and goes to review on restart; the other order can spend money upstream with no local record |
+| Upload the first frame to the provider's OSS | Run a tunnel for the provider to fetch it | A tunnel can satisfy the provider's *pre-validation* and still fail in *execution* (`[-1]`, no charge, unattributable); the uploaded `postUrl/key` lives in the provider's own storage, which removes that variable |
 | Unknown outcome goes to manual review | Refund every failure automatically | After a timeout the provider may have run the job; refunding and letting the user retry runs it twice and pays twice |
 | Sample media only when no key is set, labelled in the frame | Silently fall back to samples when a real call fails | A silent fallback hides real failures and charges for fake results, so a configured key that fails returns an error |
-| No platform credits when users bring their own keys | Charge platform prices regardless | The cost already lands on the user's own provider account; charging credits too would bill twice |
+| No platform credits when users bring their own keys | Charge platform prices regardless | The cost already lands on the user's own provider account, so charging credits too would bill twice. Judged **per capability**: Liblib keys only free image/video/keyframes, text keys only free text actions, voice keys only free speech — one master switch would make a text-only user pay for images |
 | One lock per account, provider call outside it | One global lock | A global lock serialises every user's every action; with per-account locks a 2-second provider call never blocks someone else saving a script |
+| Objects the provider is already working on cannot be deleted (409) | Allow deletion and refund on resume | Deleting the target leaves the product nowhere to land while the money is already spent upstream. Blocking at the delete step is cheaper than repairing afterwards, and the user sees "wait for the run" instead of "it succeeded but the clip is gone". Queued work (never sent) does not block, so deleting a project still refunds its reservation |
+| The owner settles their own frozen credits | Only admins may release or resolve | Actions only touch the caller's own state, so an admin could never reach someone else's charge; the allowlist only meant a non-admin's frozen credits had no exit at all. The rule is now "whoever can put it into that state can take it out", with a recorded reason — and both must return to human review if real payments are ever added |
 
 **Considered and deliberately not built** (no real need, only added complexity):
 
@@ -121,6 +124,16 @@ stateDiagram-v2
 | Provider media links expire | Media is downloaded and stored locally as soon as generation succeeds; pages only use local URLs | `media_store.py` |
 | Schema upgrades | `PRAGMA user_version` records the schema version; start-up adds missing columns losslessly and repeatably, and refuses to open a database written by a newer version | `install` in `store.py` |
 
+## Observability
+
+The number worth watching here is not "how many jobs ran" but "is any money stuck", so three endpoints answer exactly that:
+
+- `GET /metrics` (Prometheus text): `drama_charges{state}`, `drama_charge_reserved_points{state}`, `drama_charge_oldest_age_seconds{state}`, task states and error codes. The label set is fixed and zero values are emitted too, otherwise an alert such as "oldest pending review above N seconds" would never fire because the series does not exist.
+- `GET /health/ready`: a probe that actually performs a write (`PRAGMA user_version` written back with the same value). A read-only volume, a full disk or a schema version mismatch all return 503. `/health/live` stays a liveness probe; the two are not interchangeable.
+- **Structured logs**: one JSON object per line with `request_id`, `owner`, `action`, `outcome` and `duration_ms`. The request id is bound by the HTTP middleware and carried into the worker thread via `contextvars`, so an action log joins back to its access log. `COMIC_JSON_LOGS=false` falls back to text.
+
+Reaping orphaned in-flight charges belongs to the same layer: `reap_stale_in_flight` moves them to review. Otherwise the frozen amount is invisible to admins *and* blocks a retry, so the only exit is restarting the process (the threshold is the larger of the configured value and `2 × media timeout`, so a long call is never mistaken for an orphan).
+
 ## Security baseline
 
 - **Keys**: stored per account on the server; APIs return masked views only, never in page data, exports or logs. *Test connection* only calls free, read-only endpoints.
@@ -132,7 +145,7 @@ stateDiagram-v2
 
 ## Tests and quality
 
-- **29 Python test files (532 tests) + 1 frontend test file (33 tests)**, about 12,500 lines of test code, about 92% coverage.
+- **33 Python test files (577 tests) + 1 frontend test file (43 tests)**, about 12,500 lines of test code, about 92% coverage.
 - **Offline and deterministic**: providers are replaced by local fake servers (including real HTTP signature checks); sample media is byte-identical for the same input.
 - **Static assertions against drift**: e.g. every online action declared by the frontend must have a server branch, frontend and backend price tables must match, `pricing.py` must not import other business modules, and the moderation module must not import a network client.
 - **Regression tests**: every money-related bug that was fixed (rerolls bypassing budgets, double charges after timeouts, conservation failing after project deletion, ...) has a counter-example test.
@@ -160,7 +173,7 @@ These are deliberate trade-offs, not omissions:
 | The AI-generated label is written to video metadata only | Burning it into the frame cannot be undone and depends on each platform's rules, so it is off by default (marked `TODO(legal)` in code) |
 | Payments are an offline simulation | Demo and open-source use do not take real payments; orders, signed callbacks and crediting are implemented and tested |
 | Real mode generates one keyframe candidate at a time | The provider's multi-image response has not been verified, so asking for several could bill for several and return one; it is refused rather than charging without delivering. Offline sample mode supports multiple candidates |
-| Ambient sound is stored in project settings only | Composition currently mixes voice-over and background music; ambient sound is not wired into composition yet |
+| Ambient sound input removed from the UI | It was stored but never mixed into the film; keeping the field only implied it worked. The data field still loads old saves, and the composition chain ignores it |
 
 ## Using real models
 
@@ -176,7 +189,7 @@ Configure them on the in-app *Model settings* page; no code changes or restart:
 |---|---|
 | `COMIC_REQUIRE_LOGIN=true` | Every visitor must sign in. **Required** behind a reverse proxy |
 | `COMIC_ALLOWED_HOSTS='["your.domain"]'` | Accept requests for your domain (only loopback names by default) |
-| `COMIC_DRAMA_PUBLIC_BASE_URL=https://your.domain` | Needed for video: the provider fetches first frames from this address |
+| `COMIC_DRAMA_PUBLIC_BASE_URL=https://your.domain` | **Optional**: first frames are uploaded to the provider's own object storage (official upload API) by default, so no public ingress is needed; this address is only a fallback when credentials are missing or the upload fails. It can also be filled in under Models → Public address |
 | `COMIC_CREDIT_ADMINS='["account_id"]'` | Accounts allowed to grant credits and resolve charges under review |
 
 See [.env.example](.env.example) for every option. The Docker image ships with FFmpeg and CJK fonts; data lives in the `comic_state` volume.
@@ -195,7 +208,9 @@ comicdrama/
   providers/        Generation: sample media / real models / per-account hybrid
   liblib/           Liblib client (signing, submit, poll, fetch media)
   compose.py        FFmpeg composition; sample_media.py sample media
+  obs.py            Structured logs, request-id context, Prometheus text export
   web/              Frontend (vanilla JavaScript, no build step)
+docs/               Roadmap, architecture decision records (ADRs) and the [user manual](docs/manual.html)
 tests/              Python and frontend tests
 ```
 

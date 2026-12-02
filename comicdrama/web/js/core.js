@@ -119,6 +119,58 @@ App.keyframePrice = function(){
   return Number((App.DB && App.DB.pricing && App.DB.pricing.t2i) || 0);
 };
 
+/* 一键成片的计划：算出「要做什么、每一步多少钱」。纯函数，可单测。
+   为什么先出计划再动手：批量生成会一次花掉上千积分（8 镜 × 300 + 8 张 × 30），
+   用户在点之前必须看到总额与步骤，而不是点完看 toast。
+
+   口径与后端一致：
+   - 只有「已锁定 / 待更新」的镜头能提交关键帧；草稿要先锁定；
+   - 关键帧按镜头算（已有 imageUrl 的跳过），视频按镜头算（已有 videoUrl 的跳过）；
+   - 价格一律取服务端下发的生效价（自带密钥时为 0）。 */
+App.filmPlan = function(p){
+  if(!p) return null;
+  var cfg = (App.DB && App.DB.server && App.DB.server.config) || {};
+  var keyPrice = App.keyframePrice() || 0;
+  var videoPrice = App.priceOf("image-to-video") || 0;
+  var drafts = (p.shots || []).filter(function(s){ return s.state !== "locked"; });
+  var ready = (p.shots || []).filter(function(s){
+    return s.state === "locked" || s.state === "dirty";
+  });
+  var needKey = ready.filter(function(s){ return !s.imageUrl; }).length;
+  /* 视频数按「已锁定但还没有视频」算，**不看当前有没有关键帧**：
+     这一趟会先补关键帧，所以「还没图但也没视频」的镜头迟早也会出视频，
+     漏算它会让确认框里的总额比实际少一大截。 */
+  var needVideo = ready.filter(function(s){ return !s.videoUrl; }).length;
+  var steps = [];
+  if(drafts.length) steps.push({
+    key:"lock", label:"锁定 " + drafts.length + " 个草稿镜头", cost:0, detail:"锁定后才能生成"
+  });
+  if(needKey) steps.push({
+    key:"keyframes", label:"生成 " + needKey + " 张关键帧", cost: needKey * keyPrice,
+    detail: keyPrice ? keyPrice + " / 张" : "自带密钥，平台不扣分"
+  });
+  if(needVideo) steps.push({
+    key:"videos", label:"生成 " + needVideo + " 条视频", cost: needVideo * videoPrice,
+    detail: videoPrice ? videoPrice + " / 条" : "自带密钥，平台不扣分"
+  });
+  steps.push({key:"film", label:"合成成片", cost:0, detail:"本机 FFmpeg，免费"});
+  var total = steps.reduce(function(sum, step){ return sum + (step.cost || 0); }, 0);
+  var done = p.film && p.film.videoUrl && !p.film.stale;
+  return {
+    steps: steps, total: total, done: !!done,
+    shots: (p.shots || []).length, ready: ready.length, drafts: drafts.length,
+    needKeyframes: needKey, needVideos: needVideo, simulated: cfg.offline !== false
+  };
+};
+
+/* 演示工具是否可见：示例模式默认开，真实模式默认关（见 config.dev_tools）。
+   injectFault 会把正常任务打成「待复核」，真实付费下这是危险动作，
+   所以只留给教程，不放进日常界面。 */
+App.devTools = function(){
+  var cfg = App.DB && App.DB.server && App.DB.server.config;
+  return !!(cfg && cfg.dev_tools);
+};
+
 /* 服务端错误码 → 面向用户的提示。未登记的错误码沿用服务端原文。 */
 App.ERROR_TEXT = {
   insufficient_credits:"积分不足，请先充值",
@@ -135,6 +187,10 @@ App.ERROR_TEXT = {
   qa_incomplete:"请先完成全部审片项",
   no_pending:"没有可生成的镜头，请先锁定分镜",
   resplit_discards_media:"未锁定的镜头已有生成画面，请确认后再替换",
+  target_busy:"这个对象还在生成中，请等完成或先释放任务",
+  project_busy:"项目里还有未收口的工作，请先在任务页处理",
+  invalid_public_base_url:"对外地址必须是 https 且只填到域名",
+  drama_upstream_rejected:"上游拒绝了这次请求（参数或素材不符合要求），未扣费，可按提示修改后重试",
   forbidden:"没有权限执行此操作",
   idempotency_conflict:"请求冲突，请刷新后重试",
   charge_conflict:"请求冲突，请刷新后重试",
@@ -245,7 +301,7 @@ App.REMOTE_ACTS = [
   "submitVideoTasks",
   /* 产物回退：只能回到该镜头历史里出现过的地址，校验在服务端，
      所以必须在线上动作清单里，前端不许自己改 videoUrl / imageUrl。 */
-  "restoreShotMedia",
+  "restoreShotMedia","reviewShotTake","decideVideoTake",
   /* 剧本版本对比：纯读、不写库，但 hunks 只存在于服务端，本地无从编造。 */
   "diffScriptVersions",
   "adminCredit","savePricing","purgeMedia","resolveCharge","saveCreditLimits",
@@ -277,7 +333,7 @@ App.GEN_ACTS = [
      - diffScriptVersions：hunks / summary 由服务端算，前端本地算一份就可能与
        服务端看到的稿子不一致（在线态真源是服务端 state）。
      走这条通道 = 不本地预执行 + 同动作不并发 + 带幂等键。 */
-  "submitVideoTasks","restoreShotMedia","diffScriptVersions"
+  "submitVideoTasks","restoreShotMedia","diffScriptVersions","reviewShotTake","decideVideoTake"
 ];
 
 /* 超时（毫秒）。LLM 单次往返按 120s 上限，媒体生成按 960s（后端 media_timeout 900s + 余量）。 */
@@ -507,6 +563,56 @@ App.busyTargets = function(pid, kind){
 App.isBusy = function(pid, kind, id){
   return App.busyTargets(pid, kind).indexOf(kind + ":" + id) >= 0;
 };
+/* 删除守卫：上游可能已经在执行的对象不能删。
+   判据与服务端 `service._blocking_work` 完全一致，这里只负责提前给一句人话：
+   in_flight / pending_review 的凭据，running / in_flight / held 的任务。
+   本地先拦一次有两个作用：离线态同样正确；在线态也避免「先乐观删掉、
+   再被 409 回滚」那次闪动与假成功提示。 */
+App.blockingWork = function(kind, id){
+  var target = kind + ":" + id;
+  var charges = (App.DB && App.DB.charges) || [];
+  for(var i=0;i<charges.length;i++){
+    var c = charges[i];
+    var pending = c.state === "in_flight" || c.state === "pending_review";
+    if(pending && String(c.target || "") === target){
+      return "该" + (kind === "shot" ? "镜头" : "资产") + "上游可能正在执行（凭据 " + c.id
+        + " 停在「" + c.state + "」），现在删除会丢掉已付费的产物。"
+        + "请等生成结束，或先在任务页取消 / 释放该任务。";
+    }
+  }
+  if(kind !== "shot") return null;
+  var tasks = (App.DB && App.DB.tasks) || [];
+  for(var j=0;j<tasks.length;j++){
+    var t = tasks[j];
+    var busy = t.state === "running" || t.state === "in_flight" || t.state === "held";
+    if(busy && String(t.shotId || "") === String(id)){
+      return "该镜头上游可能正在执行（任务 " + t.id + " 停在「" + t.state + "」），"
+        + "现在删除会丢掉已付费的产物。请等生成结束，或先在任务页取消 / 释放该任务。";
+    }
+  }
+  return null;
+};
+App.blockingProject = function(pid){
+  var charges = (App.DB && App.DB.charges) || [];
+  for(var i=0;i<charges.length;i++){
+    var c = charges[i];
+    var pending = c.state === "in_flight" || c.state === "pending_review";
+    if(pending && c.projectId === pid){
+      return "该项目有未收口的工作（凭据 " + c.id + " 停在「" + c.state + "」），"
+        + "现在删除会丢掉已付费的产物。请先到任务页或积分页处理它。";
+    }
+  }
+  var tasks = (App.DB && App.DB.tasks) || [];
+  for(var j=0;j<tasks.length;j++){
+    var t = tasks[j];
+    var busy = t.state === "running" || t.state === "in_flight" || t.state === "held";
+    if(busy && t.projectId === pid){
+      return "该项目有未收口的工作（任务 " + t.id + " 停在「" + t.state + "」），"
+        + "现在删除会丢掉已付费的产物。请先到任务页取消 / 释放该任务。";
+    }
+  }
+  return null;
+};
 /* 管理动作（改定价 / 导入 / 复核 / 加余额）在页面上必须按身份出现：
    非管理员看不到按钮，也点不动。 */
 App.isAdmin = function(){
@@ -535,7 +641,7 @@ App.mediaTile = function(url, kind, seed, w, h, cap, badge, poster){
         + label + '</div>';
     }
     return '<div class="thumb" data-h="'+h+'"><img src="'+App.esc(url)+'" alt="'+App.esc(cap||"真实素材")+'" '
-      + 'class="fill">'
+      + 'class="fill" loading="lazy" decoding="async">'
       + label + '</div>';
   }
   return App.art(seed, w, h, cap);

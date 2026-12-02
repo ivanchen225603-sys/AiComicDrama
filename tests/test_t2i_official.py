@@ -508,8 +508,11 @@ def test_upstream_business_reason_survives_the_app_error(
     monkeypatch.setattr(LibTVMediaProvider, "_post", recorder.post)
 
     async def poll(self, upstream_task_id: str) -> PollResult:
+        # 轮询阶段的拒绝：任务**已经提交**，结果未知，必须留在 502 / 待复核这条路上。
+        # （提交阶段的拒绝是另一条路：下游 400 + drama_upstream_rejected，
+        # 见 tests/test_remote_provider.py::test_rejected_submit_is_a_known_failure_not_unknown）
         raise ProviderError(
-            "upstream_rejected",
+            "poll_rejected",
             "Total pixels must be between 3,686,400 and 16,777,216",
             outcome="rejected",
         )
@@ -519,8 +522,9 @@ def test_upstream_business_reason_survives_the_app_error(
     with pytest.raises(AppError) as caught:
         provider.keyframe(_shot(), owner="local")
     assert caught.value.code == "drama_upstream"
+    assert caught.value.status == 502, "轮询阶段失败不能被当成「上游没执行」"
     assert "3,686,400" in caught.value.message, "子原因必须带出来"
-    assert "upstream_rejected" in caught.value.message
+    assert "poll_rejected" in caught.value.message
     assert "sk-super-secret" not in caught.value.message, "绝不回显凭据"
 
 

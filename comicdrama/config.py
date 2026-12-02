@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _PRINCIPAL = r"[A-Za-z0-9_-]{1,64}"
@@ -38,6 +38,9 @@ class Settings(BaseSettings):
     rate_per_minute: int = Field(120, ge=1, le=100000)
     # 可以给账户加积分、处理待复核任务的管理员账号。
     credit_admins: list[str] = Field(default_factory=list)
+    # 结构化日志（一行一个 JSON，带 request_id / owner / action）。默认开：
+    # 这个项目最值得看的就是「谁在什么时候扣了多少钱」，文本日志拼不出这些字段。
+    json_logs: bool = True
 
     # ---------- Liblib 开放平台 ----------
     libtv_base_url: str = "https://openapi.liblibai.cloud"
@@ -47,9 +50,21 @@ class Settings(BaseSettings):
     # ---------- 生成能力 ----------
     # mock = 本机示例素材；remote = 使用部署方在环境变量里配置的全局密钥。
     # 用户在「模型设置」页填写的自有密钥不受这个开关影响。
-    drama_provider: Literal["mock", "remote"] = "mock"
+    drama_provider: Literal["mock", "remote", "selfhosted"] = "mock"
     drama_llm_base_url: str = ""  # 指到 /v1，代码补 /chat/completions
     drama_llm_model: str = ""
+    drama_comfyui_url: str = Field(
+        "", validation_alias=AliasChoices("COMFYUI_BASE_URL", "COMIC_DRAMA_COMFYUI_URL")
+    )
+    drama_shot_seconds: int = Field(3, ge=1, le=30)
+    drama_comfyui_video_profile: Literal["wan22_5b", "wan22_14b_fp8"] = Field(
+        "wan22_5b",
+        validation_alias=AliasChoices("COMFYUI_VIDEO_PROFILE", "COMIC_DRAMA_COMFYUI_VIDEO_PROFILE"),
+    )
+    drama_comfyui_video_timeout: float = Field(600, ge=1, le=3600)
+    drama_comfyui_t2i_workflow: str = ""
+    drama_comfyui_i2i_workflow: str = ""
+    drama_comfyui_i2v_workflow: str = ""
     drama_llm_key_env: str = "DRAMA_LLM_API_KEY"
     drama_llm_timeout: float = Field(60.0, ge=1, le=300)
     drama_tts_url: str = ""
@@ -107,13 +122,17 @@ class Settings(BaseSettings):
     drama_audit_blocklist: str = ""
     # 上游判定违规后的积分处理：hold = 冻结待复核；refund = 退回；settle = 照常结算。
     drama_audit_reject_action: Literal["hold", "refund", "settle"] = "hold"
-    # 成片字幕：soft = 字幕轨；burn = 烧录进画面。
-    drama_subtitle_mode: Literal["soft", "burn"] = "soft"
-    drama_output_resolution: Literal["source", "720p", "1080p"] = "source"
     # 生成素材保留天数（0 = 永久保留）。
     drama_media_retention_days: int = Field(0, ge=0, le=3650)
+    # 「出网中」凭据的存活上限。超过它仍停在 in_flight 就转待复核
+    # （见 DramaService.reap_stale_in_flight）。装配时会取它和
+    # `2 × COMIC_DRAMA_MEDIA_TIMEOUT` 的较大值，避免把正在跑的长任务误判成孤儿。
+    drama_in_flight_seconds: int = Field(1800, ge=60, le=86400)
     # 仅示例模式生效的一次性故障注入（逗号分隔动作名），用于演示「上游超时 -> 待复核」。
     drama_mock_fault: str = ""
+    # 演示工具开关：`injectFault`（把任务打成 held）只用于演示「上游超时 -> 待复核」，
+    # 真实付费下它是**危险动作**（会把正常任务推进人工复核）。默认示例模式开、真实模式关。
+    drama_dev_tools: bool = False
 
     @field_validator("drama_audit_reject_action", mode="before")
     @classmethod
@@ -121,20 +140,6 @@ class Settings(BaseSettings):
         """拼错时回退到积分可回滚的 hold，而不是让服务启动失败。"""
         text = str(value or "").strip().lower()
         return text if text in ("hold", "refund", "settle") else "hold"
-
-    @field_validator("drama_subtitle_mode", mode="before")
-    @classmethod
-    def _clamp_subtitle_mode(cls, value: object) -> str:
-        """拼错时回退到不需要重编码的 soft。"""
-        text = str(value or "").strip().lower()
-        return text if text in ("soft", "burn") else "soft"
-
-    @field_validator("drama_output_resolution", mode="before")
-    @classmethod
-    def _clamp_output_resolution(cls, value: object) -> str:
-        """拼错时回退到 source（不缩放）。"""
-        text = str(value or "").strip().lower()
-        return text if text in ("source", "720p", "1080p") else "source"
 
     @model_validator(mode="after")
     def safety(self):
@@ -165,6 +170,15 @@ class Settings(BaseSettings):
             raise ValueError("bearer mode requires credit admins to be bearer principals")
         if not self.libtv_access_key_env or not self.libtv_secret_key_env:
             raise ValueError("Liblib credential environment variable names must not be empty")
+        if self.drama_provider == "selfhosted":
+            if bool(self.drama_llm_base_url) != bool(self.drama_llm_model):
+                raise ValueError("selfhosted LLM requires both base URL and model")
+            if not (self.drama_comfyui_url or self.drama_llm_model):
+                raise ValueError("selfhosted requires an LLM or ComfyUI endpoint")
+            if self.drama_comfyui_url and not self.drama_comfyui_url.startswith(
+                ("https://", "http://")
+            ):
+                raise ValueError("ComfyUI endpoint requires HTTP(S)")
         if self.drama_provider == "remote":
             self._check_remote()
         return self

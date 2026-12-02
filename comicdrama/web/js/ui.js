@@ -28,8 +28,7 @@
   A.closeDrawer = function(){ document.getElementById("drawer").className = "drawer"; };
   /* 窄屏（≤1024）侧栏是覆盖式抽屉，Esc 关掉浮层时一并收起，避免挡住内容。 */
   A.closeNav = function(){
-    if(typeof A.isNarrow !== "function" || !A.isNarrow() || A.DB.ui.navClosed) return;
-    A.DB.ui.navClosed = true; A.renderNav();
+    document.querySelectorAll(".nav-menu[open]").forEach(function(menu){menu.open = false;});
   };
 
   /* ---- 表单控件 ---- */
@@ -39,6 +38,7 @@
       + 'type="'+(opts.type||"text")+'" value="'+A.esc(value==null?"":value)+'"'
       + (opts.placeholder ? ' placeholder="'+A.esc(opts.placeholder)+'"' : "")
       + (opts.min != null ? ' min="'+opts.min+'"' : "")
+      + (opts.step != null ? ' step="'+A.esc(opts.step)+'"' : "")
       + (opts.max != null ? ' max="'+opts.max+'"' : "") + '></div>';
   };
   A.fSelect = function(label, name, options, value){
@@ -58,8 +58,12 @@
       return '<div class="kv"><span>'+A.esc(r[0])+'</span><b>'+(r[2] ? r[1] : A.esc(r[1]))+'</b></div>';
     }).join("");
   };
-  A.empty = function(msg, icon){
-    return '<div class="empty">' + A.icon(icon || "inbox") + msg + '</div>';
+  /* 空状态要么告诉用户「下一步点哪」，要么就别出现——只写「暂无数据」等于把人晾在这。
+     `action` 是一段已经拼好的 HTML（调用方负责转义文案）。 */
+  A.empty = function(msg, icon, action){
+    return '<div class="empty">' + A.icon(icon || "inbox") + msg
+      + (action ? '<div class="btnbar" data-empty-action>' + action + '</div>' : '')
+      + '</div>';
   };
   A.banner = function(html, kind){
     return '<div class="banner' + (kind ? " " + kind : "") + '"><div>' + html + '</div></div>';
@@ -68,6 +72,7 @@
   /* ---- 模态框 ---- */
   A._modalSubmit = null;
   A.openModal = function(cfg){
+    if(A.stopTakePreview) A.stopTakePreview();
     var mask = document.getElementById("modal-mask"), box = document.getElementById("modal");
     box.innerHTML = '<h2>'+A.esc(cfg.title)+'</h2>'
       + (cfg.note ? '<div class="notice">'+cfg.note+'</div>' : "")
@@ -80,6 +85,7 @@
     mask.hidden = false;
   };
   A.closeModal = function(){
+    if(A.stopTakePreview) A.stopTakePreview();
     document.getElementById("modal-mask").hidden = true;
     A._modalSubmit = null;
   };

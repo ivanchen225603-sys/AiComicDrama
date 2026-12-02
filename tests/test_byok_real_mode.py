@@ -54,6 +54,34 @@ def use_byok(svc: DramaService, monkeypatch: pytest.MonkeyPatch) -> MockDramaPro
 # ---------------- 上游能拉到的公网地址 ----------------
 
 
+def test_public_url_carries_the_real_extension(tmp_path: Path):
+    """上游按**地址后缀**校验首帧格式。
+
+    实测上游原话（code=100050）：`startFrame must be jpg, jpeg, or png format`——
+    当时 Content-Type 已经是 image/png，唯一的问题就是地址没有 `.png`。
+    """
+    store = DramaMediaStore(tmp_path / "media_ext")
+    saved = store.store("alice", "image", b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+    asset_id = saved["url"].rsplit("/", 1)[-1]
+
+    url = store.public_url("https://demo.example.com", "alice", asset_id)
+    assert url.endswith(".png"), url
+    token = url.rsplit("/", 1)[-1]
+    assert store.resolve_public(token).read_bytes().startswith(b"\x89PNG")
+
+    # 后缀不参与签名：换一个不认识的扩展名取不到文件（签名错 → 404）
+    with pytest.raises(AppError):
+        store.resolve_public(token[: -len(".png")] + ".exe")
+
+
+def test_public_url_does_not_invent_a_suffix_when_the_file_is_gone(tmp_path: Path):
+    """素材文件不在时不要猜后缀：让上游报「不可访问」，别把它引到「格式不对」。"""
+    store = DramaMediaStore(tmp_path / "media_missing")
+    url = store.public_url("https://demo.example.com", "alice", "0123456789abcdef")
+    assert url.startswith("https://demo.example.com/api/v1/drama/public/")
+    assert not url.endswith((".png", ".jpg", ".jpeg", ".mp4"))
+
+
 def test_public_token_resolves_only_the_signed_file(tmp_path: Path):
     store = DramaMediaStore(tmp_path / "media")
     saved = store.store("alice", "image", b"\x89PNG\r\n\x1a\n" + b"0" * 64)
@@ -153,7 +181,11 @@ def test_compose_trims_each_clip_to_its_shot_duration(tmp_path: Path, monkeypatc
     assert "outpoint 2.000" in seen["listing"] and "outpoint 4.000" in seen["listing"]
 
 
-# ---------------- 自带密钥：不扣平台积分、不受平台每日上限 ----------------
+# ---------------- 自带密钥：只免「自己承担成本」的那部分 ----------------
+
+# `script-doctor` 在只有 Liblib 密钥时不再免费：它花的是文本模型账户，
+# 而这里没填 llm 密钥（会走内置规则）。免费与否按**能力**判定，见 BYOK_SCOPES。
+TEXT_PRICE = 2
 
 
 @pytest.mark.needs_ffmpeg
@@ -171,13 +203,78 @@ async def test_byok_generation_costs_no_platform_credits(
     for _ in range(6):
         await act(service, "tick")
     state = await service.state("local")
-    assert state["ledger"]["balance"] == before["balance"]
+    # 图片 / 视频 / 关键帧一分不扣（用户自己的 Liblib 账户在付）
+    image_like = [
+        c for c in state["charges"] if c["action"] in ("image-to-video", "generateAssetCandidates")
+    ]
+    assert image_like and all(c["cost"] == 0 for c in image_like)
+    # 文本调用扣的是目录价：这次没填文本模型密钥，走的是内置规则，
+    # 但计费口径是「动作价」，与 mock 模式一致（见 README 的定价说明）。
+    assert state["ledger"]["balance"] == before["balance"] - TEXT_PRICE
     assert state["ledger"]["frozen"] == 0
-    settled = [c for c in state["charges"] if c["state"] == "settled"]
-    assert settled and all(c["cost"] == 0 for c in settled), "仍留扣费凭据（0 积分）供追踪"
     cfg = await service.config("local")
     assert cfg["byok"] is True and cfg["keyframe_price"] == 0
-    assert all(v == 0 for v in cfg["prices"].values())
+    assert cfg["byok_scopes"] == {"liblib": True, "llm": False, "tts": False}
+    assert cfg["prices"]["image-to-video"] == 0
+    assert cfg["prices"]["generateAssetCandidates"] == 0
+    assert cfg["prices"]["script-doctor"] == TEXT_PRICE
+    assert cfg["prices"]["tts-preview"] > 0
+
+
+async def test_text_and_voice_keys_only_free_their_own_scope(service: DramaService):
+    """自带文本模型 / 配音密钥：只免这两类，图片仍按目录价（它花的是 Liblib 账户）。"""
+    service.credentials.save(
+        "local",
+        {
+            "llm_base_url": "https://api.deepseek.com/v1",
+            "llm_model": "deepseek-chat",
+            "llm_api_key": "sk-llm-0123456789abcdef",
+            "tts_base_url": "https://api.siliconflow.cn/v1",
+            "tts_model": "FunAudioLLM/CosyVoice2-0.5B",
+            "tts_api_key": "sk-tts-0123456789abcdef",
+            "tts_voice": "alex,anna",
+        },
+    )
+    cfg = await service.config("local")
+    assert cfg["byok_scopes"] == {"liblib": False, "llm": True, "tts": True}
+    assert cfg["prices"]["script-doctor"] == 0
+    assert cfg["prices"]["tts-preview"] == 0
+    # 没有 Liblib 密钥：图片 / 视频照旧收费，关键帧价也不归零
+    assert cfg["prices"]["image-to-video"] > 0
+    assert cfg["keyframe_price"] > 0
+
+
+async def test_charged_price_matches_the_downloaded_price(service: DramaService, monkeypatch):
+    """界面说免费的那一条，扣费必须真的免费——两边共用 BYOK_SCOPE_OF。"""
+    service.credentials.save(
+        "local",
+        {
+            "llm_base_url": "https://api.deepseek.com/v1",
+            "llm_model": "deepseek-chat",
+            "llm_api_key": "sk-llm-0123456789abcdef",
+        },
+    )
+    cfg = await service.config("local")
+    assert cfg["prices"]["script-doctor"] == 0
+
+    text = service.provider_for("local").text
+    monkeypatch.setattr(text, "_chat", lambda *args: {"findings": ["补充对白"]})
+    before = (await service.state("local"))["ledger"]
+    response = await act(service, "script-doctor")
+    assert response["result"]["provider"] == "remote"
+    after = (await service.state("local"))["ledger"]
+    assert after["balance"] == before["balance"], "自带文本模型时不该扣平台积分"
+
+    # 反方向：图片没自带密钥，必须照单扣费（不能因为填了 llm 就一起免费）。
+    state = await service.state("local")
+    asset = proj(state)["assets"]["characters"][0]
+    await act(service, "generateAssetCandidates", "characters", asset["id"])
+    settled = [
+        c
+        for c in (await service.state("local"))["charges"]
+        if c["action"] == "generateAssetCandidates" and c["state"] == "settled"
+    ]
+    assert settled and settled[-1]["cost"] > 0
 
 
 async def test_without_byok_prices_are_unchanged(service: DramaService):

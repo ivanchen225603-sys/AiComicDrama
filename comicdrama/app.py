@@ -8,15 +8,18 @@ import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from pydantic import ValidationError
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.staticfiles import StaticFiles
+from starlette.types import ASGIApp, Receive, Scope, Send
 
+from . import obs
 from .accounts import SESSION_COOKIE, AccountStore
 from .accounts_http import mount_account_routes
 from .body_limit import BodyLimit
@@ -27,8 +30,11 @@ from .models import Principal
 from .payments import PaymentService
 from .payments_http import mount_payment_routes
 from .providers import MockDramaProvider
+from .providers.comfyui import ComfyUIProvider
+from .providers.hybrid import HybridDramaProvider
 from .providers.remote import RemoteDramaConfig, RemoteDramaProvider
-from .service import DramaService
+from .service import UPLOAD_LIMITS, DramaService
+from .store import SCHEMA_VERSION
 
 logger = logging.getLogger("comicdrama")
 WEB_ROOT = Path(__file__).parent / "web"
@@ -43,6 +49,60 @@ def _admins(settings: Settings) -> frozenset[str]:
     return frozenset(settings.credit_admins) or (
         frozenset({"local"}) if settings.auth_mode == "local" else frozenset()
     )
+
+
+def _hostname(value: str) -> str:
+    """从 `host:port` / `[::1]:port` 里取出主机名（端口不参与白名单比较）。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if text.startswith("["):
+        return text.split("]", 1)[0] + "]"
+    return text.split(":", 1)[0]
+
+
+class HostGate:
+    """Host 白名单，允许列表**可热刷新**。
+
+    为什么不用 Starlette 的 `TrustedHostMiddleware`：它只在启动时读一次列表，
+    而「上游拉首帧用的对外地址」是运行期在页面上填的（隧道域名每次启动都变）。
+    只读一次的话，用户填完地址仍然会从上游那边得到 400 `Invalid host header`，
+    而现象只是「图片不可访问」，几乎无法排查。
+
+    语义与 TrustedHost 保持一致：精确匹配 + 可选 `*.example.com` 通配，
+    不在列表里一律 400（纯文本，和 Starlette 的响应一致）。
+    """
+
+    def __init__(self, app: ASGIApp, allowed) -> None:
+        self.app = app
+        self._allowed = allowed
+
+    def _matches(self, host: str) -> bool:
+        for pattern in self._allowed():
+            if not pattern:
+                continue
+            if pattern.startswith("*."):
+                # 只允许子域，`example.com` 本身不算匹配 "*.example.com"。
+                if host.endswith(pattern[1:]) and host != pattern[2:]:
+                    return True
+            elif host == pattern:
+                return True
+        return False
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        host = ""
+        for key, value in scope.get("headers") or []:
+            if key == b"host":
+                host = _hostname(value.decode("latin-1"))
+                break
+        if not self._matches(host):
+            response = PlainTextResponse("Invalid host header", status_code=400)
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
 
 def _build_service(settings: Settings, admins: frozenset[str]) -> DramaService:
@@ -60,6 +120,15 @@ def _build_service(settings: Settings, admins: frozenset[str]) -> DramaService:
         audit_blocklist=settings.drama_audit_blocklist,
         audit_reject_action=settings.drama_audit_reject_action,
         retention_days=settings.drama_media_retention_days,
+        # 回收阈值必须大于「最长一次出网」，否则会把正在跑的长任务误判成孤儿、
+        # 转成待复核（用户的生成明明成功了，却看到 409）。真实出网的上限就是
+        # 媒体超时（最长 3600s），所以取两者较大值而不是相信配置里的小数字。
+        in_flight_seconds=max(
+            settings.drama_in_flight_seconds,
+            settings.drama_media_timeout * 2,
+            settings.drama_comfyui_video_timeout * 2,
+        ),
+        dev_tools=settings.drama_dev_tools,
     )
     if settings.drama_provider == "mock" and settings.drama_mock_fault:
         drama.set_provider(MockDramaProvider(faults=settings.drama_mock_fault))
@@ -71,6 +140,7 @@ def _build_service(settings: Settings, admins: frozenset[str]) -> DramaService:
             llm_model="",
             require_llm=False,
             llm_timeout=settings.drama_llm_timeout,
+            shot_seconds=settings.drama_shot_seconds,
             tts_url=settings.drama_tts_url,
             tts_key_env=settings.drama_tts_key_env,
             tts_timeout=settings.drama_tts_timeout,
@@ -94,6 +164,40 @@ def _build_service(settings: Settings, admins: frozenset[str]) -> DramaService:
             ai_disclosure=settings.drama_ai_disclosure,
         )
     )
+    if settings.drama_provider == "selfhosted":
+        cfg = replace(
+            drama.remote_template,
+            llm_base_url=settings.drama_llm_base_url,
+            llm_model=settings.drama_llm_model,
+            llm_key_env=settings.drama_llm_key_env,
+            require_liblib_media=False,
+        )
+        remote = RemoteDramaProvider(cfg, drama.media_store)
+        media = (
+            ComfyUIProvider(
+                cfg,
+                drama.media_store,
+                settings.drama_comfyui_url,
+                video_timeout=settings.drama_comfyui_video_timeout,
+                video_profile=settings.drama_comfyui_video_profile,
+                metrics_dir=settings.data_dir / "generation",
+                workflows={
+                    "t2i": settings.drama_comfyui_t2i_workflow,
+                    "i2i": settings.drama_comfyui_i2i_workflow,
+                    "i2v": settings.drama_comfyui_i2v_workflow,
+                },
+            )
+            if settings.drama_comfyui_url
+            else drama.provider
+        )
+        drama.set_provider(
+            HybridDramaProvider(
+                media,
+                drama.provider,
+                text=remote if cfg.llm_model else None,
+                tts=remote if cfg.tts_url else None,
+            )
+        )
     if settings.drama_provider == "remote":
         drama.set_provider(
             RemoteDramaProvider(
@@ -102,6 +206,7 @@ def _build_service(settings: Settings, admins: frozenset[str]) -> DramaService:
                     llm_model=settings.drama_llm_model,
                     llm_key_env=settings.drama_llm_key_env,
                     llm_timeout=settings.drama_llm_timeout,
+                    shot_seconds=settings.drama_shot_seconds,
                     tts_url=settings.drama_tts_url,
                     tts_key_env=settings.drama_tts_key_env,
                     tts_timeout=settings.drama_tts_timeout,
@@ -145,6 +250,11 @@ def _build_service(settings: Settings, admins: frozenset[str]) -> DramaService:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
+    # 结构化日志只装一次（重复调用无副作用）。刻意放在 create_app 而不是
+    # __main__：`uvicorn app:app` 这类启动方式会绕过 __main__，而它恰恰最需要
+    # 带 request_id 的日志。
+    if settings.json_logs:
+        obs.install()
     admins = _admins(settings)
     drama = _build_service(settings, admins)
     # 账户、会话与充值订单与项目数据共用同一个数据库。
@@ -161,11 +271,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await drama.close()
 
     app = FastAPI(title="AI Comic Drama Studio", version="0.1.0", lifespan=lifespan)
-    app.add_middleware(BodyLimit, max_bytes=settings.request_bytes)
-    app.add_middleware(
-        TrustedHostMiddleware,
-        allowed_hosts=[settings.host, "127.0.0.1", "localhost", "[::1]", *settings.allowed_hosts],
-    )
+    # Preserve explicitly configured global ceilings. Standard reference images use their media limit.
+    reference_bytes = int(UPLOAD_LIMITS["reference"]["max_bytes"])
+    if "request_bytes" in settings.model_fields_set:
+        reference_bytes = min(reference_bytes, settings.request_bytes)
+    app.add_middleware(BodyLimit, max_bytes=settings.request_bytes, reference_bytes=reference_bytes)
+
+    def allowed_hosts() -> set[str]:
+        """启动时固定的本机/配置域名 + 运行期可变的对外地址域名。"""
+        hosts = {settings.host, "127.0.0.1", "localhost", "[::1]", *settings.allowed_hosts}
+        public = drama.effective_public_base_url()
+        if public:
+            # 对外地址形如 https://demo.trycloudflare.com，上游来拉图时 Host 就是它。
+            hosts.add(_hostname(urlsplit(public).netloc))
+        return {host for host in hosts if host}
+
+    app.add_middleware(HostGate, allowed=allowed_hosts)
     rate: dict[str, tuple[int, float]] = {}
 
     async def same_origin(request: Request) -> None:
@@ -216,6 +337,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     async def principal(request: Request) -> Principal:
         identity = await authenticate(request)
+        # 绑进日志上下文：此后同一请求里的每条日志都带 owner，不需要逐层传参。
+        obs.bind(owner=identity.owner)
         now = time.monotonic()
         count, start = rate.get(identity.owner, (0, now))
         if now - start >= 60:
@@ -229,17 +352,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.middleware("http")
     async def correlate(request, call_next):
         request.state.request_id = uuid.uuid4().hex
-        response = await call_next(request)
-        response.headers["X-Request-ID"] = request.state.request_id
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Content-Security-Policy"] = CSP
-        logger.info(
-            "http request=%s method=%s status=%s",
-            request.state.request_id,
-            request.method,
-            response.status_code,
+        # request_id 在这里进上下文：service 里经 asyncio.to_thread 跑的动作
+        # 会复制 contextvars，所以「这一条日志属于哪个请求」不用一路传参。
+        token = obs.bind(
+            request_id=request.state.request_id,
+            method=request.method,
+            path=request.url.path,
         )
-        return response
+        started = time.monotonic()
+        status = 500
+        try:
+            response = await call_next(request)
+            status = response.status_code
+            response.headers["X-Request-ID"] = request.state.request_id
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            response.headers["Content-Security-Policy"] = CSP
+            return response
+        finally:
+            # 访问日志补上耗时：原来只有 method/status，排查「哪一步慢」时
+            # 只能去猜，而本项目最慢的一步恰恰是几分钟的外部调用。
+            logger.info(
+                "http request",
+                extra={
+                    "status": status,
+                    "duration_ms": round((time.monotonic() - started) * 1000, 1),
+                },
+            )
+            obs.reset(token)
 
     @app.exception_handler(AppError)
     async def app_error(request, exc):
@@ -275,6 +414,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/health/live", include_in_schema=False)
     async def live():
         return {"live": True}
+
+    @app.get("/health/ready", include_in_schema=False)
+    async def ready():
+        """就绪探针：库可读**且可写**、结构版本与程序一致。
+
+        与 `/health/live` 的区别是它真的碰数据库：容器把只读卷挂上来、磁盘写满、
+        目录权限丢了，这些情况下 liveness 一定还是 200，而 ready 会变 503。
+        """
+        try:
+            version = await asyncio.to_thread(drama.store.probe)
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse(
+                {"ready": False, "error": "database_unavailable", "detail": type(exc).__name__},
+                status_code=503,
+            )
+        ok = version == SCHEMA_VERSION
+        return JSONResponse(
+            {
+                "ready": ok,
+                "schema_version": version,
+                "expected_schema_version": SCHEMA_VERSION,
+                # 「钱有没有悬着」的两个观察点，放在就绪页最容易被看见。
+                "pending_review_reaped": drama.reaped_total,
+                "pump_ticks": drama.pump_ticks,
+            },
+            status_code=200 if ok else 503,
+        )
+
+    @app.get("/metrics", include_in_schema=False)
+    async def metrics():
+        """Prometheus 文本格式。刻意不要求登录，所以只输出聚合量。
+
+        抓取端（Prometheus / VictoriaMetrics）不会带会话 Cookie，要求鉴权等于
+        让这个端点不可用；而这里没有 owner、项目名或请求体，泄露即无害。
+        这个取舍写在 `obs.py` 顶部第 3 条，改的时候别只改一边。
+        """
+        samples = await drama.metrics_samples()
+        return Response(obs.render(samples), media_type="text/plain; version=0.0.4; charset=utf-8")
 
     mount_drama_routes(app, lambda: drama, principal)
     mount_account_routes(app, accounts, same_origin, require_session, admins)

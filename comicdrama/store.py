@@ -42,6 +42,9 @@ from .pricing import (
     normalize_video,
     pricing_stale,
 )
+from .references import asset_aliases, reference_needs, reference_plan, validate_views, view_key
+from .shot_review import make_review, prop_beats, validate_stats
+from .video_takes import validate_takes
 from .wallet import SEED_POINTS, DramaWallet, LegacyWallet
 
 T = TypeVar("T")
@@ -109,12 +112,17 @@ _SCHEMA = (
     # 产物历史（JSON 数组，最新在前，最多 10 条）：每次成功把 URL 写回镜头都追加
     # 一条，`restoreShotMedia` 只能从这份历史里回退。没有它，重新生成一次视频就把
     # 上一版地址永久覆盖掉了（文件还在，地址没了）。
-    "media_history TEXT NOT NULL DEFAULT '[]')",
+    "media_history TEXT NOT NULL DEFAULT '[]', production TEXT NOT NULL DEFAULT '{}')",
+    "CREATE TABLE IF NOT EXISTS drama_video_jobs(owner TEXT NOT NULL, task TEXT NOT NULL, "
+    "ticket TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(owner,task,ticket))",
     "CREATE TABLE IF NOT EXISTS drama_tasks("
     "id TEXT PRIMARY KEY,project_id TEXT NOT NULL,owner TEXT NOT NULL,shot_id TEXT NOT NULL,"
     "type TEXT NOT NULL,state TEXT NOT NULL,percent INTEGER NOT NULL DEFAULT 0,"
     "reserve INTEGER NOT NULL,cost INTEGER NOT NULL,settled INTEGER NOT NULL DEFAULT 0,"
     "picked INTEGER,frames TEXT NOT NULL DEFAULT '[]',idem TEXT NOT NULL,"
+    # 任务自身的预占编号。**不是** drama_charge 的外键：一次批量提交整批只落
+    # 一条凭据，而每个任务各记一个 id，为的是「重抽 = 新任务 + 新预占」这条
+    # 语义可以自证。别拿它去 join 凭据表——查不到是设计如此。
     "charge_id TEXT NOT NULL,upstream_task_id TEXT,note TEXT NOT NULL DEFAULT '',"
     "created_at TEXT NOT NULL DEFAULT '',settled_day TEXT NOT NULL DEFAULT '',"
     # 这批关键帧是哪个 Provider 提交的。切模式时用来识别「离线模拟遗留任务」，
@@ -127,7 +135,7 @@ _SCHEMA = (
     # 关键帧候选张数。必须落库：submitTasks 与 tick 是两次独立请求，tick 组装
     # Provider 请求时要用它填 `count`。不能事后从 cost/reserve 反推——管理员在
     # 两次请求之间改价就会算错，那等于按错误的张数出网。
-    "candidates INTEGER NOT NULL DEFAULT 1)",
+    "candidates INTEGER NOT NULL DEFAULT 1, video_input TEXT NOT NULL DEFAULT '{}')",
     "CREATE TABLE IF NOT EXISTS drama_ledger("
     "owner TEXT PRIMARY KEY,balance INTEGER NOT NULL,frozen INTEGER NOT NULL,"
     "retired_cost INTEGER NOT NULL DEFAULT 0)",
@@ -198,6 +206,11 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS drama_tasks_owner ON drama_tasks(owner,project_id)",
     "CREATE INDEX IF NOT EXISTS drama_uploads_owner ON drama_uploads(owner,kind)",
     "CREATE INDEX IF NOT EXISTS drama_tx_owner ON drama_tx(owner,id)",
+    # 部署级设置（不属于任何账号，也不进 state 快照 / 导出 / 重置）。
+    # 目前只有一项：`public_base_url`——上游要拉首帧图时的对外地址。
+    # 为什么落库而不是只读环境变量：隧道域名每次启动都变，改环境变量要重启，
+    # 而重启之后隧道又变了；把它做成可热改的值，才谈得上「填完就能跑」。
+    "CREATE TABLE IF NOT EXISTS drama_deploy(key TEXT PRIMARY KEY,value TEXT NOT NULL DEFAULT '')",
     # 账户 / 会话 / 充值订单是**身份与账务凭证**，不是演示业务数据：
     # 不进 export_doc/import_doc（跨库导出会泄露密码哈希、会话令牌与回调凭证），
     # 也不进 reset() 的 DELETE 清单（不随演示数据重置）。三张表仍在这一份
@@ -443,6 +456,29 @@ def _j(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def _stamp_seconds(stamp: str) -> float:
+    """把 `MM-DD HH:MM` 这种**展示用**时间戳解析成秒级时间。
+
+    任务表里 `created_at` 存的是给人看的字符串（不是 ISO 时间），前端要算
+    「已等待 3:20」就必须有数值。这里集中解析一次，避免每个调用点各写一份。
+    年份用当前年推断；若解析结果落在未来（跨年），退一年再算。
+    """
+    import datetime as _dt
+
+    text = str(stamp or "").strip()
+    try:
+        month, rest = text.split("-", 1)
+        day, clock = rest.split(" ", 1)
+        hour, minute = clock.split(":", 1)
+        now = _dt.datetime.now()
+        then = _dt.datetime(now.year, int(month), int(day), int(hour), int(minute))
+        if then > now + _dt.timedelta(hours=1):
+            then = then.replace(year=now.year - 1)
+        return then.timestamp()
+    except (ValueError, TypeError):
+        return 0.0
+
+
 def _loads(text: str | None, fallback: Any) -> Any:
     if not text:
         return fallback
@@ -464,7 +500,17 @@ def _history_of(value: Any) -> list[Any]:
 # 库结构版本，写在 SQLite 的 `PRAGMA user_version` 里。
 # 1 = 引入版本号之前、靠 `_migrate` 逐列补齐的结构；2 = 引入版本号。
 # 以后改结构：在 `_migrate` 里加无损、可重复执行的升级步骤，再把这个数字加一。
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 5
+SHOT_PRODUCTION_FIELDS = (
+    "propBeats",
+    "referenceNeeds",
+    "takeReviews",
+    "keyframe_seed",
+    "video_seed",
+    "renderStats",
+    "videoTakes",
+    "videoSelections",
+)
 
 
 class DramaStore:
@@ -504,6 +550,22 @@ class DramaStore:
         with self._lock:
             return int(self.db.execute("PRAGMA user_version").fetchone()[0])
 
+    def probe(self) -> int:
+        """读写探针，给 `/health/ready` 用：返回库结构版本，写不进去时抛异常。
+
+        为什么不是一条 `SELECT 1`：只读探测对「库文件被换成只读挂载」「磁盘满」
+        「目录权限丢了」这三种最常见的事故完全无感，容器照样报健康。
+        这里写回同一个 `user_version` 值——真的走一次写事务，但不改变版本号、
+        不碰任何业务数据，重复调用无副作用。
+        """
+
+        def op(db: sqlite3.Connection) -> int:
+            version = int(db.execute("PRAGMA user_version").fetchone()[0])
+            db.execute(f"PRAGMA user_version = {version}")
+            return version
+
+        return self.run(op)
+
     def install(self) -> None:
         """建表并把库升级到 `SCHEMA_VERSION`。重复调用无副作用，失败整体回滚。"""
         with self._lock:
@@ -537,6 +599,7 @@ class DramaStore:
             "drama_ledger": [("retired_cost", "INTEGER NOT NULL DEFAULT 0")],
             "drama_owner_state": [("credit_limits", "TEXT NOT NULL DEFAULT '{}'")],
             "drama_assets": [
+                ("reference_views", "TEXT NOT NULL DEFAULT '[]'"),
                 ("image_url", "TEXT NOT NULL DEFAULT ''"),
                 # 上游判违规后清空产物 URL，用这一格留痕（0 = 正常，1 = 判违规已退款）。
                 ("audit_rejected", "INTEGER NOT NULL DEFAULT 0"),
@@ -550,6 +613,7 @@ class DramaStore:
                 # 产物历史（最新在前）。老库补成空数组：没有历史就是「无从回退」，
                 # 这不是数据丢失——历史是从本功能上线那天才开始记的。
                 ("media_history", "TEXT NOT NULL DEFAULT '[]'"),
+                ("production", "TEXT NOT NULL DEFAULT '{}'"),
             ],
             "drama_projects": [
                 ("last_result", "TEXT NOT NULL DEFAULT '{}'"),
@@ -575,6 +639,7 @@ class DramaStore:
                 # 与它们当初的行为完全一致（那时只有单张关键帧一种任务）。
                 ("kind", "TEXT NOT NULL DEFAULT 'keyframe'"),
                 ("candidates", "INTEGER NOT NULL DEFAULT 1"),
+                ("video_input", "TEXT NOT NULL DEFAULT '{}'"),
             ],
             "drama_exports": [
                 ("film_url", "TEXT NOT NULL DEFAULT ''"),
@@ -658,6 +723,47 @@ class DramaStore:
                 self.db.execute("ROLLBACK")
                 raise
 
+    def video_job(self, owner: str, task: dict[str, Any]) -> dict[str, Any] | None:
+        row = self.read(
+            lambda db: db.execute(
+                "SELECT receipt FROM drama_video_jobs WHERE owner=? AND task=? AND ticket=?",
+                (owner, task["id"], task["idem"]),
+            ).fetchone()
+        )
+        if not row:
+            return None
+        receipt = json.loads(row[0])
+        if receipt.get("project") != task.get("projectId") or receipt.get("shot") != task.get(
+            "shotId"
+        ):
+            return {"job": None}
+        return receipt
+
+    def checkpoint_video(self, owner: str, task: dict[str, Any], receipt: dict[str, Any]) -> None:
+        key = (owner, task["id"], task["idem"])
+        receipt = {**receipt, "project": task["projectId"], "shot": task["shotId"]}
+        if not receipt.get("job"):
+            try:
+                self.run(
+                    lambda db: db.execute(
+                        "INSERT INTO drama_video_jobs(owner,task,ticket,receipt) VALUES(?,?,?,?)",
+                        (*key, _j(receipt)),
+                    )
+                )
+            except sqlite3.IntegrityError as exc:
+                from .errors import AppError
+
+                raise AppError(
+                    "drama_generation_held", "本次视频已提交或结果未知，请查询原任务", 502
+                ) from exc
+        else:
+            self.run(
+                lambda db: db.execute(
+                    "UPDATE drama_video_jobs SET receipt=? WHERE owner=? AND task=? AND ticket=?",
+                    (_j(receipt), *key),
+                )
+            )
+
     def read(self, fn: Callable[[sqlite3.Connection], T]) -> T:
         # 必须持锁：读路径同样落在连接上，与写事务并发会触发 C 层段错误。
         with self._lock:
@@ -699,7 +805,9 @@ class DramaStore:
                 stale,
             ),
         )
-        db.execute("INSERT INTO drama_ledger VALUES(?,?,?,?)", (owner, 980, 0, 0))
+        # 初始余额只能来自 `wallet.SEED_POINTS`：守恒自检（service._assert_conservation）
+        # 用同一个常量做等式左边，两处各写一个字面量时改一处就会让所有动作 409。
+        db.execute("INSERT INTO drama_ledger VALUES(?,?,?,?)", (owner, SEED_POINTS, 0, 0))
         db.execute(
             "INSERT OR REPLACE INTO drama_owner_state(owner,active_project_id) VALUES(?,?)",
             (owner, pid),
@@ -810,6 +918,7 @@ class DramaStore:
                 db.executemany(f"DELETE FROM {table} WHERE {column}=?", [(p,) for p in project_ids])
             for table in (
                 "drama_projects",
+                "drama_video_jobs",
                 "drama_tasks",
                 "drama_tx",
                 "drama_ledger",
@@ -863,6 +972,7 @@ class DramaStore:
                         "seed": a["seed"],
                         "locked": bool(a["locked"]),
                         "imageUrl": a["image_url"],
+                        "referenceViews": _loads(a["reference_views"], []),
                         # 上游判违规后这里是 True：资产图已清空，但要让页面能说明原因。
                         "auditRejected": bool(a["audit_rejected"]),
                     }
@@ -894,9 +1004,12 @@ class DramaStore:
                     # 产物历史（最新在前）。原样返回给前端与 export_doc；
                     # `restoreShotMedia` 只认这份列表里的 URL。
                     "mediaHistory": _loads(s["media_history"], []),
+                    **_loads(s["production"], {}),
                 }
                 for s in shots
             ]
+            for shot in shot_list:
+                shot["referencePlan"] = reference_plan(assets, shot)
             frames = {s["id"]: _loads(s["frames"], []) for s in shots}
             exports = [
                 {
@@ -976,6 +1089,8 @@ class DramaStore:
                 "upstreamTaskId": t["upstream_task_id"],
                 "note": t["note"],
                 "createdAt": t["created_at"],
+                # 数值时间：前端用它算「已等待 X」（字符串没法做差）。
+                "createdSeconds": _stamp_seconds(t["created_at"]),
                 "settledDay": t["settled_day"],
                 "sourceProvider": t["source_provider"],
                 # 上游真值读回来：`replace_in` 是唯一的整档重写入口，这里漏读，
@@ -987,6 +1102,7 @@ class DramaStore:
                 # 视频任务被当成关键帧出网（同一批预占、完全不同的产物）。
                 "kind": t["kind"],
                 "candidates": t["candidates"],
+                "videoInput": _loads(t["video_input"], {}),
             }
             for t in db.execute("SELECT * FROM drama_tasks WHERE owner=? ORDER BY rowid", (owner,))
         ]
@@ -1119,9 +1235,55 @@ class DramaStore:
             shots = project.get("shots")
             if shots is not None and not isinstance(shots, list):
                 raise ValueError("projects[].shots 必须是数组")
+            assets = project.get("assets") or {}
+            if not isinstance(assets, dict):
+                raise ValueError("项目资产须按类型分组")
+            for bucket in assets.values():
+                if not isinstance(bucket, list):
+                    raise ValueError("每类资产须为数组")
+                for asset in bucket:
+                    if not isinstance(asset, dict) or not asset.get("id") or not asset.get("name"):
+                        raise ValueError("每项资产需要名称和编号")
+                    validate_views(asset.get("referenceViews", []))
+                    for view in asset.get("referenceViews", []):
+                        view["look"], view["view"] = view_key(view)
+                        view.setdefault("approved", "")
+                        view.setdefault("pending", "")
+            aliases = asset_aliases(assets)
             for shot in shots or []:
                 if not isinstance(shot, dict):
                     raise ValueError("projects[].shots 每一项都必须是对象")
+
+                try:
+                    if "referenceNeeds" in shot:
+                        shot["referenceNeeds"] = reference_needs(shot["referenceNeeds"], aliases)
+                    prop_beats(shot.get("propBeats", []))
+                    reviews = shot.get("takeReviews", [])
+                    if not isinstance(reviews, list) or len(reviews) > 100:
+                        raise ValueError("每镜最多保存 100 条审看结论")
+                    for r in reviews:
+                        if (
+                            not isinstance(r, dict)
+                            or not isinstance(r.get("version"), str)
+                            or len(r["version"]) > 256
+                        ):
+                            raise ValueError("素材版本格式无效")
+                        make_review(
+                            r.get("kind"),
+                            r["version"],
+                            r,
+                            float(r.get("duration", max(shot.get("dur", 3), r.get("at") or 0))),
+                        )
+                    for seed_key in ("keyframe_seed", "video_seed"):
+                        if seed_key in shot and (
+                            type(shot[seed_key]) is not int or not 0 <= shot[seed_key] < 2**64
+                        ):
+                            raise ValueError("种子格式无效")
+                    stats = shot.get("renderStats", {})
+                    validate_stats(stats)
+                    validate_takes(shot)
+                except (ValueError, TypeError) as exc:
+                    raise ImportFieldError(str(exc)) from exc
                 history = shot.get("mediaHistory")
                 if history is None:
                     continue
@@ -1209,6 +1371,26 @@ class DramaStore:
         for task in tasks:
             if not isinstance(task, dict):
                 raise ValueError("tasks 每一项都必须是对象")
+            source = task.get("videoInput", {})
+            if not isinstance(source, dict) or (
+                source
+                and (
+                    not isinstance(source.get("frame"), str)
+                    or (
+                        source["frame"]
+                        and not re.fullmatch(r"/api/v1/drama/assets/[0-9a-f]{16}", source["frame"])
+                    )
+                    or not isinstance(source.get("prompt"), str)
+                    or not isinstance(source.get("seed"), str)
+                    or not re.fullmatch(r"[0-9]{1,20}", source["seed"])
+                    or int(source["seed"]) >= 2**64
+                    or type(source.get("duration")) is not int
+                    or source["duration"] <= 0
+                    or not isinstance(source.get("settings"), dict)
+                    or not isinstance(source.get("ratio"), str)
+                )
+            ):
+                raise ValueError("任务的视频输入快照无效")
             for key in ("reserve", "cost"):
                 value = task.get(key, 0)
                 if not isinstance(value, int) or isinstance(value, bool) or value < 0:
@@ -1397,6 +1579,91 @@ class DramaStore:
             return touched
 
         return self.run(op)
+
+    def stale_in_flight(self, cutoff: float) -> list[dict[str, Any]]:
+        """`created_at` 早于 cutoff 却仍停在 `in_flight` 的凭据。
+
+        供运行期的回收器使用（见 `DramaService.reap_stale_in_flight`）：
+        启动扫描只覆盖「上次退出时被杀」，覆盖不了「进程活着但那次续跑没回来」
+        ——锁在 `_charged` 与提交之间被一次意外的非资金异常打断时就会这样。
+        """
+        rows = self._fetch(
+            "SELECT id, owner FROM drama_charge "
+            "WHERE state='in_flight' AND created_at<=? ORDER BY created_at",
+            (cutoff,),
+        )
+        return [{"id": str(row["id"]), "owner": str(row["owner"])} for row in rows]
+
+    def promote_charge_for_review(
+        self, owner: str, charge_id: str, note: str, cutoff: float
+    ) -> int:
+        """把一条超龄的 `in_flight` 凭据转成 `pending_review`，返回实际改动条数。
+
+        两个条件都写进 WHERE，不能只按 id 更新：
+
+        - `state='in_flight'`：续跑可能已经把这条凭据结算掉了，回收器绝不能
+          把一条已结算的凭据改回待复核（那会让用户看到「花了钱又出现在待复核」）。
+        - `created_at<=cutoff`：两次检查之间可能开了新请求，只按 id 更新会误伤
+          一条刚创建、上游正在跑的新凭据。
+
+        幂等：重复调用只有第一次生效。
+        """
+        return self._exec(
+            "UPDATE drama_charge SET state='pending_review', cost=0, note=? "
+            "WHERE owner=? AND id=? AND state='in_flight' AND created_at<=?",
+            (note, owner, charge_id, cutoff),
+        )
+
+    def operational_counts(self) -> dict[str, Any]:
+        """资金与任务的聚合快照，供 `/metrics` 与 `/health/ready` 使用。
+
+        只返回计数、金额与最老时间戳：没有 owner、项目名或请求体，
+        所以即使在不带会话的情况下暴露也无害——这一点是设计约束，
+        不是疏忽（见 `obs.py` 顶部第 3 条）。
+        """
+        charges = {
+            str(row["k"]): int(row["n"])
+            for row in self._fetch(
+                "SELECT state AS k, COUNT(*) AS n FROM drama_charge GROUP BY state"
+            )
+        }
+        frozen = {
+            str(row["k"]): int(row["n"])
+            for row in self._fetch(
+                "SELECT state AS k, COALESCE(SUM(cap),0) AS n FROM drama_charge "
+                "WHERE state IN ('in_flight','pending_review') GROUP BY state"
+            )
+        }
+        tasks = {
+            str(row["k"]): int(row["n"])
+            for row in self._fetch(
+                "SELECT state AS k, COUNT(*) AS n FROM drama_tasks GROUP BY state"
+            )
+        }
+        oldest = {
+            str(row["k"]): float(row["t"] or 0.0)
+            for row in self._fetch(
+                "SELECT state AS k, MIN(created_at) AS t FROM drama_charge "
+                "WHERE state IN ('in_flight','pending_review') GROUP BY state"
+            )
+        }
+        return {"charges": charges, "frozen": frozen, "tasks": tasks, "oldest": oldest}
+
+    def deploy_value(self, key: str) -> str:
+        """读一条部署级设置；不存在时返回空串（不是 None：调用方一律按字符串处理）。"""
+        row = self._fetchone("SELECT value FROM drama_deploy WHERE key=?", (key,))
+        return str(row["value"]) if row is not None else ""
+
+    def set_deploy_value(self, key: str, value: str) -> None:
+        """写一条部署级设置；空串表示清除（与「没配过」同义，不写空行）。"""
+        if not str(value or "").strip():
+            self._exec("DELETE FROM drama_deploy WHERE key=?", (key,))
+            return
+        self._exec(
+            "INSERT INTO drama_deploy(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, str(value)),
+        )
 
     def media_rows(self, owner: str) -> list[dict[str, Any]]:
         """该 owner 的素材日志（用于清理时同步删掉对应记录）。"""
@@ -1610,7 +1877,7 @@ class DramaStore:
                 # 显式列名：`drama_assets` 的列数随迁移增加，裸 VALUES 会在加列后错位。
                 db.execute(
                     "INSERT INTO drama_assets(id,project_id,type,name,sub,voice,note,prompt,"
-                    "seed,locked,image_url,audit_rejected) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "seed,locked,image_url,audit_rejected,reference_views) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         a.get("id"),
                         pid,
@@ -1624,14 +1891,15 @@ class DramaStore:
                         1 if a.get("locked") else 0,
                         str(a.get("imageUrl") or ""),
                         1 if a.get("auditRejected") else 0,
+                        _j(a.get("referenceViews", [])),
                     ),
                 )
         frames = p.get("frames") or {}
         for index, s in enumerate(shots):
             db.execute(
                 "INSERT INTO drama_shots(id,project_id,seq,dur,size,description,prompt,line,"
-                "move,refs,state,dirty,frames,video_url,image_url,audit_rejected,media_history) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "move,refs,state,dirty,frames,video_url,image_url,audit_rejected,media_history,production) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     s.get("id"),
                     pid,
@@ -1652,6 +1920,7 @@ class DramaStore:
                     # 写入侧也夹一次长度：导入文件可以带 50 条历史，但「最多 10 条」
                     # 是这一列的语义，不能让超长文档把不变量写坏。
                     _j(_history_of(s.get("mediaHistory"))[:MEDIA_HISTORY_MAX]),
+                    _j({k: s[k] for k in SHOT_PRODUCTION_FIELDS if k in s}),
                 ),
             )
         for e in p.get("exports", []):
@@ -1680,8 +1949,8 @@ class DramaStore:
         db.execute(
             "INSERT INTO drama_tasks(id,project_id,owner,shot_id,type,state,percent,reserve,"
             "cost,settled,picked,frames,idem,charge_id,upstream_task_id,note,created_at,"
-            "settled_day,source_provider,upstream_points,upstream_balance,kind,candidates) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "settled_day,source_provider,upstream_points,upstream_balance,kind,candidates,video_input) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 t.get("id"),
                 t.get("projectId"),
@@ -1708,5 +1977,6 @@ class DramaStore:
                 # 缺省 keyframe / 1：老调用方不传也能落库，且语义与从前一致。
                 str(t.get("kind") or "keyframe"),
                 int(t.get("candidates") or 1),
+                _j(t.get("videoInput") or {}),
             ),
         )

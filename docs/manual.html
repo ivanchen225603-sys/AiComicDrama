@@ -1,0 +1,777 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI 漫剧工作台 · 操作手册</title>
+<style>
+  :root{
+    --bg:#f7f8fa; --panel:#fff; --ink:#1c2024; --ink2:#5b6570; --ink3:#8b949e;
+    --line:#e3e7ec; --brand:#5b4bdb; --brand-soft:#efedff; --ok:#0f8a4f; --ok-soft:#e6f6ee;
+    --warn:#a25500; --warn-soft:#fff4e2; --danger:#c02626; --danger-soft:#fdecec;
+    --code:#f1f3f6; --radius:10px; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  }
+  @media (prefers-color-scheme:dark){
+    :root{
+      --bg:#15171b; --panel:#1b1e23; --ink:#e8eaed; --ink2:#a8b3bf; --ink3:#77828f;
+      --line:#2b3037; --brand:#8b7ff0; --brand-soft:#262237; --ok:#4ec98a; --ok-soft:#16281f;
+      --warn:#e0a04a; --warn-soft:#2b2114; --danger:#ef6b6b; --danger-soft:#2c1919; --code:#22262c;
+    }
+  }
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.7 var(--sans)}
+  a{color:var(--brand);text-decoration:none}
+  a:hover{text-decoration:underline}
+  code{font-family:var(--mono);font-size:.9em;background:var(--code);padding:.1em .35em;border-radius:4px}
+  .layout{display:flex;gap:32px;max-width:1240px;margin:0 auto;padding:32px 24px 96px}
+  /* ---- 侧栏目录 ---- */
+  .toc{position:sticky;top:24px;align-self:flex-start;width:230px;flex:none;font-size:13.5px}
+  .toc h2{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--ink3);margin:0 0 10px}
+  .toc ol{list-style:none;margin:0;padding:0;counter-reset:s}
+  .toc li{margin:1px 0}
+  .toc a{display:block;padding:5px 10px;border-radius:7px;color:var(--ink2);border-left:2px solid transparent}
+  .toc a:hover{background:var(--panel);color:var(--ink);text-decoration:none;border-left-color:var(--brand)}
+  .toc .sub a{padding-left:22px;font-size:12.8px;color:var(--ink3)}
+  /* ---- 正文 ---- */
+  main{flex:1;min-width:0}
+  header.hero{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:28px 30px;margin-bottom:28px}
+  header.hero .kicker{color:var(--brand);font-size:12.5px;font-weight:650;letter-spacing:.06em;margin-bottom:6px}
+  header.hero h1{margin:0 0 10px;font-size:27px;line-height:1.3;letter-spacing:-.01em}
+  header.hero p{margin:0 0 14px;color:var(--ink2);max-width:60ch}
+  .badges{display:flex;flex-wrap:wrap;gap:8px}
+  .badge{font-size:12px;padding:3px 9px;border-radius:99px;background:var(--brand-soft);color:var(--brand);font-weight:600}
+  .badge.g{background:var(--ok-soft);color:var(--ok)}
+  .badge.w{background:var(--warn-soft);color:var(--warn)}
+  .badge.r{background:var(--danger-soft);color:var(--danger)}
+  section{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:24px 26px;margin-bottom:20px;scroll-margin-top:20px}
+  section>h2{margin:0 0 4px;font-size:20px;letter-spacing:-.01em}
+  section>h2 .n{color:var(--ink3);font-variant-numeric:tabular-nums;margin-right:8px;font-weight:600}
+  section>.lead{margin:0 0 18px;color:var(--ink2);font-size:14px}
+  h3{font-size:15.5px;margin:22px 0 8px}
+  h4{font-size:14px;margin:16px 0 6px;color:var(--ink2)}
+  p{margin:8px 0}
+  ul,ol{margin:8px 0;padding-left:22px}
+  li{margin:3px 0}
+  /* ---- 表格 ---- */
+  .tw{overflow-x:auto;margin:12px 0;border:1px solid var(--line);border-radius:8px}
+  table{border-collapse:collapse;width:100%;font-size:13.5px}
+  th,td{padding:8px 11px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+  thead th{background:var(--bg);color:var(--ink2);font-weight:650;font-size:12.5px;white-space:nowrap}
+  tbody tr:last-child td{border-bottom:none}
+  td.c,th.c{text-align:center}
+  td.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+  /* ---- 组件 ---- */
+  .cards{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));margin:14px 0}
+  .pg{border:1px solid var(--line);border-radius:9px;padding:14px 16px;background:var(--bg)}
+  .pg h4{margin:0 0 4px;font-size:14px;color:var(--ink)}
+  .pg .role{font-size:12px;color:var(--brand);font-weight:650;margin-bottom:6px}
+  .pg p{margin:0;font-size:13px;color:var(--ink2)}
+  .note{border-left:3px solid var(--brand);background:var(--brand-soft);padding:11px 14px;border-radius:0 8px 8px 0;margin:14px 0;font-size:13.5px}
+  .note.w{border-color:var(--warn);background:var(--warn-soft)}
+  .note.d{border-color:var(--danger);background:var(--danger-soft)}
+  .note strong{color:var(--ink)}
+  .steps{counter-reset:st;list-style:none;padding:0;margin:14px 0}
+  .steps li{counter-increment:st;position:relative;padding:10px 0 10px 42px;border-bottom:1px dashed var(--line)}
+  .steps li:last-child{border-bottom:none}
+  .steps li::before{content:counter(st);position:absolute;left:0;top:10px;width:26px;height:26px;border-radius:50%;
+    background:var(--brand);color:#fff;font-size:13px;font-weight:700;display:grid;place-items:center}
+  details{border:1px solid var(--line);border-radius:8px;padding:10px 14px;margin:10px 0;background:var(--bg)}
+  summary{cursor:pointer;font-weight:600;font-size:14px}
+  details[open] summary{margin-bottom:8px}
+  .kbd{font-family:var(--mono);font-size:12px;border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;padding:1px 6px;background:var(--panel)}
+  footer{color:var(--ink3);font-size:12.5px;text-align:center;padding:10px 0 0}
+  .flow{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:14px 0;font-size:13px}
+  .flow .s{background:var(--brand-soft);color:var(--brand);border-radius:7px;padding:6px 11px;font-weight:650}
+  .flow .a{color:var(--ink3)}
+  @media (max-width:900px){
+    .layout{display:block;padding:18px 14px 64px}
+    .toc{position:static;width:auto;margin-bottom:18px;border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px;background:var(--panel)}
+    .toc ol{columns:2;column-gap:18px}
+    header.hero{padding:20px}
+    section{padding:18px 16px}
+  }
+  @media print{
+    :root{--bg:#fff;--panel:#fff;--line:#ccc}
+    .toc{display:none}
+    .layout{display:block;max-width:none;padding:0}
+    section{break-inside:avoid;border:none;padding:0 0 14px;margin-bottom:14px}
+    details{border-color:#ccc}
+    details:not([open])>summary::after{content:"（见在线版）"}
+  }
+</style>
+</head>
+<body>
+<div class="layout">
+
+<nav class="toc" aria-label="目录">
+  <h2>目录</h2>
+  <ol>
+    <li><a href="#overview">一页纸概览</a></li>
+    <li><a href="#start">快速开始</a></li>
+    <li><a href="#map">功能模块总表</a></li>
+    <li><a href="#pages">页面手册</a></li>
+    <li class="sub"><a href="#p-overview">项目总览 / 我的项目 / 设定</a></li>
+    <li class="sub"><a href="#p-script">剧本</a></li>
+    <li class="sub"><a href="#p-assets">角色与场景</a></li>
+    <li class="sub"><a href="#p-storyboard">分镜</a></li>
+    <li class="sub"><a href="#p-generate">画面生成</a></li>
+    <li class="sub"><a href="#p-audio">配音与字幕</a></li>
+    <li class="sub"><a href="#p-timeline">剪辑 / 审片与导出</a></li>
+    <li class="sub"><a href="#p-tasks">任务</a></li>
+    <li class="sub"><a href="#p-credits">积分与账单</a></li>
+    <li class="sub"><a href="#p-account">账户 / 模型设置 / 系统管理</a></li>
+    <li><a href="#states">任务与凭据：状态 × 操作</a></li>
+    <li><a href="#money">积分与计费</a></li>
+    <li><a href="#models">模型与密钥</a></li>
+    <li><a href="#data">数据、素材与导出</a></li>
+    <li><a href="#bounds">已知边界</a></li>
+    <li><a href="#trouble">排障速查</a></li>
+    <li><a href="#awk">附录 A：在线动作清单</a></li>
+    <li><a href="#envb">附录 B：环境变量</a></li>
+    <li><a href="#gloss">附录 C：术语表</a></li>
+  </ol>
+</nav>
+
+<main>
+
+<header class="hero">
+  <div class="kicker">操作手册 · 功能模块说明</div>
+  <h1>AI 漫剧工作台</h1>
+  <p>从一句话创意到可下载成片：剧本 → 角色与场景 → 分镜 → 关键帧与视频 → 配音字幕 → FFmpeg 合成导出。本手册按<strong>界面上真实存在的页面与按钮</strong>编写，用于确认功能模块、验收交互与排查问题。</p>
+  <div class="badges">
+    <span class="badge">16 个页面（1 个隐藏）</span>
+    <span class="badge">60 个在线动作</span>
+    <span class="badge g">不填密钥即可跑通全流程</span>
+    <span class="badge w">单机 / 单进程 / SQLite</span>
+    <span class="badge">v0.1.0</span>
+  </div>
+</header>
+
+<!-- ============================================================ -->
+<section id="overview">
+  <h2><span class="n">01</span>一页纸概览</h2>
+  <p class="lead">系统把「做一集漫剧」拆成 6 个主步骤、3 组导航、16 个页面。看懂这张图就够用了。</p>
+
+  <h3>主流程（顶部步骤条）</h3>
+  <div class="flow">
+    <span class="s">1 写故事</span><span class="a">→</span>
+    <span class="s">2 定剧本</span><span class="a">→</span>
+    <span class="s">3 建角色和场景</span><span class="a">→</span>
+    <span class="s">4 画分镜</span><span class="a">→</span>
+    <span class="s">5 出成片</span><span class="a">→</span>
+    <span class="s">6 AI 剪辑</span>
+  </div>
+  <p>步骤 1、2 都在「剧本」页；步骤 5 拆成「画面生成」与「配音与字幕」两页；步骤 6 拆成「剪辑」与「审片与导出」。完成一步会自动推进，顶部的勾与颜色来自真实数据（剧本是否定稿、镜头是否锁定、是否有视频、是否有成片），不是硬编码。</p>
+
+  <h3>功能模块一览</h3>
+  <div class="tw">
+  <table>
+    <thead><tr><th style="width:15%">模块</th><th style="width:20%">对应页面</th><th>这一块负责什么</th><th style="width:16%">是否花钱</th></tr></thead>
+    <tbody>
+      <tr><td><b>项目</b></td><td>总览 · 我的项目 · 项目设定</td><td>新建 / 复制 / 归档 / 删除项目；题材画风比例、集数时长预算、成片字幕与分辨率</td><td>免费</td></tr>
+      <tr><td><b>剧本</b></td><td>剧本</td><td>三层剧本（梗概 / 大纲 / 正文）、一句话生成、小说改编、导入、诊断、版本记录与逐行对比、定稿</td><td>按次扣积分</td></tr>
+      <tr><td><b>角色与场景</b></td><td>角色与场景</td><td>角色 / 场景 / 道具三类资产：从剧本提取、新增、编辑、生成形象图、锁定锚点、上传参考图</td><td>生成形象图扣积分</td></tr>
+      <tr><td><b>分镜</b></td><td>分镜</td><td>逐镜编辑（时长 / 景别 / 运镜 / 画面 / 台词 / 引用）、插入、排序、锁定、AI 重新分镜、连续性告警</td><td>AI 分镜扣积分</td></tr>
+      <tr><td><b>画面生成</b></td><td>画面生成</td><td>批量关键帧（1–4 张候选）、批量图生视频、单镜重生成、候选挑图、产物历史回退、合成成片</td><td>按张 / 按条扣积分</td></tr>
+      <tr><td><b>配音与字幕</b></td><td>配音与字幕</td><td>角色音色与试听、逐句字幕与配音、校对状态、背景音乐与混音音量、上传 BGM</td><td>配音按句扣积分</td></tr>
+      <tr><td><b>剪辑与交付</b></td><td>剪辑 · 审片与导出</td><td>时间线与片段顺序、批注、成片过期提示、四项审片清单、导出记录与下载</td><td>合成免费（本机 CPU）</td></tr>
+      <tr><td><b>任务与资金</b></td><td>任务 · 积分与账单</td><td>任务状态流转与取消 / 重试 / 释放、消费记录、积分流水、充值单、使用上限、价格</td><td>——</td></tr>
+      <tr><td><b>设置与管理</b></td><td>账户 · 模型设置 · 系统管理</td><td>注册登录改密、三类密钥（图片视频 / 文本 / 配音）、计价、账本概览、对账报表、素材清理、导入导出</td><td>——</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="note">
+    <strong>两件事决定了整个系统的性格：</strong>① 生成会花真钱，所以每一次花钱动作都先「冻结」一笔再出网，失败退还、成功按实结算；② 没填密钥时全部走本机示例素材，画面里明确标注「示例，非模型生成」，不会假装是模型输出。
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="start">
+  <h2><span class="n">02</span>快速开始</h2>
+  <p class="lead">三种跑法，按需要选一种。都不需要任何密钥。</p>
+
+  <h3>方式一：Docker（推荐，自带 FFmpeg 与中文字体）</h3>
+  <pre style="background:var(--code);padding:12px 14px;border-radius:8px;overflow-x:auto"><code>docker compose up -d --build
+# 浏览器打开 http://127.0.0.1:8001/ ，先注册账号</code></pre>
+
+  <h3>方式二：本机 Python（3.11–3.13，合成需要 FFmpeg）</h3>
+  <pre style="background:var(--code);padding:12px 14px;border-radius:8px;overflow-x:auto"><code>python -m venv .venv
+. .venv/bin/activate          # Windows: .\.venv\Scripts\activate
+python -m pip install -r requirements.lock
+python -m pip install --no-deps .
+python -m comicdrama</code></pre>
+  <p>本机访问免登录（身份固定为本机账号 <code>local</code>）；接口文档在 <code>/docs</code>。</p>
+
+  <h3>方式三：只看不跑</h3>
+  <p>仓库根目录的 <code>screenshots/</code> 有 9 张页面截图与 <code>demo.gif</code>，覆盖总览、分镜、画面生成、剪辑、配音、模型设置六个关键页。</p>
+
+  <h3>第一个项目：8 步走到成片</h3>
+  <ol class="steps">
+    <li><b>写剧本</b>：进「剧本」页，在「一句话生成剧本」里输入创意 → 点「开始」（扣 2 积分）。也可以在正文里直接手写。</li>
+    <li><b>定剧本</b>：改到满意 → 点「存为新版本」→ 点「定稿」。定稿是后续所有步骤的前提。</li>
+    <li><b>提取角色</b>：「角色与场景」页点「从剧本提取」（扣 2 积分），或手动「新增角色」。</li>
+    <li><b>生成形象</b>：每个角色点「生成形象」（扣 30 积分）→ 满意后「锁定」。锁定后的形象会作为后续分镜的视觉锚点。</li>
+    <li><b>拆分镜</b>：「分镜」页点「AI 重新分镜」（扣 2 积分），或「新增镜头」手工添加。</li>
+    <li><b>锁定镜头</b>：逐条检查时长 / 景别 / 画面 / 台词，点「锁定」。只有锁定（或待更新）的镜头才能生成画面。</li>
+    <li><b>出画面</b>：「画面生成」页点「生成全部关键帧」（30 / 镜）→ 完成后点「生成全部视频」（300 / 镜）。</li>
+    <li><b>合成导出</b>：点「合成成片」（免费）→ 到「审片与导出」勾满 4 项 → 点「导出成片」→ 下载 MP4。</li>
+  </ol>
+  <div class="note w">
+    <strong>示例模式要等多久？</strong>示例素材由本机 FFmpeg 现场生成，单张关键帧通常 1–3 秒、单条视频几秒；真实模型下关键帧约 15–60 秒、视频约 2–5 分钟。页面会显示「已等待 X」与「通常需要 …」。
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="map">
+  <h2><span class="n">03</span>功能模块总表</h2>
+  <p class="lead">左侧导航分三组。这张表就是「系统有哪些页面、每页的入口与依赖」，可直接用来逐项确认。</p>
+
+  <div class="tw">
+  <table>
+    <thead><tr><th style="width:15%">页面</th><th style="width:8%">分组</th><th style="width:10%">依赖</th><th>核心按钮 / 能力</th></tr></thead>
+    <tbody>
+      <tr><td><b>项目总览</b></td><td>工作台</td><td>—</td><td>四步新手引导（可关）、当前项目主卡与进度、四块统计（锁定 / 视频 / 资产 / 积分）、六步流程卡、最新成片播放与下载、「继续创作」直达下一步</td></tr>
+      <tr><td><b>我的项目</b></td><td>工作台</td><td>—</td><td>项目卡（封面 / 季集 / 画风 / 锁定数 / 任务数）、新建、切换、复制、归档、删除、已归档恢复</td></tr>
+      <tr><td><b>项目设定</b></td><td>工作台</td><td>—</td><td>题材 / 画风 / 比例 / 输出规格、成片字幕（软 / 烧）、分辨率上限、集数 / 时长 / 预算、恢复默认、保存</td></tr>
+      <tr><td><b>剧本</b></td><td>创作</td><td>—</td><td>三层正文编辑、一句话生成 / 小说改编 / 导入剧本、剧本诊断、版本记录（存新版 / 定稿 / 恢复 / 对比）</td></tr>
+      <tr><td><b>角色与场景</b></td><td>创作</td><td>剧本</td><td>角色 / 场景 / 道具三页签、从剧本提取、新增 / 编辑 / 删除、生成形象、锁定锚点、参考图上传</td></tr>
+      <tr><td><b>分镜</b></td><td>创作</td><td>剧本</td><td>镜头表（时长 / 景别 / 画面 / 台词 / 运镜 / 引用 / 状态）、编辑、插入、上移下移、锁定、删除、按剧本更新、AI 重新分镜、连续性告警</td></tr>
+      <tr><td><b>画面生成</b></td><td>创作</td><td>锁定镜头</td><td>生成全部关键帧（候选 1–4 张）、生成全部视频、单镜「生成视频」、重绘关键帧、候选挑图、历史产物回退、重试 / 释放任务、合成成片</td></tr>
+      <tr><td><b>配音与字幕</b></td><td>创作</td><td>—</td><td>角色音色（新增 / 试听 / 删除）、字幕表（新增 / 配音 / 校对 / 删除）、BGM、人声与音乐音量、上传音乐</td></tr>
+      <tr><td><b>剪辑</b></td><td>创作</td><td>有镜头</td><td>四轨时间线（画面 / 配音 / 字幕 / 音乐）、片段顺序调整、批注、成片过期提示、合成与下载</td></tr>
+      <tr><td><b>审片与导出</b></td><td>创作</td><td>有成像</td><td>成片播放、四项审片清单、导出规格、导出记录与下载、退回重拍</td></tr>
+      <tr><td><b>任务</b></td><td>管理</td><td>—</td><td>进行中的生成（实时）、状态筛选（全部 / 排队 / 生成中 / 已完成 / 待复核 / 失败 / 已取消）、取消 / 重试 / 释放、查看镜头</td></tr>
+      <tr><td><b>积分与账单</b></td><td>管理</td><td>—</td><td>四块统计（可用 / 冻结 / 今日已用 / 项目预算）、充值单、充值记录、消费记录（含待复核自助收口）、积分流水、使用上限、价格表</td></tr>
+      <tr><td><b>账户</b></td><td>管理</td><td>—</td><td>登录 / 注册、当前账号与身份、修改密码、退出登录</td></tr>
+      <tr><td><b>模型设置</b></td><td>管理</td><td>—</td><td>三类能力状态、对外地址（视频前提，管理员可改）、Liblib 密钥、文本模型（可选）、配音服务（可选）、检测连接、清除密钥</td></tr>
+      <tr><td><b>系统管理</b></td><td>管理</td><td>管理员</td><td>待复核处理、计价（关键帧 / 视频 / QPS / 并发）、账本概览、对账报表与 CSV、素材存储与清理、AI 标识（只读）、导入 / 导出 / 重置</td></tr>
+      <tr><td><b>创作画布</b></td><td>隐藏</td><td>—</td><td>未在导航展示，页面只显示「敬请期待」（后置模块）</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <div class="note">
+    <strong>管理员</strong>由部署方配置（本机演示时本机账号就是管理员）。除「系统管理」外，其余页面所有账号都能用；跨账号数据完全隔离。
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="pages">
+  <h2><span class="n">04</span>页面手册</h2>
+  <p class="lead">逐页说明「能做什么 / 关键规则 / 常见卡点」。按钮名与界面一致。</p>
+
+  <h3 id="p-overview">4.1 项目总览 · 我的项目 · 项目设定</h3>
+  <div class="cards">
+    <div class="pg"><h4>项目总览</h4><div class="role">进入系统的第一页</div>
+      <p>主卡显示季集、画风比例、已完成步骤、分镜数、总时长、成片数；右侧「继续创作」直达第一个未完成步骤。下方六张流程卡可点击跳转。点过「合成成片」之后，这里会出现成片播放器（成片地址来自最近一次合成，不是「镜头都生成了视频」自动出现）。</p></div>
+    <div class="pg"><h4>我的项目</h4><div class="role">多项目管理</div>
+      <p>每个项目一张卡：封面取第一个有图的镜头；显示「已锁定 / 总镜头」「任务数」。<b>复制</b>会重生成所有子对象 id，副本与原件完全独立。</p></div>
+    <div class="pg"><h4>项目设定</h4><div class="role">画风与交付格式</div>
+      <p>改画风或比例会把「已锁定」的镜头标成「待更新」（提示画面可能与新设定不一致）；只改字幕 / 分辨率不会。分辨率<b>只缩不放</b>，选 1080p 不会把小素材放大。</p></div>
+  </div>
+  <div class="note w">
+    <strong>删除项目会被拦住</strong>：项目里还有「上游可能正在执行」的工作（生成中的镜头、待复核的凭据、等待复核的任务）时，删除会返回 409 并提示先去任务页处理。这是刻意的——删掉之后产物没有落点，钱却已经在上游花掉了。排队中（还没出网）的任务不拦，删项目会自动退还它们的预占。
+  </div>
+
+  <h3 id="p-script">4.2 剧本</h3>
+  <div class="tw">
+  <table>
+    <thead><tr><th style="width:22%">能力</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>三层结构</td><td>故事梗概（logline）/ 分集大纲（outline）/ 剧本正文（body）。正文里用「【场景 1 · 时间 · 地点】」标记场景边界，剧本文本里的「角色：台词」会被识别为对白。</td></tr>
+      <tr><td>三种起稿</td><td>一句话生成剧本、小说改编、导入剧本。都走「AI 创作」卡片里的「开始」按钮。<b>不填文本模型时使用内置规则模板</b>，产出结构正确但没有文采。</td></tr>
+      <tr><td>剧本诊断</td><td>检查场景标记、对白数量、梗概长度；结果只做结构检查，不是审美判断。结论会保留在页面上，不被后续生成动作覆盖。</td></tr>
+      <tr><td>版本记录</td><td>「存为新版本」保存一份快照；「定稿」把某个版本设为当前定稿；「恢复」回滚到该版本；「对比版本」给逐行差异。</td></tr>
+      <tr><td>定稿后的改动</td><td>定稿后又改了正文，页面会出现横幅「已锁定的分镜可能需要更新」，可用「标记受影响镜头」把锁定镜头标成待更新。</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p><b>常见卡点</b>：没定稿就去拆分镜 → 分镜能用，但改剧本时不会提示影响；正文没有「【场景 …】」标记 → 诊断会提醒无法按场景拆分。</p>
+
+  <h3 id="p-assets">4.3 角色与场景</h3>
+  <div class="tw">
+  <table>
+    <thead><tr><th style="width:22%">能力</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>三类资产</td><td>角色（characters）/ 场景（scenes）/ 道具（props）各一个页签，页签上带数量。</td></tr>
+      <tr><td>从剧本提取</td><td>按剧本文本抽实体（扣 2 积分），已存在的同名资产不会重复添加。</td></tr>
+      <tr><td>生成形象</td><td>每张形象图扣 30 积分；已有一张时按钮变成「重新生成」。</td></tr>
+      <tr><td>锁定锚点</td><td>锁定前必须填提示词，否则报「请先填写提示词再锁定锚点」。锁定后该资产会被当作后续镜头生成的视觉锚点。</td></tr>
+      <tr><td>引用计数</td><td>卡片上显示「N 个镜头引用」。被引用时删除会返回 409，提示先移除引用。</td></tr>
+      <tr><td>上传参考图</td><td>图片 ≤ 8MB，最多 24 张，服务端按文件魔数校验（不信后缀）。</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3 id="p-storyboard">4.4 分镜</h3>
+  <p>镜头表一行一镜，列：序号、时长、景别、画面、台词、运镜、角色/场景引用、状态、操作。下方是选中镜头的详情与画面预览。</p>
+  <div class="tw">
+  <table>
+    <thead><tr><th style="width:20%">按钮</th><th>作用</th></tr></thead>
+    <tbody>
+      <tr><td>按剧本更新</td><td>把「已锁定」的镜头标成「待更新」（不重新生成，只标记）。</td></tr>
+      <tr><td>AI 重新分镜</td><td>整批替换<b>未锁定</b>的镜头（扣 2 积分）。如果被替换的镜头已有生成画面，会先确认；在途生成中的镜头会直接拒绝。</td></tr>
+      <tr><td>新增镜头 / 在前面插入</td><td>插入新镜头，可填写时长、景别、运镜、引用（形如 <code>@角色:林砚</code>）、画面描述、提示词、台词。</td></tr>
+      <tr><td>上移 / 下移（↑ ↓）</td><td>调整镜头顺序，时间线顺序同步。</td></tr>
+      <tr><td>锁定 / 解锁</td><td>只有锁定（或待更新）的镜头可以提交关键帧。</td></tr>
+      <tr><td>生成画面</td><td>跳到「画面生成」页并选中该镜头。</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p><b>连续性告警</b>：连续 3 个镜头同景别时会标出来（黄色横幅），只是提醒，不阻止操作。</p>
+  <p><b>常见卡点</b>：「生成全部关键帧」说没有可生成的镜头 → 镜头没锁定；「AI 重新分镜」被拒 → 有镜头正在生成，先在任务页处理。</p>
+
+  <h3 id="p-generate">4.5 画面生成</h3>
+  <div class="tw">
+  <table>
+    <thead><tr><th style="width:22%">按钮</th><th>价格</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>生成全部关键帧</td><td>30 / 镜</td><td>对全部「可生成镜头」提交，按张计费。候选张数下拉只在<b>示例通道</b>出现（1–4 张）；真实通道不显示该下拉，因为上游多张的返回格式未实测——后端也会 409 拒绝，宁可暂不提供，也不收钱少给。</td></tr>
+      <tr><td>生成全部视频</td><td>300 / 镜</td><td>要求镜头已有关键帧；批量提交后用一条预占覆盖整批，逐镜出网、逐镜结算。</td></tr>
+      <tr><td>生成视频 / 重新生成视频</td><td>300</td><td>单镜图生视频。首帧取该镜头的关键帧或引用角色的锚点图。</td></tr>
+      <tr><td>重绘关键帧</td><td>30</td><td>对已结算的关键帧任务重抽（新任务、新预占，旧产物进历史）。</td></tr>
+      <tr><td>候选挑图</td><td>免费</td><td>候选多于一张时，点任意一张即选定为本镜关键帧；选定后仍可改。</td></tr>
+      <tr><td>「用这张」</td><td>免费</td><td>历史产物带回退：每镜保留最近若干版，可一键切回旧的关键帧或视频。</td></tr>
+      <tr><td>重试 / 释放</td><td>免费</td><td>失败的任务可重试（重新预占）；「待复核」的任务由<b>你自己</b>填原因释放，冻结额退回。</td></tr>
+      <tr><td>合成成片</td><td>免费</td><td>本机 FFmpeg 合成，产出 MP4；合成后又改动内容会标「成片已过期」。</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <div class="note">
+    <strong>「正在生成」是可信的</strong>：页面上的生成中状态来自服务端落库的凭据（不是浏览器的内存标记），所以刷新、换标签页、甚至重启浏览器都能看到。同一个镜头重复点也提交不上去——服务端会挡（409）。
+  </div>
+
+  <h3 id="p-audio">4.6 配音与字幕</h3>
+  <ul>
+    <li><b>角色音色</b>：每个角色一行，可「试听」（扣 3 积分）、删除。多个音色用逗号分隔，按角色自动分配。</li>
+    <li><b>字幕与逐句配音</b>：每句字幕一行（时间 / 文本 / 配音 / 校对）。点「配音」按<b>该句字幕的时间轴</b>生成音频；点「校对」标记已检查。</li>
+    <li><b>逐句对齐规则</b>：配音比字幕时段长 → 裁到该时段，不侵占下一句；比时段短 → 用静音补齐，不拉伸不变调；没有配音的字幕保持静音，不阻断合成。</li>
+    <li><b>背景音乐</b>：录入 BGM 名称、人声与音乐音量百分比，点「保存」；上传音乐 ≤ 20MB、最多 5 个。<b>环境音输入已移除</b>——它只落库、不参与合成，留着会让人以为能调。</li>
+  </ul>
+
+  <h3 id="p-timeline">4.7 剪辑 · 审片与导出</h3>
+  <div class="cards">
+    <div class="pg"><h4>剪辑</h4><div class="role">四轨时间线</div>
+      <p>画面 / 配音 / 字幕 / 音乐四条轨道，未生成的片段显示为虚线。片段顺序可上移下移（时间线顺序 = 镜头顺序）。可添加批注。合成后改动内容会提示「成片已过期」。</p></div>
+    <div class="pg"><h4>审片与导出</h4><div class="role">交付前最后一步</div>
+      <p>四项审片清单（画面完整 / 角色一致 / 音画同步 / 内容合规）需全部勾选才能导出。导出记录显示时间、名称、规格、镜头数、时长、AI 标识，可逐条下载。</p></div>
+  </div>
+  <div class="note w">
+    <strong>导出会被拦的三种情况</strong>：成片不存在（先合成）、成片已过期（重新合成）、审片清单未勾满（勾完再导）。有镜头没视频时会先提示「成片不完整」。
+  </div>
+
+  <h3 id="p-tasks">4.8 任务</h3>
+  <p>「任务」页是所有生成动作的控制台。顶部「进行中的生成」实时列出未收口的凭据与待复核项；下方按状态筛选任务列表。</p>
+  <div class="tw">
+  <table>
+    <thead><tr><th style="width:16%">状态</th><th>含义</th><th style="width:30%">可做的操作</th></tr></thead>
+    <tbody>
+      <tr><td><span class="badge">排队中</span></td><td>已预占，还没提交给上游</td><td>取消（全额退预占）</td></tr>
+      <tr><td><span class="badge">生成中</span></td><td>已提交给上游，等结果</td><td>等待（不能取消，避免上游白跑）</td></tr>
+      <tr><td><span class="badge g">已完成</span></td><td>已出产物并按实结算</td><td>重绘 / 挑候选（在画面生成页）</td></tr>
+      <tr><td><span class="badge w">待复核</span></td><td>上游结果未知（超时 / 断连 / 5xx）</td><td><b>释放</b>：确认上游没执行 → 冻结额退回，须填原因</td></tr>
+      <tr><td><span class="badge r">失败</span></td><td>上游明确拒绝，已自动退预占</td><td>重试同一任务（重新预占）</td></tr>
+      <tr><td><span class="badge">已取消</span></td><td>本人取消或切换模式遗留，已退预占</td><td>——</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3 id="p-credits">4.9 积分与账单</h3>
+  <ul>
+    <li><b>四块统计</b>：可用积分（受使用上限约束时显示「可用」）、冻结中、今日已用 / 每日上限、当前项目预算。</li>
+    <li><b>充值</b>：本地体验渠道，创建充值单 → 去支付 → 积分到账，<b>不产生真实付款</b>。订单状态：待提交 / 待支付 / 支付确认中 / 已到账 / 已取消。</li>
+    <li><b>消费记录</b>：最近 30 条，显示冻结额与实扣。待复核的行上直接给两个按钮：<b>「未执行，退回」</b>与<b>「已执行，结算」</b>——由你自己确认上游到底跑没跑。</li>
+    <li><b>积分流水</b>：充值 / 冻结 / 扣费 / 退还 / 待确认，每条带一句人话说明。</li>
+    <li><b>使用上限</b>：可设单次上限与总量上限（积分），为 0 表示暂停所有消耗积分的生成；可随时取消上限或重算已用。</li>
+    <li><b>价格表</b>：关键帧、形象图、视频、剧本、配音、合成的当前生效价（管理员改价后这里实时变化）。</li>
+  </ul>
+
+  <h3 id="p-account">4.10 账户 · 模型设置 · 系统管理</h3>
+  <div class="cards">
+    <div class="pg"><h4>账户</h4><div class="role">身份</div>
+      <p>注册（账号 3–64 位字母数字或 _ . -，密码 8–128 位）、登录、改密、退出。本机免登录时身份固定为 local。</p></div>
+    <div class="pg"><h4>模型设置</h4><div class="role">三类密钥</div>
+      <p>顶部三张状态卡（图片与视频 / 剧本与分镜 / 配音）显示当前是「Liblib / 文本模型 / 配音服务」还是「示例素材 / 内置规则 / 内置语音」。「检测连接」只调用不收费的只读接口。</p></div>
+    <div class="pg"><h4>系统管理</h4><div class="role">管理员</div>
+      <p>待复核处理、计价、账本概览、对账报表（售价 vs 上游实扣、毛利率、定价建议，可导 CSV）、素材存储与清理、AI 标识（只读）、导入导出与重置。</p></div>
+  </div>
+  <div class="note">
+    <strong>素材清理只删「没有任何项目引用」的文件</strong>：正在用的成片、镜头视频、关键帧候选与产物历史一律保留。删除按钮在「系统管理」页。
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="states">
+  <h2><span class="n">05</span>任务与凭据：状态 × 操作</h2>
+  <p class="lead">系统里有两套并行的状态机。分清它们，几乎所有「卡住了」都能自己解开。</p>
+
+  <h3>5.1 凭据（一次花钱动作 = 一条凭据）</h3>
+  <div class="tw">
+  <table>
+    <thead><tr><th style="width:18%">状态</th><th>含义</th><th style="width:32%">下一步</th></tr></thead>
+    <tbody>
+      <tr><td><code>in_flight</code> 生成中</td><td>冻结额已落库，正在出网</td><td>等它自己回来；超过阈值仍未落地会被后台转成待复核</td></tr>
+      <tr><td><code>settled</code> 已结算</td><td>成功，按售价扣费，多冻结的退回</td><td>无需操作</td></tr>
+      <tr><td><code>pending_review</code> 待复核</td><td>结果未知（超时 / 断连 / 上游 5xx）：上游可能已扣费</td><td>自己确认：「未执行」→ 全额退回；「已执行」→ 按价结算</td></tr>
+      <tr><td><code>released</code> 已释放</td><td>确认未执行，冻结额已退回</td><td>无需操作，可重新提交</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <div class="note w">
+    <strong>为什么「结果未知」不自动退款：</strong>自动退款再让你重试，会让上游跑两遍、扣两次钱。所以先冻着，等确认。这条规则由自动确认（有上游任务编号时）与你的手动确认共同兜底。
+  </div>
+
+  <h3>5.2 任务（关键帧 / 视频的具体产物）</h3>
+  <p>任务比凭据多一层：一次批量提交会产生 N 条任务，它们共用一条预占。任务状态见 <a href="#p-tasks">4.8 任务</a>。</p>
+
+  <h3>5.3 镜头与资产的状态</h3>
+  <div class="tw">
+  <table>
+    <thead><tr><th style="width:16%">状态</th><th>对象</th><th>含义</th></tr></thead>
+    <tbody>
+      <tr><td>草稿 / 待更新</td><td>镜头、资产</td><td>还没锁定；改过画风比例后已锁定的镜头会变「待更新」</td></tr>
+      <tr><td>已锁定</td><td>镜头、资产</td><td>可以提交生成；锁定是「我确认这版」的标记</td></tr>
+      <tr><td>生成中</td><td>镜头、资产</td><td>有在途凭据指向它；此时<b>不能删除</b></td></tr>
+      <tr><td>成片已过期</td><td>项目</td><td>合成后内容又改了，需要重新合成才能导出</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="money">
+  <h2><span class="n">06</span>积分与计费</h2>
+  <p class="lead">所有价格都是<b>本地口径</b>，不是上游账单；管理员可在「系统管理 → 计价」改关键帧与视频单价。</p>
+
+  <div class="tw">
+  <table>
+    <thead><tr><th>动作</th><th class="num">售价（积分）</th><th class="num">单次冻结点</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>关键帧（每镜）</td><td class="num">30</td><td class="num">36</td><td>多候选按张计费</td></tr>
+      <tr><td>角色 / 场景形象图</td><td class="num">30</td><td class="num">36</td><td>与关键帧同价（都是「一张图」）</td></tr>
+      <tr><td>图生视频（每镜）</td><td class="num">300</td><td class="num">360</td><td>上游按条计</td></tr>
+      <tr><td>剧本生成 / 诊断 / 抽取 / 重新分镜</td><td class="num">2</td><td class="num">3</td><td>文本类调用</td></tr>
+      <tr><td>配音（每句 / 每次试听）</td><td class="num">3</td><td class="num">4</td><td>按字幕句生成</td></tr>
+      <tr><td>合成成片 / 保存配音 / 挑候选 / 回退产物</td><td class="num">0</td><td class="num">—</td><td>本机 CPU，不出网、不扣费</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3>计费规则</h3>
+  <ul>
+    <li><b>冻结上限 = 售价 × 1.2</b>（向上取整）。出网前先冻这一笔，成功后按售价结算，差额退回余额。</li>
+    <li><b>新账户初始 980 积分</b>，100 积分 ≈ ¥1（页面按此换算显示）。</li>
+    <li><b>每日上限默认 500 积分</b>，<b>只统计真实上游消费</b>：示例模式（mock）既不占额也不被拦，所以离线演示可以跑完整集。</li>
+    <li><b>自带 Liblib 密钥时不扣平台积分</b>（费用记在你自己的 Liblib 账户上），接口下发的价格直接变成 0。</li>
+    <li><b>资金守恒自检</b>：每次写账本都会校验「初始 + 充值 − 已结算 − 已删除项目成本 = 余额 + 冻结」，不成立就拒绝提交（409），不会把错账写进库。</li>
+  </ul>
+
+  <h3>钱会「悬着」的三种情况，以及怎么解开</h3>
+  <div class="tw">
+  <table>
+    <thead><tr><th style="width:24%">情况</th><th>表现</th><th style="width:34%">怎么解</th></tr></thead>
+    <tbody>
+      <tr><td>生成失败但结果未知</td><td>凭据「待复核」，冻结额未动</td><td>积分页该行点「未执行，退回」或「已执行，结算」；有上游任务编号时会自动确认</td></tr>
+      <tr><td>任务被转 held</td><td>任务页「待复核」</td><td>任务行点「释放」并填原因 → 冻结额退回</td></tr>
+      <tr><td>进程在出网中重启</td><td>启动时自动转「待复核」</td><td>同上，无需手工干预；超过阈值的孤儿凭据也会被后台自动收口</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="models">
+  <h2><span class="n">07</span>模型与密钥</h2>
+  <p class="lead">三档能力各自独立：填了哪个就切哪个，没填的继续用本机示例。密钥按账号保存在服务端，接口只返回打码视图。</p>
+
+  <div class="tw">
+  <table>
+    <thead><tr><th style="width:16%">能力</th><th style="width:22%">不填时的行为</th><th>填了之后</th><th style="width:16%">从哪拿</th></tr></thead>
+    <tbody>
+      <tr><td><b>图片与视频</b><br>（必填才出真实画面）</td><td>本机示例素材（画面内标注「示例，非模型生成」）</td><td>形象图 / 关键帧走文生图，视频走图生视频；费用记在你自己的 Liblib 账户</td><td>Liblib 开放平台 AccessKey / SecretKey</td></tr>
+      <tr><td><b>文本模型</b>（可选）</td><td>内置规则模板（结构正确、无文采）</td><td>剧本生成、诊断、实体抽取、分镜拆分、音色推荐走任意 OpenAI 兼容接口</td><td>如 DeepSeek、通义千问</td></tr>
+      <tr><td><b>配音</b>（可选）</td><td>内置语音提示音</td><td>逐句配音走任意 OpenAI 兼容的语音合成接口（<code>/audio/speech</code>）</td><td>如 SiliconFlow</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3>注意事项</h3>
+  <ul>
+    <li><b>视频生成需要服务器有公网 https 地址</b>：上游要能拉取首帧图片。没有时会有一条横幅，把地址填进「模型设置 → 对外地址」即可（保存后立即生效，不用重启）；本机调试用 <code>cloudflared tunnel --url http://127.0.0.1:8001</code>。</li>
+    <li><b>填了密钥后失败就报错，不会悄悄回退示例</b>：否则你会为假结果付费。只有「没填密钥」才走示例。</li>
+    <li><b>从示例切到真实</b>时，系统会主动把项目里已有的示例画面摘掉，避免混进真实成片。</li>
+    <li><b>「检测连接」不收费</b>：只调用不产生费用的只读接口。</li>
+    <li><b>文本模型需支持 JSON 输出</b>；不同厂商的响应包装形态需在首次接入时核对。</li>
+  </ul>
+</section>
+
+<!-- ============================================================ -->
+<section id="data">
+  <h2><span class="n">08</span>数据、素材与导出</h2>
+  <div class="tw">
+  <table>
+    <thead><tr><th style="width:22%">东西</th><th>位置 / 说明</th></tr></thead>
+    <tbody>
+      <tr><td>业务数据</td><td><code>drama.sqlite</code>（容器里是 <code>/state/drama.sqlite</code>）。项目、剧本版本、资产、镜头、任务、凭据、账本、审计都在里面。</td></tr>
+      <tr><td>素材文件</td><td><code>drama_media/&lt;owner&gt;/</code> 按账号隔离。上游返回的临时链接会被<b>立即转存到本机</b>，页面只引用本机地址。</td></tr>
+      <tr><td>导出 / 导入</td><td>「系统管理 → 数据」可导出整份业务 JSON 与导入。<b>不含</b>密码哈希、会话、密钥与充值订单。</td></tr>
+      <tr><td>重置</td><td>「重置全部数据」清空业务数据并重新开户（余额回到 980）。账户、会话与充值订单是身份/账务凭证，不随重置清空。</td></tr>
+      <tr><td>素材清理</td><td>只删除没有任何项目引用的文件；可设保留天数（部署方配置），但<b>不会到点自动删</b>，执行者始终是人。</td></tr>
+      <tr><td>成片</td><td>MP4，分辨率只缩不放；字幕可选「软字幕轨」或「烧进画面」；AI 标识写在容器元数据里，不烧画面。</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <div class="note d">
+    <strong>一个数据目录只能跑一个服务进程。</strong>单进程是资金模型的前提（锁内读写快照）。第二个进程挂同一个数据卷会互相覆盖数据。
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="bounds">
+  <h2><span class="n">09</span>已知边界</h2>
+  <p class="lead">这些是有意识的取舍，不是遗漏。确认功能时请一并确认这份清单。</p>
+  <div class="tw">
+  <table>
+    <thead><tr><th style="width:26%">边界</th><th>为什么这样是合理的</th></tr></thead>
+    <tbody>
+      <tr><td>图片与视频只接了 Liblib 一家</td><td>Provider 已抽象成接口，示例 / 真实 / 按账号混合三种实现共用一套调用方式；没有真实需求前不接第二家。</td></tr>
+      <tr><td>单进程、SQLite、不能横向扩展</td><td>没有真实并发负载；单进程让「锁内读写快照」天然成立，部署只需一个容器。</td></tr>
+      <tr><td>仓库里的测试不含真实付费调用</td><td>上游全部由本地模拟服务覆盖；真实接口按官方文档实现，首次接入需用自己的密钥实测一次。</td></tr>
+      <tr><td>图片与视频<b>不做内容审核</b></td><td>本地只能做文本关键词检查；画面审核必须接专门的云端服务，留了口子但不假装能审。</td></tr>
+      <tr><td>AI 生成标识只写进视频元数据</td><td>烧进画面不可撤回，需按发布平台规定决定位置与样式，默认关闭。</td></tr>
+      <tr><td>充值是离线模拟流程</td><td>演示与开源场景不接真实支付；订单、签名回调与入账流程已实现并有测试。</td></tr>
+      <tr><td>真实模式下关键帧不支持一次多张候选</td><td>上游一次多张的返回格式还没实测，可能按多张收费却只拿回一张。宁可暂不提供，也不收钱少交付。</td></tr>
+      <tr><td>环境音输入已从界面移除</td><td>它只落库、不参与合成，留着只会让人以为能调。旧存档的字段仍兼容，合成链不看它。</td></tr>
+      <tr><td>多集 / 整季管理未做</td><td>项目里只有「季 / 集」字段，没有整季的批量视图；单人创作一集一集做即可。</td></tr>
+      <tr><td>「创作画布」页未实现</td><td>导航里已隐藏，只在直接访问时显示「敬请期待」。</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="trouble">
+  <h2><span class="n">10</span>排障速查</h2>
+  <p class="lead">页面上的错误提示都以这里的原则为准：说清「发生了什么」与「下一步去哪」。</p>
+  <div class="tw">
+  <table>
+    <thead><tr><th style="width:30%">提示</th><th>原因</th><th style="width:32%">怎么办</th></tr></thead>
+    <tbody>
+      <tr><td>没有可生成的镜头，请先锁定分镜</td><td>镜头都是草稿状态</td><td>分镜页逐条「锁定」</td></tr>
+      <tr><td>正在生成中，请勿重复提交</td><td>同一对象已有在途凭据</td><td>等它回来；不需要多点，刷新也能看到进度</td></tr>
+      <tr><td>这个对象还在生成中，暂时不能删除</td><td>上游可能已拿到请求</td><td>等生成结束，或先在任务页取消 / 释放</td></tr>
+      <tr><td>该项目有未收口的工作</td><td>项目里还有在途或待复核的凭据 / 任务</td><td>任务页处理完再删</td></tr>
+      <tr><td>积分不足 / 已超出项目预算 / 达到今日上限</td><td>三道闸门之一没过</td><td>充值、在项目设定调预算、或明天再试；上限只统计真实消费</td></tr>
+      <tr><td>上一次生成结果待确认</td><td>同项目同动作有 pending_review 凭据</td><td>积分页确认那条凭据后再提交</td></tr>
+      <tr><td>生成结果暂未确认，积分已冻结</td><td>上游超时 / 断连</td><td>等自动确认，或自己确认；同动作暂时不能重复提交</td></tr>
+      <tr><td>成片已过期 / 成片不完整</td><td>合成后改了内容 / 有镜头没视频</td><td>重新合成 / 先生成缺失镜头的视频</td></tr>
+      <tr><td>请先完成全部审片项</td><td>四项清单没勾满</td><td>审片页逐项勾选</td></tr>
+      <tr><td>未配置配音服务</td><td>没有 TTS 密钥</td><td>成片只包含字幕与背景音乐；需要人声就配一个兼容接口</td></tr>
+      <tr><td>本机缺少合成工具</td><td>没有 FFmpeg / 中文字体</td><td>装 FFmpeg 8.x 与中文字体，或直接用 Docker 镜像</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <h3>给部署方的排障入口</h3>
+  <ul>
+    <li><code>GET /health/live</code>：进程活着（不碰数据库）。</li>
+    <li><code>GET /health/ready</code>：数据库<b>可写</b>、结构版本一致；不一致或只读挂载会 503。</li>
+    <li><code>GET /metrics</code>：凭据各状态数量、冻结积分、最老待复核时长、任务与错误码分布。</li>
+    <li>日志：一行一个 JSON，带 <code>request_id</code> / <code>owner</code> / <code>action</code> / <code>outcome</code> / <code>duration_ms</code>；同一次请求的动作日志与访问日志共用同一个 request_id。</li>
+    <li><code>GET /docs</code>：FastAPI 自动文档（统一 action 端点）。</li>
+  </ul>
+</section>
+
+<!-- ============================================================ -->
+<section id="awk">
+  <h2><span class="n">11</span>附录 A：在线动作清单</h2>
+  <p class="lead">界面上每个会改数据的按钮，最终都对应一个在线动作（前端共声明 60 个）。下表按使用场景分组，可直接核对「按钮 → 动作 → 是否扣费」。</p>
+
+  <details open>
+    <summary>项目与设定（7）</summary>
+    <div class="tw"><table>
+      <thead><tr><th style="width:30%">动作</th><th>含义</th><th style="width:14%">费用</th></tr></thead>
+      <tbody>
+        <tr><td><code>createProject</code></td><td>新建项目</td><td>免费</td></tr>
+        <tr><td><code>copyProject</code></td><td>复制项目（重生成所有子对象 id）</td><td>免费</td></tr>
+        <tr><td><code>archiveProject</code> / <code>unarchiveProject</code></td><td>归档 / 恢复（至少保留一个未归档项目）</td><td>免费</td></tr>
+        <tr><td><code>deleteProject</code></td><td>删除项目（有在途工作时 409）</td><td>免费</td></tr>
+        <tr><td><code>saveSettings</code> / <code>restoreDefaults</code></td><td>保存 / 恢复项目设定</td><td>免费</td></tr>
+      </tbody>
+    </table></div>
+  </details>
+
+  <details>
+    <summary>剧本（10）</summary>
+    <div class="tw"><table>
+      <thead><tr><th style="width:30%">动作</th><th>含义</th><th style="width:14%">费用</th></tr></thead>
+      <tbody>
+        <tr><td><code>saveScript</code></td><td>保存正文（三层）</td><td>免费</td></tr>
+        <tr><td><code>newScriptVersion</code></td><td>存为新版本</td><td>免费</td></tr>
+        <tr><td><code>freezeScript</code></td><td>定稿</td><td>免费</td></tr>
+        <tr><td><code>rollbackScript</code></td><td>恢复到某版本</td><td>免费</td></tr>
+        <tr><td><code>diffScriptVersions</code></td><td>逐行版本对比</td><td>免费</td></tr>
+        <tr><td><code>markDirtyByScript</code></td><td>标记受影响镜头</td><td>免费</td></tr>
+        <tr><td><code>resplitShots</code></td><td>按剧本更新分镜状态</td><td>免费</td></tr>
+        <tr><td><code>script-doctor</code></td><td>剧本诊断</td><td>2</td></tr>
+        <tr><td><code>creative-start</code></td><td>一句话生成 / 小说改编 / 导入起稿</td><td>2</td></tr>
+        <tr><td><code>extract-assets</code></td><td>从剧本提取角色场景道具</td><td>2</td></tr>
+      </tbody>
+    </table></div>
+  </details>
+
+  <details>
+    <summary>角色与场景（5）</summary>
+    <div class="tw"><table>
+      <thead><tr><th style="width:30%">动作</th><th>含义</th><th style="width:14%">费用</th></tr></thead>
+      <tbody>
+        <tr><td><code>addAsset</code> / <code>updateAsset</code> / <code>deleteAsset</code></td><td>新增 / 编辑 / 删除资产（被引用时 409）</td><td>免费</td></tr>
+        <tr><td><code>toggleAssetLock</code></td><td>锁定锚点（需先填提示词）</td><td>免费</td></tr>
+        <tr><td><code>generateAssetCandidates</code></td><td>生成形象图</td><td>30</td></tr>
+      </tbody>
+    </table></div>
+  </details>
+
+  <details>
+    <summary>分镜（7）</summary>
+    <div class="tw"><table>
+      <thead><tr><th style="width:30%">动作</th><th>含义</th><th style="width:14%">费用</th></tr></thead>
+      <tbody>
+        <tr><td><code>addShot</code> / <code>insertShotBefore</code></td><td>新增 / 在指定镜头前插入</td><td>免费</td></tr>
+        <tr><td><code>updateShot</code> / <code>deleteShot</code></td><td>编辑 / 删除（有在途工作时 409）</td><td>免费</td></tr>
+        <tr><td><code>moveShot</code> / <code>toggleShotLock</code></td><td>上移下移 / 锁定解锁</td><td>免费</td></tr>
+        <tr><td><code>resplit-shots-v2</code></td><td>AI 重新分镜（替换未锁定镜头）</td><td>2</td></tr>
+      </tbody>
+    </table></div>
+  </details>
+
+  <details>
+    <summary>画面生成与任务（11）</summary>
+    <div class="tw"><table>
+      <thead><tr><th style="width:30%">动作</th><th>含义</th><th style="width:14%">费用</th></tr></thead>
+      <tbody>
+        <tr><td><code>submitTasks</code></td><td>批量关键帧（1–4 张候选）</td><td>30 / 张</td></tr>
+        <tr><td><code>submitVideoTasks</code></td><td>批量图生视频</td><td>300 / 条</td></tr>
+        <tr><td><code>image-to-video</code></td><td>单镜图生视频</td><td>300</td></tr>
+        <tr><td><code>tick</code></td><td>推进任务状态机（服务端后台也会自动调）</td><td>免费</td></tr>
+        <tr><td><code>cancelTask</code></td><td>取消排队中的任务（退预占）</td><td>免费</td></tr>
+        <tr><td><code>retryTask</code></td><td>重试失败任务（重新预占）</td><td>按重试类型</td></tr>
+        <tr><td><code>rerollTask</code></td><td>重抽关键帧</td><td>30</td></tr>
+        <tr><td><code>pickFrame</code></td><td>选定候选</td><td>免费</td></tr>
+        <tr><td><code>restoreShotMedia</code></td><td>回退到历史产物</td><td>免费</td></tr>
+        <tr><td><code>releaseHeld</code></td><td>释放待复核任务（须填原因）</td><td>免费（退冻结）</td></tr>
+        <tr><td><code>injectFault</code></td><td>演示用：把自己一个在途任务打成 held / failed</td><td>免费</td></tr>
+        <tr><td><code>reconcileMode</code> / <code>dropSampleMedia</code></td><td>切换 Provider 时收口遗留任务 / 摘掉示例素材 —— <b>服务端内部动作</b>，不计入上表的 60 个</td><td>免费</td></tr>
+      </tbody>
+    </table></div>
+  </details>
+
+  <details>
+    <summary>配音与字幕（9）</summary>
+    <div class="tw"><table>
+      <thead><tr><th style="width:30%">动作</th><th>含义</th><th style="width:14%">费用</th></tr></thead>
+      <tbody>
+        <tr><td><code>tts-preview</code></td><td>试听 / 逐句配音</td><td>3</td></tr>
+        <tr><td><code>change-voice</code></td><td>换音色（文本模型推荐）——<b>界面已移除</b>，后端分支保留</td><td>2</td></tr>
+        <tr><td><code>mark-audio-done</code></td><td>保存配音（返回本项目实际留存的音频数）</td><td>0</td></tr>
+        <tr><td><code>addVoice</code> / <code>deleteVoice</code></td><td>新增 / 删除角色音色</td><td>免费</td></tr>
+        <tr><td><code>addSubtitle</code> / <code>toggleSubtitle</code> / <code>deleteSubtitle</code></td><td>字幕增删与校对标记</td><td>免费</td></tr>
+        <tr><td><code>saveBgm</code></td><td>保存 BGM 名称与人声 / 音乐音量</td><td>免费</td></tr>
+      </tbody>
+    </table></div>
+  </details>
+
+  <details>
+    <summary>剪辑与交付（6）</summary>
+    <div class="tw"><table>
+      <thead><tr><th style="width:30%">动作</th><th>含义</th><th style="width:14%">费用</th></tr></thead>
+      <tbody>
+        <tr><td><code>moveClip</code></td><td>调整片段顺序</td><td>免费</td></tr>
+        <tr><td><code>addNote</code></td><td>添加批注</td><td>免费</td></tr>
+        <tr><td><code>toggleQA</code></td><td>勾选审片项</td><td>免费</td></tr>
+        <tr><td><code>preview-film</code></td><td>合成成片</td><td>0</td></tr>
+        <tr><td><code>exportFilm</code> / <code>returnForReshoot</code></td><td>导出成片 / 退回重拍</td><td>0</td></tr>
+      </tbody>
+    </table></div>
+  </details>
+
+  <details>
+    <summary>账务与管理（5）</summary>
+    <div class="tw"><table>
+      <thead><tr><th style="width:30%">动作</th><th>含义</th><th style="width:14%">权限</th></tr></thead>
+      <tbody>
+        <tr><td><code>saveCreditLimits</code></td><td>保存自设使用上限</td><td>本人</td></tr>
+        <tr><td><code>resolveCharge</code></td><td>确认待复核凭据：结算 / 退回</td><td>本人（凭据主人）</td></tr>
+        <tr><td><code>adminCredit</code></td><td>给账户加积分（充值 / 补偿）</td><td>管理员</td></tr>
+        <tr><td><code>savePricing</code></td><td>改关键帧 / 视频单价、QPS、并发</td><td>管理员</td></tr>
+        <tr><td><code>purgeMedia</code></td><td>按策略清理无引用素材</td><td>管理员</td></tr>
+      </tbody>
+    </table></div>
+  </details>
+  <p class="lead" style="margin-top:14px">合计 60 个：项目与设定 7 + 剧本 10 + 角色与场景 5 + 分镜 7 + 画面生成与任务 11 + 配音与字幕 9 + 剪辑与交付 6 + 账务与管理 5。动作名不是给用户看的：界面上一律显示中文，账单流水里也会被自动替换成中文说法。</p>
+</section>
+
+<!-- ============================================================ -->
+<section id="envb">
+  <h2><span class="n">12</span>附录 B：环境变量</h2>
+  <p class="lead">全部可选，前缀 <code>COMIC_</code>。完整清单见仓库里的 <code>.env.example</code>。</p>
+  <div class="tw">
+  <table>
+    <thead><tr><th style="width:34%">变量</th><th>作用</th></tr></thead>
+    <tbody>
+      <tr><td><code>COMIC_PORT</code></td><td>监听端口，默认 8001</td></tr>
+      <tr><td><code>COMIC_DATA_DIR</code></td><td>数据目录，默认 <code>.runtime</code>（放 SQLite 与素材）</td></tr>
+      <tr><td><code>COMIC_REQUIRE_LOGIN=true</code></td><td>每个访客必须登录自己的账号；经反向代理部署时<b>必须打开</b></td></tr>
+      <tr><td><code>COMIC_ALLOWED_HOSTS</code></td><td>允许访问的域名（JSON 数组），默认只允许本机</td></tr>
+      <tr><td><code>COMIC_DRAMA_PUBLIC_BASE_URL</code></td><td>公网 https 地址；视频生成要用它让上游拉取首帧图。<b>也可以在「模型设置 → 对外地址」里填</b>，保存后立即生效；环境变量优先，此时页面只读</td></tr>
+      <tr><td><code>COMIC_CREDIT_ADMINS</code></td><td>管理员账号列表（JSON 数组）</td></tr>
+      <tr><td><code>COMIC_DRAMA_DAILY_CAP</code></td><td>每账号每日积分消耗上限，默认 500，0 为不限</td></tr>
+      <tr><td><code>COMIC_DRAMA_MEDIA_QUOTA_MB</code></td><td>每账号素材空间上限，0 为不限</td></tr>
+      <tr><td><code>COMIC_DRAMA_MEDIA_RETENTION_DAYS</code></td><td>素材保留天数，0 为永久；清理仍需人工触发</td></tr>
+      <tr><td><code>COMIC_DRAMA_IN_FLIGHT_SECONDS</code></td><td>「出网中」凭据存活上限，超过转待复核；实际取它与 2×媒体超时的较大值</td></tr>
+      <tr><td><code>COMIC_JSON_LOGS</code></td><td>结构化日志开关，默认开；设 false 退回文本日志</td></tr>
+      <tr><td><code>COMIC_DRAMA_AI_LABEL</code> / <code>_DISCLOSURE</code></td><td>AI 生成标识文案与披露文案（写入容器元数据）</td></tr>
+      <tr><td><code>COMIC_DRAMA_AUDIT_BLOCKLIST</code></td><td>内容审核追加敏感词（逗号分隔）</td></tr>
+      <tr><td><code>COMIC_DRAMA_PROVIDER=remote</code></td><td>部署方统一密钥模式；未填密钥的账号也走这组凭据</td></tr>
+      <tr><td><code>LIBTV_ACCESS_KEY</code> / <code>LIBTV_SECRET_KEY</code></td><td>部署方的 Liblib 密钥（仅 remote 模式读取）</td></tr>
+      <tr><td><code>COMIC_DRAMA_LLM_BASE_URL</code> / <code>_MODEL</code></td><td>部署方的文本模型地址与模型名</td></tr>
+      <tr><td><code>COMIC_DRAMA_T2I_CHANNEL</code> / <code>_I2V_CHANNEL</code></td><td><code>official</code>（官方接口）或 <code>workflow</code>（ComfyUI 工作流）</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>字幕模式与成片分辨率上限是<b>项目级</b>设定（项目设定页），不是部署级变量。</p>
+</section>
+
+<!-- ============================================================ -->
+<section id="gloss">
+  <h2><span class="n">13</span>附录 C：术语表</h2>
+  <div class="tw">
+  <table>
+    <thead><tr><th style="width:22%">术语</th><th>含义</th></tr></thead>
+    <tbody>
+      <tr><td>预占 / 冻结</td><td>出网前先把「售价 × 1.2」积分从余额移到冻结。成功后按售价结算，差额退回；失败全额退回。</td></tr>
+      <tr><td>凭据（charge）</td><td>一次花钱动作的账务记录，带状态、冻结额、上游任务编号与上游真实扣费（未知时为空）。</td></tr>
+      <tr><td>待复核</td><td>上游结果未知：可能已经执行并扣了费。既不自动退款，也不自动结算，等人确认。</td></tr>
+      <tr><td>held</td><td>任务级的「待复核」：上游可能已执行，禁止自动重提，由本人带原因释放。</td></tr>
+      <tr><td>锚点</td><td>角色 / 场景 / 道具的形象图。锁定后作为后续镜头生成的视觉参考，用来保持一致性。</td></tr>
+      <tr><td>关键帧</td><td>一个镜头的静态画面（文生图产出）。图生视频以它为（参考）首帧。</td></tr>
+      <tr><td>候选</td><td>一次关键帧生成可以出 1–4 张图，挑中一张写回镜头，其余进历史。</td></tr>
+      <tr><td>产物历史</td><td>每个镜头保留最近若干版关键帧 / 视频，可一键回退到旧版本。</td></tr>
+      <tr><td>成片过期</td><td>合成之后又改了分镜、时间线、视频轨或音轨，成片不再对应当前内容，需重新合成。</td></tr>
+      <tr><td>示例素材</td><td>不填密钥时由本机 FFmpeg 生成的确定性占位素材，画面内标注「示例，非模型生成」。</td></tr>
+      <tr><td>BYOK</td><td>Bring Your Own Key：你自己填 Liblib 密钥时，费用记在你自己的账户，平台不扣积分。</td></tr>
+      <tr><td>在线动作</td><td>前端声明的 60 个业务动作，统一发到一个端点执行；纯 UI 状态（切页、切页签）留在本地。</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<footer>
+  AI 漫剧工作台 · 操作手册（v0.1.0）　|　功能与按钮以 <code>comicdrama/web/js/pages.js</code> 与 <code>comicdrama/service.py</code> 为准　|　价格与上限以「积分与账单」页显示的生效值为准
+</footer>
+
+</main>
+</div>
+</body>
+</html>

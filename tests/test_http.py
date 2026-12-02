@@ -144,14 +144,14 @@ def test_remote_actions_match_server_branches():
     branches: set[str] = set(re.findall(r'name\s*==\s*"([^"]+)"', service))
     for group in re.findall(r"name\s+in\s+\(([^)]*)\)", service):
         branches.update(re.findall(r'"([^"]+)"', group))
-    assert len(remote) == 60
+    assert len(remote) == 62
     assert remote <= branches, f"服务端缺分支：{sorted(remote - branches)}"
 
 
 # ---------------------------------------------------------------- 完整业务链路
 @pytest.mark.needs_ffmpeg
 async def test_all_actions_reachable_in_one_pipeline(client):
-    """按真实用户顺序走一条流水线，让 60 个动作在满足前置条件时全部返回 200。
+    """按真实用户顺序走一条流水线，让 62 个动作在满足前置条件时全部返回 200。
 
     例外：`resolveCharge` 需要一条「上游结果未知」的待复核凭据，mock Provider 造不出来，
     由 test_residuals.py 用会超时的桩 Provider 单独覆盖（见该文件）。
@@ -284,8 +284,20 @@ async def test_all_actions_reachable_in_one_pipeline(client):
     # 产物回退：视频结算后镜头必然留有产物历史，用最新一条恢复一次。
     # 这是「历史可回退」的端到端证据——以前视频产物只有原地覆盖，没有历史。
     history = next(s for s in project(state)["shots"] if s["id"] == shot_id)["mediaHistory"]
-    assert history and history[0]["kind"] == "video"
-    await do("restoreShotMedia", shot_id, history[0]["url"])
+    previous_video = next(h["url"] for h in history if h["kind"] == "video")
+    active = next(s for s in project(state)["shots"] if s["id"] == shot_id)
+    candidate = next(t for t in active["videoTakes"] if t["url"] != active["videoUrl"])
+    await do(
+        "decideVideoTake",
+        shot_id,
+        {
+            "action": "adopt",
+            "url": candidate["url"],
+            "current": active["videoUrl"],
+            "reason": "剪接更自然",
+        },
+    )
+    await do("restoreShotMedia", shot_id, previous_video)
     # 导出记录现在必须指向真实文件：先逐镜产出视频轨，再走一次本机 FFmpeg 合成。
     # 第一次 preview-film 发生在视频轨之前，只会返回「尚无可合成的视频轨」提示。
     await do("preview-film")
@@ -324,6 +336,8 @@ async def test_all_actions_reachable_in_one_pipeline(client):
     assert len(settled["frames"]) == 1
     assert settled["frames"][0].startswith("/api/v1/drama/assets/")
     await do("pickFrame", task_id, 0)
+    frame = next(s["imageUrl"] for s in project(state)["shots"] if s["id"] == shot_id)
+    await do("reviewShotTake", shot_id, {"kind": "image", "version": frame, "decision": "通过"})
     await do("rerollTask", task_id)
     reroll_id = state["tasks"][-1]["id"]
     assert reroll_id != task_id
@@ -680,3 +694,59 @@ async def test_upload_endpoints_isolate_bearer_owners(tmp_path):
         assert (
             await session.delete(f"{BASE}/uploads/{upload['id']}", headers=alice)
         ).status_code == 200
+
+
+async def test_config_exposes_dev_tools_for_the_offline_tutorial(client):
+    """示例模式要把演示工具打开（教程要演示「上游超时 -> 待复核」），
+
+    但真实模式必须默认关闭：把正常任务打进人工复核是危险动作，
+    不该出现在日常界面里。
+    """
+    session, _ = client
+    config = (await session.get(f"{BASE}/config")).json()
+    assert config["dev_tools"] is True, "mock 模式默认开启演示工具"
+
+
+async def test_config_self_check_reports_what_is_missing(client):
+    """首次使用自检：只做本地探测，不发网络请求；缺什么必须一眼看出。"""
+    session, _ = client
+    config = (await session.get(f"{BASE}/config")).json()
+    check = config["self_check"]
+    for key in ("ffmpeg", "ffprobe", "liblib_keys", "llm_keys", "tts_keys", "ready"):
+        assert key in check, f"自检缺少 {key}"
+    assert isinstance(check["ffmpeg"], bool)
+    assert check["provider"] == config["provider"]
+    # 示例模式且没有密钥：ready 必须是 False，否则首屏会假装「可以开跑」。
+    assert check["ready"] is False
+
+
+async def test_tasks_carry_a_numeric_creation_time(client):
+    """前端要算「已等待 X」：`createdAt` 是展示字符串，必须另有数值时间。"""
+    session, _ = client
+    await session.post(f"{BASE}/action", json={"type": "submitTasks", "args": [None, 1]})
+    state = (await session.get(f"{BASE}/state")).json()
+    task = state["tasks"][0]
+    assert isinstance(task["createdSeconds"], float)
+    assert task["createdSeconds"] > 0
+
+
+async def test_moving_a_clip_up_and_down_swaps_the_order(client):
+    """上移（offset=-1）曾经被 `_as_int` 的下限拦成 400：本地乐观移动后又被回滚，
+    用户看到的是「参数不合法」且顺序没变。"""
+    session, _ = client
+    state = (await session.get(f"{BASE}/state")).json()
+    project = next(x for x in state["projects"] if x["id"] == state["activeProjectId"])
+    order = list(project["timeline"]["order"])
+    moving = order[1]
+
+    up = await session.post(f"{BASE}/action", json={"type": "moveClip", "args": [moving, -1]})
+    assert up.status_code == 200, up.text
+    after = (await session.get(f"{BASE}/state")).json()
+    project = next(x for x in after["projects"] if x["id"] == after["activeProjectId"])
+    assert project["timeline"]["order"][:2] == [order[1], order[0]]
+
+    down = await session.post(f"{BASE}/action", json={"type": "moveClip", "args": [moving, 1]})
+    assert down.status_code == 200, down.text
+    back = (await session.get(f"{BASE}/state")).json()
+    project = next(x for x in back["projects"] if x["id"] == back["activeProjectId"])
+    assert project["timeline"]["order"][:2] == [order[0], order[1]]
