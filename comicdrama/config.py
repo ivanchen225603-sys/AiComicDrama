@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _PRINCIPAL = r"[A-Za-z0-9_-]{1,64}"
@@ -50,9 +50,21 @@ class Settings(BaseSettings):
     # ---------- 生成能力 ----------
     # mock = 本机示例素材；remote = 使用部署方在环境变量里配置的全局密钥。
     # 用户在「模型设置」页填写的自有密钥不受这个开关影响。
-    drama_provider: Literal["mock", "remote"] = "mock"
+    drama_provider: Literal["mock", "remote", "selfhosted"] = "mock"
     drama_llm_base_url: str = ""  # 指到 /v1，代码补 /chat/completions
     drama_llm_model: str = ""
+    drama_comfyui_url: str = Field(
+        "", validation_alias=AliasChoices("COMFYUI_BASE_URL", "COMIC_DRAMA_COMFYUI_URL")
+    )
+    drama_shot_seconds: int = Field(3, ge=1, le=30)
+    drama_comfyui_video_profile: Literal["wan22_5b", "wan22_14b_fp8"] = Field(
+        "wan22_5b",
+        validation_alias=AliasChoices("COMFYUI_VIDEO_PROFILE", "COMIC_DRAMA_COMFYUI_VIDEO_PROFILE"),
+    )
+    drama_comfyui_video_timeout: float = Field(600, ge=1, le=3600)
+    drama_comfyui_t2i_workflow: str = ""
+    drama_comfyui_i2i_workflow: str = ""
+    drama_comfyui_i2v_workflow: str = ""
     drama_llm_key_env: str = "DRAMA_LLM_API_KEY"
     drama_llm_timeout: float = Field(60.0, ge=1, le=300)
     drama_tts_url: str = ""
@@ -158,6 +170,15 @@ class Settings(BaseSettings):
             raise ValueError("bearer mode requires credit admins to be bearer principals")
         if not self.libtv_access_key_env or not self.libtv_secret_key_env:
             raise ValueError("Liblib credential environment variable names must not be empty")
+        if self.drama_provider == "selfhosted":
+            if bool(self.drama_llm_base_url) != bool(self.drama_llm_model):
+                raise ValueError("selfhosted LLM requires both base URL and model")
+            if not (self.drama_comfyui_url or self.drama_llm_model):
+                raise ValueError("selfhosted requires an LLM or ComfyUI endpoint")
+            if self.drama_comfyui_url and not self.drama_comfyui_url.startswith(
+                ("https://", "http://")
+            ):
+                raise ValueError("ComfyUI endpoint requires HTTP(S)")
         if self.drama_provider == "remote":
             self._check_remote()
         return self

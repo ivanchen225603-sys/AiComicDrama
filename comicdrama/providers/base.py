@@ -27,6 +27,7 @@ __all__ = [
     "SAMPLE_HINT",
     "SAMPLE_LABEL",
     "DramaProvider",
+    "MediaProvider",
     "result",
 ]
 
@@ -47,7 +48,36 @@ GENERATING_ACTIONS: frozenset[str] = frozenset(
 )
 
 
-class DramaProvider(Protocol):
+class MediaProvider(Protocol):
+    """图片与视频适配器，支持角色参考图与首帧。"""
+
+    def image_to_video(
+        self,
+        shot: dict[str, Any],
+        size: str,
+        *,
+        owner: str,
+        first_frame: bytes | None = None,
+    ) -> dict[str, Any]: ...
+    def asset_candidates(self, asset: dict[str, Any], *, owner: str) -> dict[str, Any]: ...
+    def keyframe(
+        self, shot: dict[str, Any], *, owner: str, first_frame: bytes | None = None
+    ) -> dict[str, Any]:
+        """给一个镜头出关键帧图，返回 payload.image_urls（按顺序）+ payload.image_url。
+
+        真实实现走文生图；离线实现走确定性示例图。两者都必须返回本服务签发的
+        本地素材 URL，由 service 写回镜头。调用被安排在 owner 锁之外（两段式），
+        因此可以出网数分钟而不阻塞同一用户保存剧本。
+
+        多候选：`shot["count"]` 是本次要几张（1..4，由 service 从任务行带下来）。
+        `payload["image_urls"]` 是**本次真正产出的全部候选**，`payload["image_url"]`
+        始终等于第一张——保留它是为了向后兼容（老调用方与老测试只读这一个字段），
+        绝不能因为多了 image_urls 就把 image_url 删掉或置空。
+        """
+        ...
+
+
+class DramaProvider(MediaProvider, Protocol):
     """10 个生成能力的同步契约。
 
     name 用于 /api/v1/drama/config 的 provider 标记与前端事实分级；
@@ -74,30 +104,6 @@ class DramaProvider(Protocol):
         owner: str,
     ) -> dict[str, Any]: ...
     def preview_film(self, project: dict[str, Any], *, owner: str) -> dict[str, Any]: ...
-    def image_to_video(
-        self,
-        shot: dict[str, Any],
-        size: str,
-        *,
-        owner: str,
-        first_frame: bytes | None = None,
-    ) -> dict[str, Any]: ...
-    def asset_candidates(self, asset: dict[str, Any], *, owner: str) -> dict[str, Any]: ...
-    def keyframe(
-        self, shot: dict[str, Any], *, owner: str, first_frame: bytes | None = None
-    ) -> dict[str, Any]:
-        """给一个镜头出关键帧图，返回 payload.image_urls（按顺序）+ payload.image_url。
-
-        真实实现走文生图；离线实现走确定性示例图。两者都必须返回本服务签发的
-        本地素材 URL，由 service 写回镜头。调用被安排在 owner 锁之外（两段式），
-        因此可以出网数分钟而不阻塞同一用户保存剧本。
-
-        多候选：`shot["count"]` 是本次要几张（1..4，由 service 从任务行带下来）。
-        `payload["image_urls"]` 是**本次真正产出的全部候选**，`payload["image_url"]`
-        始终等于第一张——保留它是为了向后兼容（老调用方与老测试只读这一个字段），
-        绝不能因为多了 image_urls 就把 image_url 删掉或置空。
-        """
-        ...
 
 
 def result(

@@ -1,0 +1,129 @@
+{
+  "title": "雾港来信",
+  "source": "out/deepseek-storyboard-30s.json",
+  "revision": "道具与动作连续性修订",
+  "shots": [
+    {
+      "dur": 5,
+      "size": "中景",
+      "desc": "林砚撑黑伞站在雾港码头，抬头看向邮局方向。",
+      "prompt": "雨夜码头，林砚独自撑伞站立，背景是朦胧的邮局轮廓。",
+      "line": "我还是来了。",
+      "move": "微推",
+      "refs": [
+        "@场景:雾港码头",
+        "@角色:林砚",
+        "@道具:黑伞"
+      ],
+      "continuity": "码头。林砚右手持撑开的弯柄黑伞；信在她身边，尚未入画。"
+    },
+    {
+      "dur": 5,
+      "size": "近景",
+      "desc": "林砚低头看着手中的旧信封，雨滴打湿她的伞面。",
+      "prompt": "林砚的特写，旧信封微微潮湿，雨声渐近。",
+      "line": "",
+      "move": "固定",
+      "refs": [
+        "@场景:雾港码头",
+        "@角色:林砚",
+        "@道具:旧信封"
+      ],
+      "continuity": "林砚已取出旧信封，左手托住，三角封口及左侧水渍朝镜头；画面裁至胸前，右手和伞均在画外。镜间省略她收伞。"
+    },
+    {
+      "dur": 5,
+      "size": "背面全身",
+      "desc": "林砚已经转向邮局，左手持信，右手拎收起的伞。固定机位从她身后拍她沿有顶连廊向前走。",
+      "prompt": "Photorealistic film still from BEHIND a woman, straight full-length rear view, in a covered passage on a rainy harbor. On the RIGHT SIDE OF THE IMAGE, a CLOSED black curved-handle umbrella hangs from her RIGHT hand, its point down beside her right boot. On the LEFT SIDE OF THE IMAGE she holds a single pale envelope in her left hand by her left thigh. The middle of the frame is the back of her belted charcoal trench coat; black straight full-length trousers visibly cover BOTH legs from hem to ankle, dark flat ankle boots. Mid-stride facing away, her face invisible. The post office lies straight ahead under cool blue rain. Both feet fully visible and separated on the paving.",
+      "line": "",
+      "move": "固定机位",
+      "refs": [
+        "@场景:雾港码头",
+        "@角色:林砚",
+        "@道具:黑伞",
+        "@道具:旧信封"
+      ],
+      "keyframe_seed": 92775,
+      "video_seed": 9643,
+      "motion_prompt": "A fixed full-length rear view. The woman is already facing away. She takes three measured steps straight away from the camera along the covered walkway. One heel plants on the wet pavement before the other foot leaves it. Seen from behind throughout, the back of her coat moves gently. The closed black umbrella hangs tip-down in her right hand and moves with her stride. Her left hand keeps the small letter close. Fixed architecture, natural pace, no camera orbit.",
+      "continuity": "右手收拢的黑色弯柄伞，伞尖向下；左手仍握信。切入时已面向邮局，省略原先的迎面急转。",
+      "review": "固定后方机位，只拍已经完成转向后的直线步行。检查画面右侧是黑伞，左侧是信，起落脚和脚底接触地面。"
+    },
+    {
+      "dur": 5,
+      "size": "中近景",
+      "desc": "林砚到达街角邮局，抬头望向雨幕中的邮局门廊。",
+      "prompt": "林砚站在邮局门前，雨幕模糊了她的表情。",
+      "line": "",
+      "move": "固定",
+      "refs": [
+        "@场景:街角邮局",
+        "@角色:林砚"
+      ],
+      "continuity": "邮局门口正面胸像。林砚停下抬头；右手垂伞、左手持信的位置均在下画框外。"
+    },
+    {
+      "dur": 5,
+      "size": "双人全景",
+      "desc": "林砚停在门外左侧，周叙从右侧开着的门内向她迈出一步，在柜台另一端站定。",
+      "prompt": "街角旧邮局门廊下，电影全景，摄影机离人物四米远，能看到两人脚底和门槛。女人在画面左前方，深灰风衣，右手垂着收拢的黑伞，左手拿一封旧信，侧背对镜头，等在一张浅木窄柜台边。男人在画面右后方，穿藏青大衣戴金丝眼镜，仍站在敞开的玻璃门内，离女方两步，双手自然在身侧。两人之间可以看到一段空地。门外是蓝灰色细雨。",
+      "line": "你收到信了。",
+      "move": "固定机位",
+      "refs": [
+        "@场景:街角邮局",
+        "@角色:林砚",
+        "@角色:周叙",
+        "@道具:黑伞",
+        "@道具:旧信封"
+      ],
+      "keyframe_seed": 8145,
+      "video_seed": 9645,
+      "visual_refs": [
+        {
+          "shot": 4,
+          "use": "仅参考旧邮局灰蓝玻璃门、雨夜冷光和门楣；重新取全景。"
+        }
+      ],
+      "motion_prompt": "Locked-off wide shot under the post-office awning. The woman at screen left waits still, holding her closed umbrella and letter. The man on the right steps forward out of the open doorway, across the threshold toward her: his leading shoe lands, weight shifts, trailing foot follows, then both feet settle. He stops a short arm's length from her and looks at her. Preserve screen positions and the counter between them. Only the man walks.",
+      "continuity": "林砚在左侧柜台边，右手垂伞，旧信在她手边的台沿；周叙在右侧门内，双手空着。",
+      "review": "起点在门内，终点在门边台前。检查男方步行，女方保持位置，伞尖向下。"
+    },
+    {
+      "dur": 5,
+      "size": "手部插入特写",
+      "desc": "林砚从左侧把自己的旧信放上木台，松手退出。周叙随后从右侧伸手把这封信取走。",
+      "prompt": "Photorealistic product detail shot at an old harbor post-office. A SINGLE small sealed old cream envelope rests horizontally across the EXACT CENTER of a pale weathered wooden counter. Seen from just above at a shallow angle, its wide triangular flap faces up and a distinctive brown water stain marks its lower left. Both long edges of the entire envelope are visible. The envelope occupies about one third of the image width. The rest of the image is bare wet pale wood, with empty open counter space on both sides. Diffuse grey overcast blue daylight. Still life of one object. The counter fills the frame from edge to edge. No people, no hands, no sleeves, no writing.",
+      "line": "",
+      "move": "固定机位",
+      "refs": [
+        "@场景:街角邮局",
+        "@角色:林砚",
+        "@角色:周叙",
+        "@道具:旧信封"
+      ],
+      "keyframe_seed": 78882,
+      "visual_refs": [
+        {
+          "shot": 2,
+          "use": "只参考信封：米白泛黄小长方形、三角封口与左下水渍；请勿复制人像构图。"
+        }
+      ],
+      "continuity": "林砚右手的黑伞在画外。灰袖从左边送来旧信并松手，台面始终支撑单一信封。藏青袖从右边接走信。",
+      "opening_roles": [],
+      "review": "接点为同一封信单独留在台面；检查松手、落点、收信顺序与全段信封数量。",
+      "handoff": {
+        "place": {
+          "seconds": 2,
+          "seed": 71116,
+          "prompt": "Locked-off close-up. A single woman's left hand, dressed in a charcoal grey trench coat, ENTERS FROM THE LEFT, her fingers land on the near LEFT corner of the cream envelope lying on the wood. She pinches this actual envelope securely and draws it smoothly across the surface back toward the LEFT side of the frame, still holding it as it moves. The sealed paper is stiff. Realistic deliberate reach and pull. One envelope only, one hand only. Static table and camera."
+        },
+        "take": {
+          "seconds": 3,
+          "seed": 82226,
+          "prompt": "Locked off view. A man's hand in a navy-blue wool coat reaches in from the RIGHT edge toward the stationary envelope. He places his thumb on top of its RIGHT corner, slips fingers under that edge, then lifts the SAME entire sealed envelope off the wood and takes it away to the RIGHT with his hand. The old envelope leaves the counter with him, empty bare wood is revealed underneath it. One envelope throughout. Continuous gentle and purposeful motion, fixed camera, no other hands."
+        }
+      }
+    }
+  ]
+}

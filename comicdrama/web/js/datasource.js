@@ -93,6 +93,7 @@
     request: request,
     config: function(){ return request("/api/v1/drama/config"); },
     state: function(){ return request("/api/v1/drama/state"); },
+    animatic: function(pid){ return request("/api/v1/drama/projects/"+encodeURIComponent(pid)+"/animatic",{method:"POST",timeout:180000}); },
     /* opts.timeout 按动作分级；opts.requestId 是幂等键：
        服务端对同一 (owner, request_id) 只执行并扣费一次，重复提交回放上次结果。 */
     action: function(type, args, projectId, opts){
@@ -138,6 +139,7 @@
         + "&name=" + encodeURIComponent(meta.name || "")
         + "&asset_type=" + encodeURIComponent(meta.asset_type || "")
         + "&asset_name=" + encodeURIComponent(meta.asset_name || "");
+      if(meta.view_asset_id) q += "&view_asset_id="+encodeURIComponent(meta.view_asset_id)+"&look="+encodeURIComponent(meta.look)+"&view="+encodeURIComponent(meta.view);
       return request("/api/v1/drama/uploads" + q,
         {method:"POST", raw:raw, timeout:120000});
     },

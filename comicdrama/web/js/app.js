@@ -2,7 +2,7 @@
 (function(A){
   "use strict";
 
-  A.ACTIONS = {};
+  A.ACTIONS = A.ACTIONS || {};
 
   function collect(formId){
     var out = {}, nodes = document.querySelectorAll("#"+formId+" [name]");
@@ -18,40 +18,35 @@
   }
 
   /* ---------------- 渲染 ---------------- */
+  var sections = [
+    ["工作台", ["overview","projects","settings"]],
+    ["制作", ["script","assets","storyboard","generate"]],
+    ["后期", ["audio","timeline","qa"]]
+  ];
+  function navMenu(label, pages, extra){
+    var active = pages.indexOf(A.DB.ui.page) >= 0;
+    return '<details name="studio-menu" class="nav-menu ' + (extra || '') + (active ? ' current' : '')
+      + '"><summary>' + label + '</summary><div class="menu-items">' + pages.map(function(id){
+        var page = A.pageById(id);
+        return '<button data-act="nav" data-page="' + id + '"' + (id === A.DB.ui.page ? ' aria-current="page"' : '')
+          + '>' + A.icon(page.icon) + A.esc(page.name) + '</button>';
+      }).join("") + '</div></details>';
+  }
+  var lastNavMarkup;
   A.renderNav = function(){
-    var html = '<div class="brand"><div class="logo">漫</div><div><b>漫剧工作台</b><span>AI 漫剧创作</span></div></div>';
-    A.NAV_GROUPS.forEach(function(g){
-      html += '<div class="navgrp"><h4>'+g+'</h4>';
-      A.PAGES.filter(function(x){return x.group===g && !x.hidden;}).forEach(function(x){
-        html += '<button class="navitem '+(A.DB.ui.page===x.id?"on":"")+'" data-act="nav" data-page="'+x.id+'">'
-          + A.icon(x.icon) + '<span>'+A.esc(x.name)+'</span></button>';
-      });
-      html += '</div>';
-    });
-    var who = (A.DB.server && A.DB.server.config && A.DB.server.config.owner) || "我的工作区";
-    html += '<div class="sidefoot"><div class="avatar">' + A.esc(String(who).slice(0,1).toUpperCase()) + '</div>'
-      + '<div><b>' + A.esc(who) + '</b><span>' + (A.isAdmin() ? "管理员" : "创作者") + '</span></div></div>';
-    var el = document.getElementById("nav");
-    el.innerHTML = html;
-    el.className = "side" + (A.DB.ui.navClosed ? " closed" : "");
-  };
-  A.renderSteps = function(){
-    var p = A.project();
-    var states = (p && A.stepStates) ? A.stepStates(p) : [];
-    var page = A.DB.ui.page;
-    var cur = A.STEPS.filter(function(st){ return st.page === page; });
-    var on = cur.length ? (cur.some(function(st){ return st.n === A.DB.ui.step; }) ? A.DB.ui.step : cur[0].n) : 0;
-    var html = "";
-    A.STEPS.forEach(function(st,i){
-      var done = states[i] === "done";
-      html += '<button class="step '+(on===st.n?"on":"")+(done?" done":"")+'" '
-        + 'data-act="go-step" data-n="'+st.n+'"><i>'+(done && on!==st.n?"✓":st.n)+'</i><span>'+A.esc(st.name)+'</span></button>';
-      if(i < A.STEPS.length-1) html += '<span class="step-line'+(done?" done":"")+'"></span>';
-    });
-    var el = document.getElementById("steps");
-    el.innerHTML = html;
-    var pg = A.pageById(page);
-    el.hidden = !(page === "overview" || (pg.id === page && pg.group === "创作"));
+    var who = (A.DB.server && A.DB.server.config && A.DB.server.config.owner) || "账户";
+    var html = sections.map(function(group){return navMenu(group[0],group[1]);}).join("");
+    var count = inFlight().length;
+    html += '<button class="nav-tasks' + (A.DB.ui.page === "tasks" ? ' current' : '') + '" data-act="nav" data-page="tasks">'
+      + A.icon("list") + '任务' + (count ? ' (' + count + ')' : '') + '</button>';
+    var accountPages = ["account","credits","models"];
+    if(A.isAdmin()) accountPages.push("admin");
+    html += navMenu(A.icon("users") + A.esc(who), accountPages, "nav-account");
+    var nav = document.getElementById("nav");
+    if(lastNavMarkup !== html){
+      nav.innerHTML = html;
+      lastNavMarkup = html;
+    }
   };
   A.renderProjectSwitch = function(){
     var sel = document.getElementById("project-switch");
@@ -60,15 +55,11 @@
       return '<option value="'+A.esc(p.id)+'"'+(p.id===A.DB.activeProjectId?" selected":"")+'>'+A.esc(p.name)+'</option>';
     }).join("");
   };
-  A.updateTop = function(){
-    document.getElementById("top-balance").textContent = A.DB.ledger.balance;
-    document.getElementById("top-frozen").textContent = A.DB.ledger.frozen;
-  };
   A.render = function(){
-    A.renderNav(); A.renderSteps(); A.renderProjectSwitch(); A.updateTop();
+    A.renderNav(); A.renderProjectSwitch();
     var p = A.pageById(A.DB.ui.page);
-    document.getElementById("page-title").textContent = p.name;
     var project = A.project();
+    document.getElementById("page-title").textContent = project && project.episodeTitle || p.name;
     var html;
     /* 没有可用项目时必须给人话，不能把 TypeError 原样抛到页面上。
        触发场景：全部项目被归档、或服务端返回的 activeProjectId 与本地不一致。 */
@@ -82,8 +73,7 @@
     /* **内容没变就不重绘**：普通动作是「本地乐观渲染 + 服务端回包再渲染」两次，
        第二次的 HTML 往往和第一次完全一样。整页重绘会把 <video> 销毁重建，
        表现为「闪一下」。比一下 HTML 是最便宜的等价判断，且对所有动作生效。 */
-    if(view.__lastHtml === html){
-      A.updateTop();
+    if(view.__lastHtml === html && view.className === "wrap route-" + p.id){
       return;
     }
     view.__lastHtml = html;
@@ -94,13 +84,20 @@
     if(active && active.name && view.contains && view.contains(active)){
       keep = {name: active.name, start: active.selectionStart, end: active.selectionEnd};
     }
+    view.className = "wrap route-" + p.id;
     view.innerHTML = html;
+    layoutSections(view,p.id);
     A.applyDyn(view);
-    if(A.DB.ui.page === "storyboard" && view.querySelector){
-      var picked = view.querySelector('.take[aria-pressed="true"]');
-      if(picked && picked.parentElement.scrollWidth > picked.parentElement.clientWidth){
+    if((p.id === "storyboard" || p.id === "generate") && view.querySelector){
+      var picked = view.querySelector('.take[aria-pressed="true"], .queue-shot[aria-pressed="true"]');
+      if(picked){
         var strip = picked.parentElement;
-        strip.scrollLeft = picked.offsetLeft - (strip.clientWidth - picked.offsetWidth) / 2;
+        if(strip.scrollWidth > strip.clientWidth && picked.offsetLeft + picked.offsetWidth > strip.clientWidth){
+          strip.scrollLeft = picked.offsetLeft - (strip.clientWidth - picked.offsetWidth) / 2;
+        }
+        if(strip.scrollHeight > strip.clientHeight && picked.offsetTop + picked.offsetHeight > strip.clientHeight){
+          strip.scrollTop = picked.offsetTop - (strip.clientHeight - picked.offsetHeight) / 2;
+        }
       }
     }
     if(keep){
@@ -116,13 +113,48 @@
       }
     }
   };
-  /* ---------------- 窄屏适配 ----------------
-     styles.css 把 ≤1024 的侧栏改成了覆盖式抽屉（position:fixed + translateX），
-     抽屉默认展开就会盖住整页内容，所以首屏必须收起；≤720 只是栅格与内边距变化，
-     不需要 JS 参与。断点值必须与 styles.css 的媒体查询保持一致。 */
-  A.NARROW_WIDTH = 1024;
-  A.isNarrow = function(){
-    return typeof window !== "undefined" && window.innerWidth <= A.NARROW_WIDTH;
+  /* Longer pages keep their existing forms mounted when switching sections. */
+  function layoutSections(view, page){
+    var defaults = {script:"剧本编辑",audio:"字幕与逐句配音",timeline:"时间线",qa:"成片",
+      credits:"消费记录",models:"",admin:"待复核",account:"当前账号",settings:"项目参数"};
+    if(!(page in defaults) || !view.querySelectorAll) return;
+    var cards = Array.from(view.querySelectorAll(".card")).filter(function(card){
+      return !card.parentElement.closest(".card");
+    });
+    if(cards.length < 2) return;
+    var workspace = document.createElement("div");
+    workspace.className = "section-workspace";
+    var rail = document.createElement("nav"), detail = document.createElement("div");
+    rail.className = "section-rail"; detail.className = "section-detail";
+    rail.setAttribute("aria-label","页面内容");
+    workspace.append(rail,detail);
+    cards.forEach(function(card,i){
+      var heading = card.querySelector("h2");
+      var label = heading ? heading.textContent : ({script:"剧本编辑",settings:"项目参数"}[page] || "详情");
+      var button = document.createElement("button");
+      button.textContent = label; button.type = "button";
+      button.dataset.act = "open-section"; button.dataset.section = String(i);
+      rail.append(button); detail.append(card);
+      if(!heading){ var title = document.createElement("h2"); title.textContent = label; card.prepend(title); }
+    });
+    view.append(workspace);
+    var remembered = A.DB.ui.sectionIndex || {};
+    var initial = remembered[page];
+    if(!(initial >= 0 && initial < cards.length)){
+      initial = Array.from(rail.children).findIndex(function(btn){return defaults[page] && btn.textContent.startsWith(defaults[page]);});
+    }
+    showSection(workspace, Math.max(0,initial));
+  }
+  function showSection(workspace,index){
+    Array.from(workspace.querySelector(".section-detail").children).forEach(function(card,i){card.hidden = i !== index;});
+    Array.from(workspace.querySelector(".section-rail").children).forEach(function(btn,i){btn.setAttribute("aria-pressed",String(i === index));});
+  }
+  A.ACTIONS["open-section"] = function(el,d){
+    var index = Number(d.section);
+    var remembered = A.DB.ui.sectionIndex || (A.DB.ui.sectionIndex = {});
+    remembered[A.DB.ui.page] = index;
+    showSection(el.closest(".section-workspace"), index);
+    return false;
   };
   A.nav = function(id){
     stopBoardPreview();
@@ -131,8 +163,7 @@
       A.toast("请先登录");
     }
     A.DB.ui.page = id;
-    /* 抽屉态下点完导航就地收起，否则每次跳页都要再点一次 ☰。 */
-    if(A.isNarrow()) A.DB.ui.navClosed = true;
+    A.closeNav();
     A.save(); A.render(); document.querySelector(".view").scrollTop = 0;
     /* 地址栏同步当前页（#script 等），刷新或分享链接能回到同一页。 */
     if(typeof history !== "undefined" && history.replaceState){
@@ -157,7 +188,7 @@
     A._ticker = setInterval(function(){
       var had = inFlight().length > 0;
       var still = A.act.tick();
-      A.updateTop();
+      A.renderNav();
       var ae = document.activeElement;
       var editing = ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName);
       if(had && !editing) A.render();
@@ -293,12 +324,15 @@
         + A.fInput("时长（秒）", "dur", s?s.dur:3, {type:"number",min:1})
         + A.fSelect("景别", "size", ["全景","中景","中近景","近景","特写"], s?s.size:"中景")
         + A.fSelect("运镜", "move", ["固定镜头","缓慢下摇","缓慢横移","微推","后拉","上摇"], s?s.move:"固定镜头")
-        + A.fInput("角色 / 场景（如 @角色:林砚）", "refs", s?s.refs.join(" "):"")
+        + A.fInput("出镜资产（@角色、@场景、@道具）", "refs", s?s.refs.join(" "):"")
         + '</div>'
         + A.fTextarea("画面描述", "desc", s?s.desc:"", 2)
         + A.fTextarea("提示词", "prompt", s?s.prompt:"", 2)
-        + A.fTextarea("台词", "line", s?s.line:"", 2),
+        + A.fTextarea("台词", "line", s?s.line:"", 2)
+        + A.fTextarea("道具连续性（每行依次填写道具 | 入镜位置或持有人与手别 | 入镜状态 | 可见或画外 | 跨镜原因，可续填 | 镜末位置 | 镜末状态 | 镜内变化依据）","propText",
+          ((s && s.propBeats) || []).map(function(r){return A.propFields.map(function(k){return r[k]||"";}).join(" | ");}).join("\n"),3),
       onSubmit:function(f){
+        f.propBeats = A.parseProps(f.propText || "");
         if(s) { A.act.updateShot(id, f); A.toast("镜头已更新"); }
         else { A.act.addShot(f); A.toast("镜头已新增"); }
       }});
@@ -353,12 +387,6 @@
   /* ---------------- 动作分发 ---------------- */
   A.ACTIONS.nav = function(el,d){ A.nav(d.page); return false; };
   A.ACTIONS["go-step"] = function(el,d){ A.goStep(Number(d.n)); return false; };
-  /* 必须自己重绘侧栏：本动作返回 false 会让 dispatch 跳过 A.render()，
-     否则 navClosed 已写入但 .side.closed 永远不会生效。只重绘侧栏，不重绘整页，
-     避免打断用户正在填写的表单。 */
-  A.ACTIONS["toggle-nav"] = function(){
-    A.DB.ui.navClosed = !A.DB.ui.navClosed; A.save(); A.renderNav(); return false;
-  };
   A.ACTIONS["close-drawer"] = function(){ A.closeDrawer(); return false; };
   A.ACTIONS["close-modal"] = function(){ A.closeModal(); return false; };
   A.ACTIONS["modal-submit"] = function(){ A.submitModal(); return false; };
@@ -550,7 +578,78 @@
     }
     play(d.id);
   };
+  A.ACTIONS["export-animatic"] = async function(el){
+    el.disabled=true;
+    try {
+      var project=A.project(), result=await A.remote.animatic(project.id);
+      if(A.project().id!==project.id) return false;
+      A.openModal({title:"分镜预演 · "+result.seconds+" 秒",body:'<video style="width:100%;max-height:55vh" controls playsinline src="'+A.esc(result.url)+'"></video><a class="btn" download="分镜预演.mp4" href="'+A.esc(result.url)+'">保存预演片</a>',submitLabel:"关闭",onSubmit:function(){}});
+    } finally {el.disabled=false;}
+    return false;
+  };
+  A.ACTIONS["open-reviewed-shot"] = function(el,d){
+    A.DB.ui.selectedShot=d.id;
+    A.nav("storyboard");
+  };
+  A.ACTIONS["review-take"] = function(el,d){
+    var s=A.shotById(A.project(),d.id), kind=d.kind, version=kind==="image"?s.imageUrl:s.videoUrl;
+    if(!version) return false;
+    var last=A.reviewFor(s,kind) || {}, video=document.querySelector(".monitor video");
+    var at=last.at!=null ? last.at : kind==="video" && video ? Math.min(s.dur, Math.round(video.currentTime*100)/100) : null;
+    if(video) video.pause();
+    var previous=(s.mediaHistory||[]).find(function(r){return r.kind===kind && r.url!==version;});
+    function preview(url,label){
+      var src=A.esc(A.frameUrl(url));
+      return '<figure><figcaption>'+label+'</figcaption>'+(kind==="image"?'<img alt="'+label+'" src="'+src+'">':'<video controls playsinline preload="metadata" src="'+src+'"></video>')+'</figure>';
+    }
+    A.openModal({title:kind==="video"?"审看本镜视频":"审看本镜首帧",body:'<div class="take-compare">'+(previous?preview(previous.url,"上一版"):"")+preview(version,"当前版本")+'</div>'
+      + A.fSelect("审看结论","decision",["通过","人物要改","道具要改","动作要改","剪辑要改"],last.decision||"通过")
+      + A.fTextarea("修改要求","fix",last.fix||"",2)
+      + A.fTextarea("需要保留","keep",last.keep||"",2)
+      + (kind==="video"?A.fInput("问题时间（本镜秒数）","at",at==null?"":at,{type:"number",min:0,max:last.duration||s.dur,step:0.01})+'<button class="btn sm" data-act="mark-review-time">标记到当前播放位置</button>':""),
+      submitLabel:"保存审看结论",onSubmit:async function(f){
+        if(f.decision!=="通过" && !String(f.fix||"").trim()) throw new Error("请说明需要修改的地方");
+        await A.act.reviewShotTake(s.id,{kind:kind,version:version,decision:f.decision,fix:f.fix||"",keep:f.keep||"",at:f.at==null||f.at===""?null:Number(f.at)});
+        A.toast("已记录当前版本的审看结论");
+      }});
+    if(kind==="video" && at>0){
+      var clip=document.querySelector("#modal .take-compare figure:last-child video");
+      if(clip){
+        function seekToMark(){clip.currentTime=Math.min(at,clip.duration);}
+        if(clip.readyState>=1) seekToMark();
+        else clip.addEventListener("loadedmetadata",seekToMark,{once:true});
+      }
+    }
+    return false;
+  };
+  A.ACTIONS["mark-review-time"] = function(){
+    var clip=document.querySelector("#modal .take-compare figure:last-child video");
+    var input=document.querySelector('#modal [name="at"]');
+    if(clip && input && clip.readyState>=1){
+      clip.pause(); input.value=String(Math.min(Number(input.max),Math.round(clip.currentTime*100)/100));
+    }
+    return false;
+  };
+  A.ACTIONS["inspect-video"] = function(el,d){
+    var v=document.querySelector(".monitor video");
+    if(!v || !Number.isFinite(v.duration)) { A.toast("请先载入视频"); return false; }
+    v.pause();
+    if (d.point==="loop") {v.loop=!v.loop; if(v.loop) v.play().catch(function(){}); el.setAttribute("aria-pressed",String(v.loop));}
+    else v.currentTime = d.point==="start"?0:d.point==="middle"?v.duration/2:Math.max(0,v.duration-0.001);
+    return false;
+  };
   A.ACTIONS["select-shot"] = function(el,d){ stopBoardPreview(); A.DB.ui.selectedShot = d.id; A.save(); };
+  A.ACTIONS["production-tab"] = function(el,d){ A.DB.ui.productionTab = d.tab; A.save(); };
+  A.ACTIONS["generate-single"] = async function(el,d){
+    el.disabled = true;
+    try {
+      if(A.remoteMode()) await serverAct("submitTasks", [[d.id],1], A.DB.activeProjectId);
+      else A.act.submitTasks([d.id],1);
+      A.ensureTicker();
+      A.toast("关键帧任务已提交");
+    }
+    finally { el.disabled = false; }
+  };
   A.ACTIONS["add-shot"] = function(){ modalShot(null); return false; };
   A.ACTIONS["insert-shot-before"] = function(el,d){
     var s = A.act.insertShotBefore(d.id);
@@ -599,15 +698,17 @@
     var queued = Number((r && r.queued) || 0);
     var reserve = Number((r && r.reserve) || 0);
     var skipped = (r && r.skipped) || [];
-    var noKey = 0, busy = 0;
+    var noKey = 0, busy = 0, pendingReview = 0;
     skipped.forEach(function(x){
       if(!x) return;
       if(x.reason === "no_keyframe") noKey++;
       else if(x.reason === "busy") busy++;
+      else if(x.reason === "needs_review") pendingReview++;
     });
     if(!queued){
       if(noKey) A.toast("没有可提交的镜头：请先生成关键帧"
         + (busy ? "（另有 " + busy + " 个镜头已有在途任务）" : ""));
+      else if(pendingReview) A.toast("请在分镜页通过这 "+pendingReview+" 个镜头的首帧，再提交 14B");
       else if(busy) A.toast("这些镜头已有在途任务，请等完成后再提交");
       else A.toast("没有可提交的镜头");
       return;
@@ -617,6 +718,7 @@
     if(skipped.length){
       var parts = [];
       /* 某一类为 0 就不提：写「没生成关键帧 0 个 / 已有在途任务 2 个」只是噪声。 */
+      if(pendingReview) parts.push("首帧待审 "+pendingReview+" 个");
       if(noKey) parts.push("没生成关键帧 " + noKey + " 个");
       if(busy) parts.push("已有在途任务 " + busy + " 个");
       msg += "；跳过 " + skipped.length + " 个（" + parts.join(" / ") + "）";
@@ -747,6 +849,7 @@
     if(!id || !url){ A.toast("没有选中的历史产物"); return false; }
     var p = A.project();
     var shot = A.shotById(p, id);
+    if(shot && (shot.mediaHistory||[]).some(function(h){return h.kind==="video" && h.url===url;})){A.openVideoTakes(id,url);return false;}
     var idx = shot ? (p.shots.indexOf(shot) + 1) : 0;
     A.confirmModal("切换产物版本",
       "镜头" + (idx || "") + "的画面将换回你选中的那一版历史产物。当前这一版会留在历史里，随时可以再切回来。",
@@ -768,8 +871,7 @@
     return false;
   };
   A.ACTIONS["goto-generate-shot"] = function(el,d){
-    try { A.act.submitTasks([d.id]); A.ensureTicker(); A.nav("generate"); A.toast("已开始生成"); }
-    catch(e){ A.nav("generate"); A.toast(e.message); }
+    A.DB.ui.selectedShot = d.id; A.DB.ui.productionTab = "image"; A.nav("generate");
     return false;
   };
   A.ACTIONS["inject-fault"] = function(){
@@ -783,6 +885,9 @@
      所以 held 必须先确认，并把代价写在按钮与弹窗里。 */
   A.ACTIONS["retry-task"] = function(el, d){
     var task = (A.DB.tasks || []).filter(function(t){ return t.id === d.id; })[0];
+    if(task && task.state==="held" && task.sourceProvider==="comfyui" && task.kind==="video"){
+      return serverAct("retryTask",[d.id],task.projectId).then(function(){A.ensureTicker();A.toast("已排队查询原任务");});
+    }
     if(!task || task.state !== "held"){
       A.act.retryTask(d.id); A.ensureTicker(); A.toast("已重新提交");
       return false;
@@ -806,7 +911,11 @@
     A.toast("已重新提交 " + failed.length + " 个失败任务");
     return false;
   };
-  A.ACTIONS["pick-frame"] = function(el,d){ A.act.pickFrame(d.id, Number(d.index)); };
+  A.ACTIONS["pick-frame"] = function(el,d){
+    var t=A.DB.tasks.find(function(x){return x.id===d.id;});
+    if(t && t.kind==="video"){A.openVideoTakes(t.shotId,t.frames[Number(d.index)]);return false;}
+    A.act.pickFrame(d.id, Number(d.index));
+  };
   A.ACTIONS["reroll-task"] = function(el,d){ A.act.rerollTask(d.id); A.ensureTicker(); A.toast("已开始重绘"); };
   function modalCancel(taskId){
     A.openModal({title:"取消任务",
@@ -1344,6 +1453,10 @@
     var shotId = d.id || (p.shots[0] && p.shots[0].id);
     if(!shotId){ A.toast("当前项目没有分镜"); return; }
     var shot = p.shots.filter(function(x){ return x.id === shotId; })[0];
+    if(A.remoteMode() && (shot.videoUrl || ((A.DB.server.config||{}).channels||{})["image-to-video"]==="comfyui")){
+      if(!shot.imageUrl){A.toast("请先生成本镜首帧");return false;}
+      A.openTakeRequest(shot); return false;
+    }
     // 首帧图可以选一个已生成锚点图的资产：这是真实可用的图，不是占位。
     var withImage = [];
     ["characters","scenes","props"].forEach(function(k){
@@ -1476,9 +1589,6 @@
 
   A.init = function(){
     A.load();
-    /* 首屏侧栏按宽度决定：桌面常驻、窄屏收起。不沿用上次会话的状态，
-       否则在窄窗口里打开过一次，换到桌面也会一直是收起的。 */
-    A.DB.ui.navClosed = A.isNarrow();
     if(A.pageFromHash()) A.DB.ui.page = A.pageFromHash();
     if(typeof window !== "undefined" && window.addEventListener){
       window.addEventListener("hashchange", function(){
@@ -1489,6 +1599,7 @@
     document.addEventListener("click", function(e){
       var t = e.target;
       if(!t || !t.closest) return;
+      if(!t.closest(".nav-menu")) A.closeNav();
       var el = t.closest("[data-act]");
       if(!el) return;
       e.preventDefault();
@@ -1502,16 +1613,6 @@
     document.addEventListener("submit", function(e){ e.preventDefault(); });
     document.addEventListener("keydown", function(e){
       if(e.key === "Escape"){ A.closeModal(); A.closeDrawer(); A.closeNav(); }
-    });
-    /* 跨断点时只重绘侧栏：拉宽到桌面要还原常驻，缩窄到抽屉要收起，都不影响主内容。
-       用「断点状态是否翻转」做闸门，避免拖动窗口时每一帧都重绘。 */
-    var narrow = A.isNarrow();
-    window.addEventListener("resize", function(){
-      var now = A.isNarrow();
-      if(now === narrow) return;
-      narrow = now;
-      A.DB.ui.navClosed = now;
-      A.renderNav();
     });
     A.render();
     if(inFlight().length) A.ensureTicker();

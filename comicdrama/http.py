@@ -14,7 +14,10 @@ from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import Field
 
+from .animatic import render_animatic
+from .compose import build_plan
 from .credentials import check_liblib, check_llm
+from .errors import AppError
 from .models import Principal, StrictModel
 from .reconcile import reconcile_doc
 from .reports import report_csv
@@ -141,6 +144,41 @@ def mount_drama_routes(
             svc.save_deploy, identity.owner, body.model_dump(exclude_none=True)
         )
 
+    preview_slot = asyncio.Semaphore(1)
+
+    @router.post("/projects/{project_id}/animatic")
+    async def animatic(project_id: str, identity: identity_dep):
+        service = service_getter()
+        state = await service.state(identity.owner)
+        project = next((p for p in state["projects"] if p["id"] == project_id), None)
+        if project is None:
+            raise AppError("project_missing", "项目不存在", 404)
+        by_id = {s["id"]: s for s in project["shots"]}
+        order = dict.fromkeys([*project.get("timeline", {}).get("order", []), *by_id])
+        shots = [by_id[sid] for sid in order if sid in by_id]
+        if not shots:
+            raise AppError("empty_storyboard", "请先建立分镜", 409)
+        images = []
+        for n, shot in enumerate(shots, 1):
+            path = service.media_store.path_for_url(identity.owner, shot.get("imageUrl") or "")
+            if path is None:
+                raise AppError("missing_first_frame", f"第 {n} 镜缺少本地首帧", 409)
+            images.append(path)
+        async with preview_slot:
+            audio = build_plan(project, service.media_store, identity.owner).voices
+            data = await asyncio.to_thread(
+                render_animatic,
+                shots,
+                images,
+                ffmpeg=getattr(service.remote_template, "ffmpeg", "ffmpeg"),
+                ratio=project.get("ratio", "9:16"),
+                voices=audio,
+            )
+            media = await asyncio.to_thread(
+                service.media_store.store, identity.owner, "video", data
+            )
+        return {"url": media["url"], "seconds": sum(s["dur"] for s in shots), "count": len(shots)}
+
     @router.get("/state")
     async def state(identity: identity_dep):
         return await service_getter().state(identity.owner)
@@ -188,6 +226,9 @@ def mount_drama_routes(
         name: str = "",
         asset_type: str = "",
         asset_name: str = "",
+        view_asset_id: str = "",
+        look: str = "默认",
+        view: str = "",
     ):
         """只开放 bgm / reference 两类。上传本身不扣积分、不触发生成动作。
 
@@ -206,6 +247,9 @@ def mount_drama_routes(
             data,
             asset_type=asset_type,
             asset_name=asset_name,
+            view_asset_id=view_asset_id,
+            look=look,
+            view=view,
         )
 
     @router.delete("/uploads/{upload_id}")

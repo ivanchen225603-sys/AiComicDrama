@@ -289,3 +289,38 @@ async def test_batch_conservation_and_no_surprise_ledger_kinds(service: DramaSer
     assert settled_cost == 600
     assert SEED_BALANCE - settled_cost == state["ledger"]["balance"] + state["ledger"]["frozen"]
     assert state["ledger"]["balance"] == 380
+
+
+async def test_14b_requires_current_review_before_reserving_or_rendering(service, monkeypatch):
+    monkeypatch.setattr(service.provider, "active_video_profile", "wan22_14b_fp8", raising=False)
+    ids = await shots(service, 1)
+    give_keyframe(service, ids)
+    initial = await service.state("local")
+    skipped = (await act(service, "submitVideoTasks", ids))["result"]
+    assert skipped == {
+        "queued": 0,
+        "reserve": 0,
+        "skipped": [{"shotId": ids[0], "reason": "needs_review"}],
+    }
+    with pytest.raises(AppError, match="14B"):
+        await act(service, "image-to-video", ids[0])
+    current = await service.state("local")
+    assert current["tasks"] == initial["tasks"] and current["ledger"] == initial["ledger"]
+    await act(
+        service,
+        "reviewShotTake",
+        ids[0],
+        {"kind": "image", "version": KEYFRAME, "decision": "通过"},
+    )
+    assert (await act(service, "submitVideoTasks", ids))["result"]["queued"] == 1
+    await act(
+        service,
+        "reviewShotTake",
+        ids[0],
+        {"kind": "image", "version": KEYFRAME, "decision": "道具要改", "fix": "检查伞柄"},
+    )
+    packet = await act(service, "tick")
+    assert packet["result"] is False
+    assert packet["state"]["tasks"][-1]["state"] == "cancelled"
+    assert packet["state"]["ledger"]["balance"] == initial["ledger"]["balance"]
+    assert packet["state"]["ledger"]["frozen"] == initial["ledger"]["frozen"]

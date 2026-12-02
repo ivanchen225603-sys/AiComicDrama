@@ -1,13 +1,4 @@
-"""按能力组合的 Provider：用户填了哪类密钥，哪类能力就走真实模型，其余回落到内置实现。
-
-- 图片（形象图、关键帧）与视频、成片合成：用户填了 Liblib 密钥 → 真实 Provider。
-- 文本（剧本生成 / 诊断 / 提取角色 / 分镜 / 音色推荐）：填了文本模型 → 真实 LLM；
-  没填 → 内置规则（不报错，保证整条流程能走完）。
-- 配音：部署方配置了 TTS 端点才走真实配音，否则用内置示例语音。
-
-name 固定为 "remote"：只要接了真实图片 / 视频，就按真实模式计费与标识
-（单日上限、AI 生成标识、导出不再是示例）。
-"""
+"""按能力组合文本、配音和媒体服务。每笔费用与素材归属由实际处理该能力的 Provider 决定。"""
 
 from __future__ import annotations
 
@@ -26,8 +17,22 @@ class HybridDramaProvider:
         self.tts = tts
 
     @property
+    def media_name(self) -> str:
+        return str(self.media.name)
+
+    @property
+    def source_names(self) -> dict[str, str]:
+        return {
+            "llm": self._text().name,
+            "tts": self.tts.name if self.tts else self.name,
+            "liblib": self.media_name,
+        }
+
+    @property
     def channels(self) -> dict[str, str]:
         base = dict(getattr(self.media, "channels", {}) or {})
+        if self.media.name == "mock":
+            base.update({"keyframe": "mock", "image-to-video": "mock"})
         base["text"] = "llm" if self.text is not None else "builtin"
         base["voice"] = "tts" if self.tts is not None else "builtin"
         return base

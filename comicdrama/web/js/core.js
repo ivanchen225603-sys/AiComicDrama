@@ -301,7 +301,7 @@ App.REMOTE_ACTS = [
   "submitVideoTasks",
   /* 产物回退：只能回到该镜头历史里出现过的地址，校验在服务端，
      所以必须在线上动作清单里，前端不许自己改 videoUrl / imageUrl。 */
-  "restoreShotMedia",
+  "restoreShotMedia","reviewShotTake","decideVideoTake",
   /* 剧本版本对比：纯读、不写库，但 hunks 只存在于服务端，本地无从编造。 */
   "diffScriptVersions",
   "adminCredit","savePricing","purgeMedia","resolveCharge","saveCreditLimits",
@@ -333,7 +333,7 @@ App.GEN_ACTS = [
      - diffScriptVersions：hunks / summary 由服务端算，前端本地算一份就可能与
        服务端看到的稿子不一致（在线态真源是服务端 state）。
      走这条通道 = 不本地预执行 + 同动作不并发 + 带幂等键。 */
-  "submitVideoTasks","restoreShotMedia","diffScriptVersions"
+  "submitVideoTasks","restoreShotMedia","diffScriptVersions","reviewShotTake","decideVideoTake"
 ];
 
 /* 超时（毫秒）。LLM 单次往返按 120s 上限，媒体生成按 960s（后端 media_timeout 900s + 余量）。 */
