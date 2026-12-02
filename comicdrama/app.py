@@ -8,6 +8,7 @@ import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -29,8 +30,10 @@ from .models import Principal
 from .payments import PaymentService
 from .payments_http import mount_payment_routes
 from .providers import MockDramaProvider
+from .providers.comfyui import ComfyUIProvider
+from .providers.hybrid import HybridDramaProvider
 from .providers.remote import RemoteDramaConfig, RemoteDramaProvider
-from .service import DramaService
+from .service import UPLOAD_LIMITS, DramaService
 from .store import SCHEMA_VERSION
 
 logger = logging.getLogger("comicdrama")
@@ -120,7 +123,11 @@ def _build_service(settings: Settings, admins: frozenset[str]) -> DramaService:
         # 回收阈值必须大于「最长一次出网」，否则会把正在跑的长任务误判成孤儿、
         # 转成待复核（用户的生成明明成功了，却看到 409）。真实出网的上限就是
         # 媒体超时（最长 3600s），所以取两者较大值而不是相信配置里的小数字。
-        in_flight_seconds=max(settings.drama_in_flight_seconds, settings.drama_media_timeout * 2),
+        in_flight_seconds=max(
+            settings.drama_in_flight_seconds,
+            settings.drama_media_timeout * 2,
+            settings.drama_comfyui_video_timeout * 2,
+        ),
         dev_tools=settings.drama_dev_tools,
     )
     if settings.drama_provider == "mock" and settings.drama_mock_fault:
@@ -133,6 +140,7 @@ def _build_service(settings: Settings, admins: frozenset[str]) -> DramaService:
             llm_model="",
             require_llm=False,
             llm_timeout=settings.drama_llm_timeout,
+            shot_seconds=settings.drama_shot_seconds,
             tts_url=settings.drama_tts_url,
             tts_key_env=settings.drama_tts_key_env,
             tts_timeout=settings.drama_tts_timeout,
@@ -156,6 +164,40 @@ def _build_service(settings: Settings, admins: frozenset[str]) -> DramaService:
             ai_disclosure=settings.drama_ai_disclosure,
         )
     )
+    if settings.drama_provider == "selfhosted":
+        cfg = replace(
+            drama.remote_template,
+            llm_base_url=settings.drama_llm_base_url,
+            llm_model=settings.drama_llm_model,
+            llm_key_env=settings.drama_llm_key_env,
+            require_liblib_media=False,
+        )
+        remote = RemoteDramaProvider(cfg, drama.media_store)
+        media = (
+            ComfyUIProvider(
+                cfg,
+                drama.media_store,
+                settings.drama_comfyui_url,
+                video_timeout=settings.drama_comfyui_video_timeout,
+                video_profile=settings.drama_comfyui_video_profile,
+                metrics_dir=settings.data_dir / "generation",
+                workflows={
+                    "t2i": settings.drama_comfyui_t2i_workflow,
+                    "i2i": settings.drama_comfyui_i2i_workflow,
+                    "i2v": settings.drama_comfyui_i2v_workflow,
+                },
+            )
+            if settings.drama_comfyui_url
+            else drama.provider
+        )
+        drama.set_provider(
+            HybridDramaProvider(
+                media,
+                drama.provider,
+                text=remote if cfg.llm_model else None,
+                tts=remote if cfg.tts_url else None,
+            )
+        )
     if settings.drama_provider == "remote":
         drama.set_provider(
             RemoteDramaProvider(
@@ -164,6 +206,7 @@ def _build_service(settings: Settings, admins: frozenset[str]) -> DramaService:
                     llm_model=settings.drama_llm_model,
                     llm_key_env=settings.drama_llm_key_env,
                     llm_timeout=settings.drama_llm_timeout,
+                    shot_seconds=settings.drama_shot_seconds,
                     tts_url=settings.drama_tts_url,
                     tts_key_env=settings.drama_tts_key_env,
                     tts_timeout=settings.drama_tts_timeout,
@@ -228,7 +271,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await drama.close()
 
     app = FastAPI(title="AI Comic Drama Studio", version="0.1.0", lifespan=lifespan)
-    app.add_middleware(BodyLimit, max_bytes=settings.request_bytes)
+    # Preserve explicitly configured global ceilings. Standard reference images use their media limit.
+    reference_bytes = int(UPLOAD_LIMITS["reference"]["max_bytes"])
+    if "request_bytes" in settings.model_fields_set:
+        reference_bytes = min(reference_bytes, settings.request_bytes)
+    app.add_middleware(BodyLimit, max_bytes=settings.request_bytes, reference_bytes=reference_bytes)
 
     def allowed_hosts() -> set[str]:
         """启动时固定的本机/配置域名 + 运行期可变的对外地址域名。"""

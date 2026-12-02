@@ -65,7 +65,12 @@ class _Stub(BaseHTTPRequestHandler):
                 }
             }
         elif "分镜" in system:
-            data = {"shots": [{"dur": 3, "desc": "对白近景", "prompt": "冷调"}]}
+            data = {
+                "shots": [
+                    {"dur": n, "desc": "对白近景", "prompt": "冷调"}
+                    for n in json.loads(body["messages"][1]["content"])["durations"]
+                ]
+            }
         elif "音色" in system:
             data = {"candidates": ["清冷女中音", "少年感"], "recommended": "少年感"}
         else:

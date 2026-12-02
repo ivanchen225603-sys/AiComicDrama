@@ -245,6 +245,7 @@ class MockDramaProvider:
         key = sample_key(
             "i2v",
             shot.get("id"),
+            shot.get("seed"),
             shot.get("dur"),
             size,
             prompt,

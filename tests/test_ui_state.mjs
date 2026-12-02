@@ -14,7 +14,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 const DIR = new URL('../comicdrama/web/js/', import.meta.url);
-const FILES = ['core.js', 'store.js', 'datasource.js', 'ui.js', 'pages.js', 'app.js'];
+const FILES = ['core.js', 'store.js', 'datasource.js', 'ui.js', 'pages.js', 'references.js', 'app.js', 'video_takes.js'];
 
 function element(id = '') {
   return {
@@ -24,8 +24,7 @@ function element(id = '') {
 }
 
 /** 最小假 DOM + localStorage。够跑完 A.load / A.render / 页面函数，不做任何网络请求。 */
-function harness() {
-  const nodes = new Map();
+function harness(nodes = new Map()) {
   const node = id => {
     if (!nodes.has(id)) nodes.set(id, element(id));
     return nodes.get(id);
@@ -138,11 +137,11 @@ test('在线动作清单与后端同名，且不含重复项', () => {
   const app = harness();
   const remote = app.REMOTE_ACTS;
   assert.equal(new Set(remote).size, remote.length, 'REMOTE_ACTS 不能有重复项');
-  assert.equal(remote.length, 60);
+  assert.equal(remote.length, 62);
   for (const name of ['cancelTask', 'purgeMedia']) assert.ok(remote.includes(name), name);
   /* 三个交付动作必须真的走服务端：漏进 REMOTE_ACTS 会让它们在本地假执行，
      用户看到「已提交」而服务端什么都没发生。 */
-  for (const name of ['submitVideoTasks', 'restoreShotMedia', 'diffScriptVersions']) {
+  for (const name of ['submitVideoTasks', 'restoreShotMedia', 'diffScriptVersions','reviewShotTake']) {
     assert.ok(remote.includes(name), `REMOTE_ACTS 缺 ${name}`);
   }
 });
@@ -283,11 +282,21 @@ test('账本概览在系统管理页：无数据给按钮，有数据显示余�
   assert.match(html, /2026-11-10 12:00:00/);
 });
 
-test('窄屏断点与渲染入口存在，Esc 能收起抽屉式侧栏', () => {
-  const app = harness();
-  assert.equal(app.NARROW_WIDTH, 1024);
-  assert.equal(typeof app.isNarrow, 'function');
-  assert.equal(typeof app.closeNav, 'function');
+test('顶部导航覆盖所有公开工作页，管理员入口按身份显示', () => {
+  const nodes = new Map();
+  const app = harness(nodes);
+  const header = () => {
+    app.renderNav();
+    return nodes.get('nav').innerHTML;
+  };
+  const nav = header();
+  for (const page of app.PAGES.filter(p => !p.hidden && p.id !== 'admin')) {
+    assert.ok(nav.includes('data-page="' + page.id + '"'), page.id);
+  }
+  app.DB.server.config = {admin: false};
+  assert.doesNotMatch(header(), /data-page="admin"/);
+  app.DB.server.config.admin = true;
+  assert.match(header(), /data-page="admin"/);
 });
 
 /* 第 7 项：刷新页面后 pending[name] / busybar 都归零，唯一还在的真源是
@@ -1088,6 +1097,12 @@ test('首次使用卡片：缺密钥/缺 ffmpeg 时列出缺口，就绪后消�
   };
   assert.doesNotMatch(app.pages.overview(p), /开始之前：还差/);
 
+  app.DB.server.config.self_check.liblib_keys = false;
+  for (const keyframe of ["mock", "comfyui"]) {
+    app.DB.server.config.channels = {text: "llm", keyframe};
+    assert.doesNotMatch(app.pages.overview(p), /开始之前：还差/);
+  }
+
   // 没有 self_check（老服务端）：静默跳过，不能报错
   delete app.DB.server.config.self_check;
   assert.doesNotMatch(app.pages.overview(p), /开始之前：还差/);
@@ -1122,12 +1137,18 @@ test('画面生成页：没有关键帧或未锁定时，「生成视频」是�
   p.shots[2].state = 'locked';
   p.shots[2].imageUrl = 'k.png';
   p.shots[2].videoUrl = '';
-  const html = app.pages.generate(p);
-  assert.match(html, /锁定镜头/, '草稿镜头的主行动应该是锁定');
-  assert.match(html, /生成关键帧/, '锁定但没图的镜头，主行动指向生成关键帧');
-  // 已有关键帧的镜头：按钮可用，不带 disabled
-  const ok = html.split('生成视频').length;
-  assert.ok(ok >= 3, '三类镜头都应渲染出一个按钮位');
+  app.DB.ui.selectedShot = p.shots[0].id;
+  assert.match(app.pages.generate(p), /data-act="toggle-shot-lock"[^>]*>锁定镜头/);
+  app.DB.ui.selectedShot = p.shots[1].id;
+  assert.match(app.pages.generate(p), /data-act="generate-single"[^>]*>.*生成关键帧/);
+  app.DB.ui.productionTab = 'video';
+  assert.match(app.pages.generate(p), /data-act="image-to-video"[^>]*disabled/);
+  assert.match(app.pages.generate(p), /请先生成本镜关键帧/);
+  app.DB.ui.selectedShot = p.shots[2].id;
+  assert.doesNotMatch(app.pages.generate(p), /data-act="image-to-video"[^>]*disabled/);
+  assert.match(app.pages.generate(p), /data-act="review-take"/);
+  assert.match(app.pages.generate(p), /data-act="video-takes"/);
+  assert.match(app.pages.generate(p), /data-act="shot-reference-needs"/);
 });
 
 test('任务页：在飞/待复核显示「已等待」，失败与待复核行有视觉区分', () => {
@@ -1162,13 +1183,13 @@ test('画面生成页：竖屏项目的缩略图用竖向高度，并带「时�
   p.shots[0].imageUrl = 'k.png';
   p.shots[0].dur = 5;
   p.shots[0].size = '近景';
+  app.DB.ui.selectedShot = p.shots[0].id;
   const html = app.pages.generate(p);
-  assert.match(html, /data-h="300"/, '9:16 的缩略图必须是竖屏高度，否则构图被裁');
-  assert.match(html, /近景/);
-  assert.match(html, /5s/);
-
+  assert.match(html, /candidate-grid portrait/);
+  assert.match(html, /近景 · 5 秒/);
+  assert.match(html, /src="k.png"/);
   const wide = Object.assign({}, p, {ratio: '16:9'});
-  assert.match(app.pages.generate(wide), /data-h="168"/, '横屏项目保持横条高度');
+  assert.match(app.pages.generate(wide), /candidate-grid landscape/);
 });
 
 test('空状态给出「下一步点哪」，而不是只写「暂无」', () => {
@@ -1180,4 +1201,67 @@ test('空状态给出「下一步点哪」，而不是只写「暂无」', () =>
 
   const noShots = Object.assign({}, p, {shots: []});
   assert.match(app.pages.generate(noShots), /去画分镜/);
+});
+
+
+test('审看片按当前版本生成返工清单，替换素材后不会沿用旧结论', () => {
+  const app=harness(), p=app.project(), s=p.shots[0];
+  s.imageUrl="frame-v1"; s.videoUrl="clip-v1"; s.dur=3;
+  const req={kind:"video",version:s.videoUrl,decision:"动作要改",fix:"手腕穿模",keep:"保留固定机位",at:1.35};
+  app.act.reviewShotTake(s.id,req);
+  assert.equal(app.reviewFor(s,"video").duration,3);
+  assert.match(app.pages.qa(p),/手腕穿模/);
+  assert.match(app.pages.qa(p),/1.35s/);
+  assert.throws(()=>app.act.reviewShotTake(s.id,{...req,at:4}),/时间点/);
+  s.videoUrl="clip-v2";
+  assert.throws(()=>app.act.reviewShotTake(s.id,req),/版本/);
+  assert.equal(app.reviewFor(s,"video"),undefined);
+  assert.doesNotMatch(app.pages.qa(p),/手腕穿模/);
+});
+
+test('道具经过画外镜头后仍能发现无依据的换手', () => {
+  const app=harness(), p=app.project();
+  const beats=t=>app.parseProps(t);
+  p.shots=[
+    {size:"近景",propBeats:beats("黑伞 | 林砚右手 | 收拢 | 可见")},
+    {size:"特写",propBeats:beats("黑伞 | 林砚右手 | 收拢 | 画外")},
+    {size:"中景",propBeats:beats("黑伞 | 周叙右手 | 收拢 | 可见")}
+  ];
+  assert.match(app.continuityWarnings(p).join(" "),/第 2 → 3 镜，黑伞/);
+  p.shots[2].propBeats[0].change="切镜前已放在伞架，周叙取走";
+  assert.equal(app.continuityWarnings(p).length,0);
+});
+
+
+test('选片按时间线取邻镜，重复问题只数不同候选，撤销恢复上一版', () => {
+  const a=harness(), p=a.project(), [x,y,z]=p.shots;
+  p.timeline.order=[z.id,y.id,x.id]; p.shots=[x,y,z];
+  assert.deepEqual(Array.from(a.takeNeighbors(p,y.id),s=>s.id),[z.id,x.id]);
+  assert.equal(a.takeNeighbors(p,z.id)[0],null);
+  y.videoUrl="A"; y.videoTakes=[{url:"A"},{url:"B"},{url:"C"}];
+  const edit=(action,url,cur="A")=>a.act.decideVideoTake(y.id,{action,url,current:cur,reason:"测试帧",issue:"道具"});
+  edit("reject","B");edit("reject","B");assert.equal(a.repeatedTakeIssue(y),"");
+  edit("reject","C");assert.equal(a.repeatedTakeIssue(y),"道具");
+  edit("adopt","B");assert.equal(a.repeatedTakeIssue(y),"");
+  assert.throws(()=>edit("adopt","C"),/变化/);
+  edit("undo","A","B");assert.equal(y.videoUrl,"A");
+});
+
+test('通用参考卡区分待审、已采用、缺道具卡，并按剪辑顺序比对镜末', () => {
+  const a=harness(), p=a.project(), actor=p.assets.characters[0], shot=p.shots[0];
+  actor.referenceViews=[{look:"冬装",view:"侧面",approved:"old",pending:"new"}];
+  a.reviewReference(actor,{look:"冬装",view:"侧面",url:"new",decision:"弃用"});
+  assert.equal(actor.referenceViews[0].approved,"old");
+  assert.throws(()=>a.reviewReference(actor,{look:"冬装",view:"侧面",url:"new",decision:"采用"}),/版本/);
+  const before=[shot.prompt,shot.line,JSON.stringify(shot.refs)];
+  a.act.updateShot(shot.id,{referenceNeeds:[{assetId:actor.id,look:"冬装",view:"侧面"}]});
+  assert.deepEqual([shot.prompt,shot.line,JSON.stringify(shot.refs)],before);
+  shot.referencePlan=[{type:"props",ref:"@道具:航海罗盘",assetId:"",status:"缺道具卡",look:"默认",view:"基础图"}];
+  assert.match(a.shotReferencePanel(shot), /data-name="航海罗盘"/);
+  const start={id:"A",size:"近景",propBeats:a.parseProps("罗盘 | 包中 | 合拢 | 可见 | | 台面 | 打开 | 摆上台面")},
+        end={id:"B",size:"特写",propBeats:a.parseProps("罗盘 | 台面 | 打开 | 可见")};
+  p.shots=[end,start];p.timeline.order=["A","B"];
+  assert.equal(a.continuityWarnings(p).length,0);
+  end.propBeats[0].location="向导左手";
+  assert.match(a.continuityWarnings(p)[0],/台面.*向导左手/);
 });

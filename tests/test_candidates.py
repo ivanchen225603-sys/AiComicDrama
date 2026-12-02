@@ -237,6 +237,15 @@ async def test_media_history_records_each_video_and_restore_is_undoable(
     assert url_a != url_b
 
     shot = await shot_of(service, shot_id)
+    assert shot["videoUrl"] == url_a
+    assert [take["url"] for take in shot["videoTakes"]] == [url_a, url_b]
+    await act(
+        service,
+        "decideVideoTake",
+        shot_id,
+        {"action": "adopt", "url": url_b, "current": url_a, "reason": "采用第二版"},
+    )
+    shot = await shot_of(service, shot_id)
     assert shot["videoUrl"] == url_b
     assert [h["url"] for h in shot["mediaHistory"]] == [url_b, url_a]
     assert [h["kind"] for h in shot["mediaHistory"]] == ["video", "video"]
@@ -268,6 +277,12 @@ async def test_media_history_keeps_only_the_latest_ten(service: DramaService) ->
     second = await act(service, "image-to-video", shot_id, "")
     url_b = second["result"]["payload"]["video_url"]
 
+    await act(
+        service,
+        "decideVideoTake",
+        shot_id,
+        {"action": "adopt", "url": url_b, "current": url_a, "reason": "采用第二版"},
+    )
     # 恢复是免费的，用它把历史推到 11 条（2 条视频 + 9 次恢复）。
     for index in range(9):
         await act(service, "restoreShotMedia", shot_id, url_a if index % 2 == 0 else url_b)

@@ -17,6 +17,8 @@ import hashlib
 import json
 import logging
 import math
+import re
+import secrets
 import shutil
 import sqlite3
 import time
@@ -59,10 +61,22 @@ from .pricing import (
 )
 from .providers import DramaProvider, MockDramaProvider
 from .providers.base import AI_DISCLOSURE, DEFAULT_AI_LABEL
+from .providers.structured import asset_catalog
+from .references import PREFIXES as ASSET_REF_PREFIXES
+from .references import asset_aliases, reference_needs, reference_plan, view_key, view_slot
 from .reports import daily_report
 from .sample_media import SAMPLE_HINT, SAMPLE_LABEL
 from .script_diff import diff_scripts
+from .shot_review import (
+    current_review,
+    make_review,
+    prop_beats,
+    record_take,
+    revision_prompt,
+    video_review_ready,
+)
 from .store import DEFAULT_SETTINGS, MEDIA_HISTORY_MAX, DramaStore
+from .video_takes import add_take, decide_take, input_record
 from .wallet import SEED_POINTS
 
 logger = logging.getLogger(__name__)
@@ -236,7 +250,23 @@ class _DeferredProvider:
                 if isinstance(outcome, BaseException):
                     raise outcome
                 return outcome
-            raise _DeferredCall(lambda: attr(*args, **kwargs), self.charge_id)
+
+            def invoke() -> Any:
+                started = time.monotonic()
+                item = attr(*args, **kwargs)
+                if (
+                    name == "image_to_video"
+                    and isinstance(item, dict)
+                    and isinstance(item.get("payload"), dict)
+                ):
+                    payload = item["payload"]
+                    payload.setdefault(
+                        "videoInput", args[0].get("_video_input") or input_record(args[0])
+                    )
+                    payload.setdefault("elapsed_seconds", round(time.monotonic() - started, 3))
+                return item
+
+            raise _DeferredCall(invoke, self.charge_id)
 
         return call
 
@@ -298,7 +328,7 @@ def _fail(code: str, message: str, status: int = 400) -> NoReturn:
 
 # 资产分类白名单。前端只发这三个键；服务端必须自己校验，
 # 否则 assets[typ] 会 KeyError 抛 500。
-ASSET_TYPES: tuple[str, ...] = ("characters", "scenes", "props")
+ASSET_TYPES = tuple(ASSET_REF_PREFIXES)
 
 # 「上游可能已经拿到请求」的状态。这些东西未收口之前，它们锁定的对象**不允许删除**：
 # 删掉之后产物没有落点、钱却可能已经在上游花掉，是典型的资金错位
@@ -360,6 +390,12 @@ def _as_int(value: Any, field: str, minimum: int | None = None) -> int:
     if minimum is not None and number < minimum:
         raise AppError("invalid_field", f"{field} 不能小于 {minimum}，收到 {number}", 400)
     return number
+
+
+def _generation_seed(value: Any) -> int:
+    if type(value) is not int or not 0 <= value < 2**64:
+        raise AppError("invalid_field", "seed 须为 0 至 2^64-1 的整数", 400)
+    return value
 
 
 def _as_float(value: Any, field: str, minimum: float | None = None) -> float:
@@ -476,7 +512,12 @@ def _reid_project(proj: dict[str, Any], new_pid: str) -> dict[str, Any]:
 
     for items in (clone.get("assets") or {}).values():
         for asset in items:
+            old_id = asset["id"]
             asset["id"] = _uid("a")
+            for shot in clone.get("shots", []):
+                for need in shot.get("referenceNeeds", []):
+                    if need["assetId"] == old_id:
+                        need["assetId"] = asset["id"]
     for export in clone.get("exports", []):
         export["id"] = _uid("ex")
     audio = clone.get("audio") or {}
@@ -615,6 +656,7 @@ class DramaService:
         切换模式也必须走这里，保证与真实部署同一条路径。
         """
         self.provider = provider
+        self._owner_providers.clear()
         self._attach_media_store()
 
     def set_remote_template(self, template: Any) -> None:
@@ -625,12 +667,17 @@ class DramaService:
     def provider_for(self, owner: str) -> Any:
         """这个账号本次该用哪个 Provider。
 
-        没填 Liblib 密钥 → 部署默认（通常是离线示例）；填了 → 图片与视频走 Liblib，
+        按能力独立覆盖部署默认值；Liblib 凭据只切换图片与视频，
         文本按是否填了文本模型决定走 LLM 还是内置规则，配音按部署是否配置 TTS 决定。
         结果按「账号 + 密钥指纹」缓存，改了密钥下一次请求立即生效。
         """
         creds = self.credentials.get(owner)
-        if not (creds.get("liblib_access_key") and creds.get("liblib_secret_key")):
+        has_media = bool(creds.get("liblib_access_key") and creds.get("liblib_secret_key"))
+        has_llm = all(creds.get(k) for k in ("llm_base_url", "llm_model", "llm_api_key"))
+        has_tts = all(
+            creds.get(k) for k in ("tts_base_url", "tts_model", "tts_api_key", "tts_voice")
+        )
+        if not (has_media or has_llm or has_tts):
             self._owner_providers.pop(owner, None)
             return self.provider
         fingerprint = json.dumps(creds, sort_keys=True)
@@ -643,18 +690,12 @@ class DramaService:
         from .providers.remote import RemoteDramaConfig, RemoteDramaProvider
 
         base = self.remote_template or RemoteDramaConfig(llm_base_url="", llm_model="")
-        secrets = {
-            base.access_key_env: creds["liblib_access_key"],
-            base.secret_key_env: creds["liblib_secret_key"],
-        }
-        has_llm = bool(
-            creds.get("llm_base_url") and creds.get("llm_model") and creds.get("llm_api_key")
-        )
+        secrets = {}
+        if has_media:
+            secrets[base.access_key_env] = creds["liblib_access_key"]
+            secrets[base.secret_key_env] = creds["liblib_secret_key"]
         if has_llm:
             secrets[base.llm_key_env] = creds["llm_api_key"]
-        has_tts = all(
-            creds.get(k) for k in ("tts_base_url", "tts_model", "tts_api_key", "tts_voice")
-        )
         if has_tts:
             secrets[base.tts_key_env] = creds["tts_api_key"]
         cfg = replace(
@@ -664,6 +705,7 @@ class DramaService:
             public_base_url=self.effective_public_base_url(),
             secrets=secrets,
             require_llm=False,
+            require_liblib_media=has_media,
             llm_base_url=creds.get("llm_base_url", "") if has_llm else "",
             llm_model=creds.get("llm_model", "") if has_llm else "",
             # 用户自填密钥一律走官方通道：不需要部署方配置任何工作流模板。
@@ -691,11 +733,17 @@ class DramaService:
         attach = getattr(fallback, "attach", None)
         if callable(attach):
             attach(self.media_store)
+        default = self.provider
+        deployment_media = default.media if isinstance(default, HybridDramaProvider) else default
+        media = real if has_media else deployment_media
+        default_text = getattr(default, "text", None)
+        if isinstance(default, RemoteDramaProvider) and default.cfg.llm_model:
+            default_text = default
         hybrid = HybridDramaProvider(
-            real,
+            media,
             fallback,
-            text=real if has_llm else None,
-            tts=real if cfg.tts_url else None,
+            text=real if has_llm else default_text,
+            tts=real if cfg.tts_url else getattr(default, "tts", None),
         )
         self._owner_providers[owner] = (fingerprint, hybrid)
         return hybrid
@@ -1498,6 +1546,9 @@ class DramaService:
         *,
         asset_type: str = "",
         asset_name: str = "",
+        view_asset_id: str = "",
+        look: str = "默认",
+        view: str = "",
     ) -> dict[str, Any]:
         """上传 BGM / 参考图。全程本地、不扣积分、不经过生成动作的账本。
 
@@ -1507,7 +1558,16 @@ class DramaService:
         lock = await self._lock_for(owner)
         async with lock:
             return await asyncio.to_thread(
-                self._upload_sync, owner, kind, name, data, asset_type, asset_name
+                self._upload_sync,
+                owner,
+                kind,
+                name,
+                data,
+                asset_type,
+                asset_name,
+                view_asset_id,
+                look,
+                view,
             )
 
     def _upload_sync(
@@ -1518,6 +1578,9 @@ class DramaService:
         data: bytes,
         asset_type: str,
         asset_name: str,
+        view_asset_id: str = "",
+        look: str = "默认",
+        view: str = "",
     ) -> dict[str, Any]:
         limit = UPLOAD_LIMITS.get(str(kind or ""))
         if limit is None:
@@ -1556,6 +1619,22 @@ class DramaService:
                 f"{limit['label']} 最多保留 {limit['max_count']} 个，请先删除旧文件",
                 409,
             )
+        slot = None
+        if view_asset_id or view:
+            proj = next(
+                (p for p in state["projects"] if p["id"] == state.get("activeProjectId")), None
+            )
+            if not proj or kind != "reference" or asset_type not in ("characters", "props"):
+                _fail("invalid_field", "请选择当前项目的角色或道具", 400)
+            target = next((a for a in proj["assets"][asset_type] if a["id"] == view_asset_id), None)
+            if target is None:
+                _fail("asset_missing", "参考图所属资产不存在", 404)
+            if self._blocking_work(state, target=f"asset:{view_asset_id}"):
+                _fail("target_busy", "该资产正在生成，完成后即可上传新视图", 409)
+            try:
+                slot = view_slot(target, view_key({"look": look, "view": view}))
+            except ValueError as exc:
+                _fail("invalid_field", str(exc), 400)
         try:
             saved = self.media_store.store(owner, str(limit["store_kind"]), data)
         except AppError as exc:
@@ -1572,7 +1651,10 @@ class DramaService:
         asset_type = str(asset_type or "").strip()
         bound_asset_id = ""
         pid = state.get("activeProjectId")
-        if kind == "reference" and asset_type in ASSET_TYPES:
+        if slot is not None:
+            slot["pending"] = saved["url"]
+            bound_asset_id = view_asset_id
+        elif kind == "reference" and asset_type in ASSET_TYPES:
             proj = next((x for x in state["projects"] if x["id"] == pid), None)
             if proj is not None:
                 label = str(asset_name or "").strip() or clean_name.rsplit(".", 1)[0]
@@ -1591,7 +1673,7 @@ class DramaService:
                         "imageUrl": "",
                     }
                     bucket.append(item)
-                # 写回资产后，`@角色:名字` 解析（_anchor_asset）与首帧（_first_frame）
+                # 写回资产后，`@角色:名字` 解析（_anchor_assets）与首帧（_first_frame）
                 # 会自动选中这张上传图，无需另开一条引用链路。
                 item["imageUrl"] = saved["url"]
                 item["sub"] = "上传参考图"
@@ -1652,6 +1734,7 @@ class DramaService:
                 bgm["url"], bgm["uploadId"] = "", ""
             for bucket in (proj.get("assets") or {}).values():
                 for asset in bucket:
+                    self._clear_reference_urls(asset, {url})
                     if asset.get("imageUrl") == url:
                         asset["imageUrl"] = ""
                         asset["sub"] = "草稿"
@@ -1659,6 +1742,16 @@ class DramaService:
         self._refresh_film_stale(state)
         self.media_store.remove(owner, url)
         return self.store.run(lambda db: self._write_state(db, owner, state))
+
+    @staticmethod
+    def _clear_reference_urls(asset: dict[str, Any], urls: set[str]) -> None:
+        for view in asset.get("referenceViews", []):
+            for field in ("approved", "pending"):
+                if view[field] in urls:
+                    view[field] = ""
+        asset["referenceViews"] = [
+            r for r in asset.get("referenceViews", []) if r["approved"] or r["pending"]
+        ]
 
     def _write_state(self, db: Any, owner: str, state: dict[str, Any]) -> dict[str, Any]:
         self.store.replace_in(db, owner, state)
@@ -1809,26 +1902,6 @@ class DramaService:
             "res": str(proj.get("res") or ""),
         }
 
-    @staticmethod
-    def _anchor_asset(proj: dict[str, Any], refs: Any) -> str:
-        """把镜头里的 `@角色:名字` 解析成已生成锚点图的资产 id。
-
-        只认有 imageUrl 的资产（generateAssetCandidates 真的产出过图）；
-        引用了但还没出图的不算锚点，避免把占位 SVG 当首帧传出去。
-        """
-        if not isinstance(refs, (list, tuple)):
-            return ""
-        buckets = {"@角色": "characters", "@场景": "scenes", "@道具": "props"}
-        assets = proj.get("assets") or {}
-        for ref in refs:
-            label, sep, name = str(ref).partition(":")
-            if not sep or label not in buckets:
-                continue
-            for item in assets.get(buckets[label]) or []:
-                if str(item.get("name") or "") == name.strip() and item.get("imageUrl"):
-                    return str(item["id"])
-        return ""
-
     @classmethod
     def _asset_request(cls, item: dict[str, Any], proj: dict[str, Any]) -> dict[str, Any]:
         req = dict(item)
@@ -1840,11 +1913,14 @@ class DramaService:
         cls, shot: dict[str, Any], proj: dict[str, Any], explicit: Any
     ) -> tuple[dict[str, Any], str | None]:
         req = dict(shot)
+        req["project_id"] = proj.get("id")
         req["project_settings"] = cls._project_settings(proj)
-        req["anchor_refs"] = [str(x) for x in (shot.get("refs") or [])]
-        anchor = cls._anchor_asset(proj, req["anchor_refs"])
-        req["anchor_asset_id"] = anchor
-        anchor_url = cls._asset_image(proj, anchor)
+        plan = reference_plan(proj.get("assets", {}), shot)
+        anchors = [row for row in plan if row["url"]]
+        req["anchor_refs"] = [row["ref"] for row in plan]
+        req["anchor_media_ids"] = list(dict.fromkeys(cls._media_id(row["url"]) for row in anchors))
+        req["anchor_asset_id"] = anchors[0]["assetId"] if anchors else ""
+        anchor_url = anchors[0]["url"] if anchors else ""
         req["anchor_media_id"] = cls._media_id(anchor_url)
         # 首帧优先级：用户显式选的形象图 > 这个镜头自己的关键帧 > @角色 解析出的锚点图。
         # 交给上游的必须是**文件编号**（素材地址里的 16 位 id），不是资产编号。
@@ -2013,6 +2089,21 @@ class DramaService:
         审核是纯函数、幂等，出网回来后 `_dispatch` 会被再跑一遍，重复审核无副作用。
         """
         self._moderate(name, c)
+        if name == "image-to-video":
+            project = c["project"]
+            if project is None:
+                _fail("project_missing", "当前项目不存在", 404)
+            args = c["args"]
+            shot_id = args[0] if args else None
+            shot = next((s for s in project["shots"] if s["id"] == shot_id), None)
+            if shot is None:
+                _fail("shot_missing", "镜头不存在", 404)
+            req, asset_id = self._shot_request(shot, project, args[1] if len(args) > 1 else None)
+            if not c.get("resume_charge") and not video_review_ready(
+                c["provider"], shot, req["first_frame_url"]
+            ):
+                _fail("first_frame_review_required", "14B 需要先在分镜页通过当前首帧", 409)
+            c["video_input"] = shot, req, asset_id
         price = self._effective_price(name, c["state"])
         if price is None:
             return self._dispatch_inner(name, c)
@@ -2091,7 +2182,8 @@ class DramaService:
         判据只有一个不变式：`Provider.name == "mock"`（见 providers/base.py）。
         必须从 ctx 取 Provider，不能读 `self.provider`：同进程多 owner 并发会串。
         """
-        return str(getattr(c.get("provider"), "name", "") or "") == "mock"
+        provider = c["provider"]
+        return getattr(provider, "media_name", provider.name) == "mock"
 
     def _afford(
         self,
@@ -2476,8 +2568,11 @@ class DramaService:
             # `"mock"` 是唯一表示本地模拟的名字（见 providers/base.py）。
             # 存 Provider.name 原值，不写厂商名/通道名：`_settle_legacy_tasks` 拿它做
             # 等值比较，记通道名会把同模式下正当在跑的任务误判成「切换模式遗留」退钱。
-            provider_name = str(getattr(c.get("provider"), "name", "") or "")
-            simulated = self._simulated_provider(c)
+            provider = c["provider"]
+            provider_name = getattr(provider, "source_names", {}).get(
+                BYOK_SCOPE_OF.get(name, ""), getattr(provider, "media_name", provider.name)
+            )
+            simulated = provider_name == "mock"
 
             self._afford(owner, proj, cap, what=name, simulated=simulated)
             self._check_credit_limits(s, price, price)
@@ -2555,6 +2650,13 @@ class DramaService:
         if rejected and self.audit_reject_action == "refund":
             # 部署方显式选了 refund：当拒审处理——退款，并把产物从项目里摘掉。
             # 钱和货必须同时收口，否则「钱退了却还看得见、导得出去」自相矛盾。
+            c["rejected_view_url"] = (
+                (payload or {}).get("image_url")
+                if len(c.get("args") or []) > 2
+                and str(charge.get("target", "")).startswith("asset:")
+                else None
+            )
+            c["rejected_video_url"] = (payload or {}).get("video_url")
             cleaned = self._discard_rejected_media(c, charge)
             self._refund_audit_reject(
                 c, charge, name, str(proj["id"]), points, balance, cleaned=cleaned
@@ -2707,8 +2809,15 @@ class DramaService:
             shot_id = target[len("shot:") :]
             holder = next((x for x in proj.get("shots", []) if x.get("id") == shot_id), None)
             if holder is not None:
-                url = str(holder.get("videoUrl") or "")
-                holder["videoUrl"] = ""
+                url = str(c.get("rejected_video_url") or holder.get("videoUrl") or "")
+                if holder.get("videoUrl") == url:
+                    holder["videoUrl"] = ""
+                holder["videoTakes"] = [t for t in holder.get("videoTakes", []) if t["url"] != url]
+                holder["videoSelections"] = [
+                    e
+                    for e in holder.get("videoSelections", [])
+                    if url not in (e["url"], e["previous"])
+                ]
         elif target.startswith("asset:"):
             asset_id = target[len("asset:") :]
             for bucket in (proj.get("assets") or {}).values():
@@ -2716,8 +2825,10 @@ class DramaService:
                 if holder is not None:
                     break
             if holder is not None:
-                url = str(holder.get("imageUrl") or "")
-                holder["imageUrl"] = ""
+                url = str(c.get("rejected_view_url") or holder.get("imageUrl") or "")
+                if holder.get("imageUrl") == url:
+                    holder["imageUrl"] = ""
+                self._clear_reference_urls(holder, {url})
         else:
             logger.warning("drama: audit reject cleanup skipped (unknown target %r)", target)
             return False
@@ -3006,7 +3117,11 @@ class DramaService:
         否则「任务批量出视频」与「单镜点生成视频」会拿不同的首帧。
         """
         if DramaService._task_kind(task) == "video":
-            size = str((proj or {}).get("ratio") or "")
+            size = str(
+                (task.get("videoInput") or {}).get("ratio") or (proj or {}).get("ratio") or ""
+            )
+            if req.get("_video_receipt") and not c.get("resume_charge"):
+                return prov.recover_video(req["_video_receipt"], req, size, owner=c["owner"])
             return prov.image_to_video(req, size, owner=c["owner"], first_frame=first_frame)
         return prov.keyframe(req, owner=c["owner"], first_frame=first_frame)
 
@@ -3051,6 +3166,13 @@ class DramaService:
                 and task["state"] in ("queued", "running")
                 and not task["settled"]
             ):
+                if (
+                    origin == "comfyui"
+                    and task.get("kind") == "video"
+                    and task.get("upstreamTaskId")
+                ):
+                    task.update(state="held", note="请切回原 ComfyUI 服务查询已提交的视频")
+                    continue
                 self._release_task_reserve(
                     s,
                     task,
@@ -3081,9 +3203,76 @@ class DramaService:
         if proj is None or shot is None:
             return {}, None, None, None
         req, asset_id = service._shot_request(shot, proj, None)
+        kind = service._task_kind(task)
+        req["seed"] = task.get("seed", shot.get(f"{kind}_seed", shot.get("seed")))
+        if req["seed"] is None and task.get("sourceProvider") == "comfyui":
+            # The task ID already contains random entropy and survives pump restarts.
+            # Keep an unseeded queued render reproducible before its first response.
+            req["seed"] = int.from_bytes(hashlib.sha256(task["id"].encode()).digest()[:6], "big")
+        key = "videoUrl" if kind == "video" else "imageUrl"
+        req["prompt"] = revision_prompt(
+            shot,
+            "video" if kind == "video" else "image",
+            shot.get(key, ""),
+            req.get("prompt") or req.get("desc", ""),
+        )
+        if kind != "video":
+            plan = reference_plan(proj["assets"], shot)
+            requested = [r for r in plan if r["view"] != "基础图" or r["look"] != "默认"]
+            if requested:
+                req["prompt"] += "\n本镜参考：" + "；".join(
+                    f"{r['ref']}（{r['look']}，{r['view']}）" for r in requested
+                )
+                first = next((r for r in requested if r["status"] == "已确认"), None)
+                if first:
+                    asset_id = first["url"]
+                    req.update(
+                        first_frame_url=asset_id, first_frame_asset_id=service._media_id(asset_id)
+                    )
         req["count"] = max(1, int(task.get("candidates") or 1))
+        if kind == "video":
+            source = task.get("videoInput") or {}
+            if source:
+                req.update(
+                    prompt=source["prompt"],
+                    first_frame_url=source["frame"],
+                    dur=source["duration"],
+                    seed=int(source["seed"]),
+                    project_settings=source["settings"],
+                )
+                asset_id = source["frame"]
+            req["_video_input"] = {
+                **input_record(req),
+                "currentFrame": source.get("currentFrame", shot.get("imageUrl") or ""),
+            }
+            if task.get("sourceProvider") == "comfyui" and task.get("idem"):
+                receipt = service.store.video_job(c["owner"], task)
+                if receipt:
+                    req["_video_receipt"] = receipt
+                    return req, None, proj, shot
+                req["_video_checkpoint"] = lambda receipt: service.store.checkpoint_video(
+                    c["owner"], task, receipt
+                )
         first_frame = service._first_frame(c["owner"], proj, asset_id)
         return req, first_frame, proj, shot
+
+    @staticmethod
+    def _legacy_video_choice(shot: dict[str, Any], url: str, reason: str) -> None:
+        before = shot.get("videoUrl") or ""
+        if before == url:
+            return
+        add_take(shot, {"video_url": url}, "")
+        if before:
+            decide_take(
+                shot,
+                {
+                    "action": "adopt",
+                    "url": url,
+                    "current": before,
+                    "reason": reason,
+                    "acknowledgeFrame": shot.get("imageUrl") or "",
+                },
+            )
 
     @staticmethod
     def _remember_media(shot: dict[str, Any], url: str, kind: str) -> None:
@@ -3161,8 +3350,16 @@ class DramaService:
         ledger = s["ledger"]
         if isinstance(outcome, BaseException) and not isinstance(outcome, dict):
             code = str(getattr(outcome, "code", type(outcome).__name__))
-            if self._unknown_outcome(outcome):
+            receipt = (
+                self.store.video_job(c["owner"], task)
+                if task.get("sourceProvider") == "comfyui" and kind == "video"
+                else None
+            )
+            known_job = (receipt or {}).get("job")
+            if self._unknown_outcome(outcome) or (known_job and code != "drama_generation_failed"):
                 task["state"], task["percent"] = "held", 0
+                if receipt:
+                    task["upstreamTaskId"] = known_job
                 # 与 `_hold_for_review` 同理：任务行只存一个错误码，上游原话要进日志，
                 # 否则「视频生成失败」在排障时等于没有信息。
                 logger.warning(
@@ -3186,6 +3383,10 @@ class DramaService:
                     f"{label}生成结果未知（{code}）：预占 {task['reserve']} 保留，"
                     "禁止自动重提；请管理员在任务中心「带原因释放」"
                 )
+                if task.get("upstreamTaskId") and task.get("sourceProvider") == "comfyui":
+                    task["note"] = (
+                        f"任务 {task['upstreamTaskId']} 已提交，预占保留。可查询原任务取回视频。"
+                    )
                 return
             detail = str(getattr(outcome, "message", outcome) or "")[:220]
             self._release_task_reserve(
@@ -3197,16 +3398,26 @@ class DramaService:
         payload = (outcome or {}).get("payload") or {}
         provider = str((outcome or {}).get("provider") or "")
         sample = bool(payload.get("sample"))
+        if shot is not None:
+            record_take(shot, kind, payload)
+        if payload.get("seed") is not None:
+            task["seed"] = payload["seed"]
+            if shot is not None:
+                shot[f"{kind}_seed"] = payload["seed"]
         if kind == "video":
             video_url = str(payload.get("video_url") or "")
             task["frames"] = [video_url] if video_url else []
             task["picked"] = 0 if video_url else None
             if shot is not None and video_url:
-                shot["videoUrl"] = video_url
-                self._remember_media(shot, video_url, "video")
-            task["upstreamTaskId"] = "vd-" + task["id"][-6:]
-            task["note"] = f"视频由 {provider} 产出并写回镜头；" + (
-                "示例，非模型生成" if sample else "真实 Provider 图生视频"
+                adopted = add_take(shot, payload, provider)
+                task["picked"] = 0 if adopted else None
+                if adopted:
+                    self._remember_media(shot, video_url, "video")
+            task["upstreamTaskId"] = payload.get("prompt_id") or payload.get("upstream_task_id")
+            task["note"] = (
+                f"视频由 {provider} 产出，"
+                + ("已采用；" if task["picked"] == 0 else "已加入候选；")
+                + ("示例，非模型生成" if sample else "真实 Provider 图生视频")
             )
         else:
             # 多候选：`image_urls` 是本次真正产出的全部候选；老 Provider / 老数据
@@ -3288,6 +3499,10 @@ class DramaService:
             for shot in proj.get("shots", []):
                 urls.add(str(shot.get("imageUrl") or ""))
                 urls.add(str(shot.get("videoUrl") or ""))
+                for take in shot.get("videoTakes", []):
+                    urls.update((take["url"], take.get("frame") or ""))
+                for event in shot.get("videoSelections", []):
+                    urls.update((event["url"], event["previous"]))
                 # 产物历史里的是可回退的旧版本，同样不能删。
                 for entry in shot.get("mediaHistory") or []:
                     urls.add(str((entry or {}).get("url") or ""))
@@ -3298,6 +3513,8 @@ class DramaService:
             for bucket in (proj.get("assets") or {}).values():
                 for asset in bucket:
                     urls.add(str(asset.get("imageUrl") or ""))
+                    for view in asset.get("referenceViews", []):
+                        urls.update((view["approved"], view["pending"]))
             audio = proj.get("audio") or {}
             urls.add(str((audio.get("bgm") or {}).get("url") or ""))
             for key in ("voices", "subtitles"):
@@ -3316,6 +3533,7 @@ class DramaService:
         # 一律从 ctx 取 Provider（通常是 _DeferredProvider 代理），不读 self.provider：
         # 不同 owner 的动作会并发跑在各自线程上，读实例属性拿到的可能是别人的代理。
         prov = c["provider"]
+        media_name = getattr(prov, "media_name", prov.name)
 
         def arg(i: int, default: Any = None) -> Any:
             return a[i] if len(a) > i else default
@@ -3621,6 +3839,25 @@ class DramaService:
             item = next((x for x in items if x["id"] == aid), _MISSING)
             if item is None:
                 _fail("asset_missing", "资产不存在", 404)
+            if "reviewView" in f:
+                data = _as_dict(f["reviewView"], "参考图审核")
+                try:
+                    slot = view_slot(item, view_key(data))
+                except ValueError as exc:
+                    _fail("invalid_field", str(exc), 400)
+                expected = item.get("imageUrl") if data.get("fromBase") is True else slot["pending"]
+                if not expected or expected != data.get("url") or not self._media_id(expected):
+                    _fail("stale_view", "参考图版本已变更，请重新查看", 409)
+                if data.get("decision") == "采用":
+                    slot["approved"] = expected
+                elif data.get("decision") != "弃用" or data.get("fromBase"):
+                    _fail("invalid_field", "请选择待审图片及有效结论", 400)
+                if not data.get("fromBase"):
+                    slot["pending"] = ""
+                item["referenceViews"] = [
+                    r for r in item["referenceViews"] if r["approved"] or r["pending"]
+                ]
+                return None
             label = "@角色" if typ == "characters" else ("@场景" if typ == "scenes" else "@道具")
             new_name = str(f.get("name") or "").strip()
             if new_name and new_name != item["name"]:
@@ -3629,6 +3866,10 @@ class DramaService:
                 old_token, new_token = f"{label}:{item['name']}", f"{label}:{new_name}"
                 for shot in need_project()["shots"]:
                     shot["refs"] = [new_token if r == old_token else r for r in shot["refs"]]
+                    if typ == "props":
+                        for beat in shot.get("propBeats", []):
+                            if beat["prop"] == item["name"]:
+                                beat["prop"] = new_name
                 item["name"] = new_name
             for key in ("sub", "voice", "note", "prompt"):
                 if f.get(key) is not None:
@@ -3655,7 +3896,14 @@ class DramaService:
                 )
             label = "@角色" if typ == "characters" else ("@场景" if typ == "scenes" else "@道具")
             used = sum(
-                1 for sh in need_project()["shots"] if f"{label}:{item['name']}" in sh["refs"]
+                1
+                for sh in need_project()["shots"]
+                if f"{label}:{item['name']}" in sh["refs"]
+                or any(n["assetId"] == aid for n in sh.get("referenceNeeds", []))
+                or (
+                    typ == "props"
+                    and any(b["prop"] == item["name"] for b in sh.get("propBeats", []))
+                )
             )
             if used:
                 _fail("asset_in_use", f"该资产被 {used} 个镜头引用，请先移除引用", 409)
@@ -3677,7 +3925,44 @@ class DramaService:
                 return None
             # A1：项目设定（比例 / 画风 / 分辨率）随请求一起交给 Provider，
             # 不再只躺在项目设定页。传副本，别把生成的辅助字段写回业务 state。
-            result = prov.asset_candidates(self._asset_request(item, proj), owner=c["owner"])
+            req = self._asset_request(item, proj)
+            options = arg(2)
+            if options is not None:
+                try:
+                    slot_key = view_key(options)
+                    view_slot(item, slot_key, create=False)
+                except ValueError as exc:
+                    _fail("invalid_field", str(exc), 400)
+                source = options.get("source")
+                valid_sources = [
+                    item.get("imageUrl"),
+                    *(r["approved"] for r in item["referenceViews"]),
+                ]
+                frame = (
+                    self._first_frame(c["owner"], proj, source)
+                    if source in valid_sources and source
+                    else None
+                )
+                if not frame and not c.get("resume_charge"):
+                    _fail("missing_reference", "请先选择本项资产的基础图或已确认视图", 409)
+                req.update(
+                    prompt=f"{item['prompt']}\n以参考图保持身份和外形。造型或状态：{slot_key[0]}。"
+                    f"只画{slot_key[1]}的单幅参考图，主体清晰，背景简洁。",
+                    anchor_asset_id=item["id"],
+                    first_frame_asset_id=self._media_id(source),
+                    anchor_media_ids=[self._media_id(source)],
+                    count=1,
+                    seed=None,
+                )
+                result = prov.keyframe(req, owner=c["owner"], first_frame=frame)
+                url = result["payload"].get("image_url")
+                if not self._media_id(url):
+                    _fail("missing_reference", "生成结果缺少参考图", 502)
+                view_slot(item, slot_key)["pending"] = url
+                result["payload"]["asset_id"] = item["id"]
+                self._media(c, result, proj["id"])
+                return result
+            result = prov.asset_candidates(req, owner=c["owner"])
             item["seed"] = result["payload"]["seed"]
             # 真实候选图必须回写到资产本身，否则前端资产卡只能继续画 SVG 占位
             # 。mock 的 image_url 为 None，因此离线行为不变。
@@ -3727,7 +4012,14 @@ class DramaService:
             f = _as_dict(arg(0), "addShot 的参数") if name == "addShot" else {}
             shot = {
                 "id": _uid("S"),
-                "dur": _as_int(f.get("dur") or 3, "dur", 1),
+                **{
+                    key: _generation_seed(f[key])
+                    for key in ("keyframe_seed", "video_seed")
+                    if key in f
+                },
+                "dur": _as_int(
+                    f.get("dur") or getattr(self.remote_template, "shot_seconds", 3), "dur", 1
+                ),
                 "size": f.get("size") or "中景",
                 "desc": f.get("desc") or "待补充画面描述",
                 "prompt": f.get("prompt") or "",
@@ -3738,6 +4030,18 @@ class DramaService:
                 "dirty": False,
                 "videoUrl": "",
             }
+            if "propBeats" in f:
+                try:
+                    shot["propBeats"] = prop_beats(f["propBeats"])
+                except ValueError as exc:
+                    _fail("invalid_field", str(exc), 400)
+            if "referenceNeeds" in f:
+                try:
+                    shot["referenceNeeds"] = reference_needs(
+                        f["referenceNeeds"], asset_aliases(proj["assets"])
+                    )
+                except ValueError as exc:
+                    _fail("invalid_field", str(exc), 400)
             if name == "insertShotBefore":
                 index = next(
                     (i for i, x in enumerate(proj["shots"]) if x["id"] == arg(0)), _MISSING
@@ -3749,6 +4053,34 @@ class DramaService:
                 proj["shots"].append(shot)
             proj["timeline"]["order"] = [x["id"] for x in proj["shots"]]
             return shot
+        if name == "decideVideoTake":
+            proj = need_project()
+            shot = next((x for x in proj["shots"] if x["id"] == arg(0)), None)
+            if shot is None:
+                _fail("shot_missing", "镜头不存在", 404)
+            data = _as_dict(arg(1), "选片")
+            url = decide_take(shot, data)
+            if data["action"] != "reject":
+                self._remember_media(shot, url, "video")
+            return url
+        if name == "reviewShotTake":
+            proj = need_project()
+            shot = next((x for x in proj["shots"] if x["id"] == arg(0)), None)
+            if shot is None:
+                _fail("shot_missing", "镜头不存在", 404)
+            data = _as_dict(arg(1), "审片记录")
+            kind = data.get("kind")
+            current = shot.get("imageUrl" if kind == "image" else "videoUrl")
+            if not current or data.get("version") != current:
+                _fail("stale_review", "画面版本已变，请查看当前素材再提交审片结论", 409)
+            try:
+                prior = current_review(shot, kind, current) if isinstance(kind, str) else None
+                duration = (prior or {}).get("duration", shot["dur"])
+                review = make_review(kind, current, data, duration)
+            except ValueError as exc:
+                _fail("invalid_field", str(exc), 400)
+            shot["takeReviews"] = [*shot.get("takeReviews", []), review][-100:]
+            return review
         if name == "updateShot":
             proj = need_project()
             shot = next((x for x in proj["shots"] if x["id"] == arg(0)), _MISSING)
@@ -3756,11 +4088,28 @@ class DramaService:
                 return None
             f = arg(1, {}) or {}
             shot["dur"] = _as_int(f.get("dur") or shot["dur"], "dur", 1)
+            if "propBeats" in f:
+                try:
+                    shot["propBeats"] = prop_beats(f["propBeats"])
+                except ValueError as exc:
+                    _fail("invalid_field", str(exc), 400)
+            if "referenceNeeds" in f:
+                try:
+                    shot["referenceNeeds"] = reference_needs(
+                        f["referenceNeeds"], asset_aliases(proj["assets"])
+                    )
+                except ValueError as exc:
+                    _fail("invalid_field", str(exc), 400)
+            for key in ("keyframe_seed", "video_seed"):
+                if key in f:
+                    shot[key] = _generation_seed(f[key])
             for key in ("size", "desc", "line", "move"):
                 if f.get(key) is not None:
                     shot[key] = f[key]
-            shot["prompt"] = f.get("prompt") or ""
-            shot["refs"] = [x for x in str(f.get("refs") or "").replace(",", " ").split() if x]
+            if "prompt" in f:
+                shot["prompt"] = f.get("prompt") or ""
+            if "refs" in f:
+                shot["refs"] = [x for x in str(f.get("refs") or "").replace(",", " ").split() if x]
             return None
         if name == "deleteShot":
             proj = need_project()
@@ -3827,11 +4176,28 @@ class DramaService:
                     "想保留的镜头请先锁定；确认丢弃请带上 discardGenerated=true 再提交。",
                     409,
                 )
-            result = prov.resplit_shots(proj["script"]["layers"], owner=c["owner"])
+            request = dict(proj["script"]["layers"], asset_catalog=asset_catalog(proj))
+            if "shot_seconds" in opts:
+                request["shot_seconds"] = _as_int(opts["shot_seconds"], "shot_seconds", 1)
+            if "shot_count" in opts:
+                request["shot_count"] = _as_int(opts["shot_count"], "shot_count", 1)
+                if request["shot_count"] > 24:
+                    _fail("invalid_request", "最多支持 24 个镜头")
+            if "total_seconds" in opts:
+                request["total_seconds"] = _as_int(opts["total_seconds"], "total_seconds", 1)
+            result = prov.resplit_shots(request, owner=c["owner"])
+            # 回放期间用户可能重命名或删除资产；失效的引用不能写入新分镜。
+            current_refs = {entry["ref"] for entry in request["asset_catalog"]}
+            if any(
+                ref not in current_refs
+                for shot in result["payload"]["shots"]
+                for ref in shot.get("refs", [])
+            ):
+                _fail("asset_refs_changed", "分镜引用的资产已变更，请重新生成", 409)
             for index, draft in enumerate(result["payload"]["shots"]):
                 item = dict(draft) | {
                     "id": _uid("S"),
-                    "refs": [],
+                    "refs": list(draft.get("refs") or []),
                     "state": "draft",
                     "dirty": False,
                     "videoUrl": "",
@@ -3883,7 +4249,7 @@ class DramaService:
                     and self._task_kind(t) == "keyframe"
                     and t["state"] not in ("failed", "released", "cancelled")
                     # 示例模式留下的任务不挡真实生成（反之亦然）
-                    and str(t.get("sourceProvider") or prov.name) == prov.name
+                    and str(t.get("sourceProvider") or media_name) == media_name
                     for t in s["tasks"]
                 )
             ]
@@ -3941,7 +4307,7 @@ class DramaService:
                         "idem": _uid("IK"),
                         "chargeId": _uid("C"),
                         "upstreamTaskId": None,
-                        "sourceProvider": prov.name,
+                        "sourceProvider": media_name,
                         "note": f"预占 {per_reserve} / 预计实际 {per_cost}；"
                         "等待 Provider 产出关键帧",
                         "createdAt": time.strftime("%m-%d %H:%M", time.localtime()),
@@ -3969,6 +4335,37 @@ class DramaService:
                 ids = [str(x) for x in raw]
             else:
                 _fail("invalid_field", "镜头 id 必须是数组", 400)
+            options = _as_dict(arg(1) or {}, "单镜候选")
+            manual = bool(options)
+            token = options.get("token", "")
+            if not isinstance(token, str) or len(token) > 128:
+                _fail("invalid_field", "提交标识无效", 400)
+            if token and len(ids) == 1:
+                existing = next(
+                    (
+                        t
+                        for t in s["tasks"]
+                        if t["projectId"] == proj["id"]
+                        and t["shotId"] == ids[0]
+                        and (t.get("videoInput") or {}).get("token") == token
+                    ),
+                    None,
+                )
+                if existing:
+                    return {"queued": 1, "reserve": 0, "skipped": [], "existing": existing["id"]}
+            if manual and (len(ids) != 1 or options.get("mode") != "candidate"):
+                _fail("invalid_field", "每次只能给一个镜头追加一版", 400)
+            ids = list(dict.fromkeys(ids))
+            override_seed = options.get("seed")
+            if isinstance(override_seed, str) and re.fullmatch(r"[0-9]{1,20}", override_seed):
+                override_seed = int(override_seed)
+            if override_seed is not None:
+                override_seed = _generation_seed(override_seed)
+            motion = options.get("prompt")
+            if motion is not None and (
+                not isinstance(motion, str) or not motion.strip() or len(motion) > 6000
+            ):
+                _fail("invalid_field", "动作提示需为 1 至 6000 字文本", 400)
             shots = {x["id"]: x for x in proj["shots"]}
             # 显式点名的镜头不存在 = 客户端拿错了 id，直接 404；
             # 不静默跳过（否则用户以为这一镜进了队列，钱却没预占它的份）。
@@ -3979,18 +4376,40 @@ class DramaService:
             todo: list[str] = []
             for sid in ids:
                 shot = shots[sid]
+                if (
+                    manual
+                    and "current" in options
+                    and options["current"] != (shot.get("videoUrl") or "")
+                ):
+                    _fail("stale_take", "采用版已变化，请刷新", 409)
+                if manual and options.get("frame", shot.get("imageUrl")) != shot.get("imageUrl"):
+                    _fail("stale_take", "首帧已变化，请重新比较", 409)
                 if not str(shot.get("imageUrl") or ""):
                     skipped.append({"shotId": sid, "reason": "no_keyframe"})
+                    continue
+                if not video_review_ready(prov, shot, shot["imageUrl"]):
+                    skipped.append({"shotId": sid, "reason": "needs_review"})
                     continue
                 busy = any(
                     self._task_kind(t) == "video"
                     and t["projectId"] == proj["id"]
                     and t["shotId"] == sid
-                    and t["state"] not in ("failed", "released", "cancelled")
-                    and str(t.get("sourceProvider") or prov.name) == prov.name
+                    and (
+                        t["state"] in ("queued", "running", "in_flight", "held")
+                        or (
+                            not manual
+                            and t["state"] == "succeeded"
+                            and str(t.get("sourceProvider") or media_name) == media_name
+                        )
+                    )
                     for t in s["tasks"]
                 )
-                if busy:
+                if busy or any(
+                    ch["state"] in UNSETTLED_CHARGE_STATES
+                    and ch.get("target") == "shot:" + sid
+                    and ch.get("projectId") == proj["id"]
+                    for ch in s.get("charges", [])
+                ):
                     # held 也算 busy：上游可能已经执行，再提一次就是二次扣费。
                     skipped.append({"shotId": sid, "reason": "busy"})
                     continue
@@ -4020,6 +4439,27 @@ class DramaService:
                 projectId=proj["id"],
             )
             for sid in todo:
+                source = shots[sid]
+                req, _ = self._shot_request(source, proj, options.get("assetId"))
+                if not video_review_ready(prov, source, req["first_frame_url"]):
+                    _fail("first_frame_review_required", "14B 需要先通过当前首帧", 409)
+                req["prompt"] = (
+                    motion
+                    if motion is not None
+                    else revision_prompt(
+                        source,
+                        "video",
+                        source.get("videoUrl", ""),
+                        req.get("prompt") or req.get("desc", ""),
+                    )
+                )
+                req["seed"] = (
+                    override_seed
+                    if override_seed is not None
+                    else secrets.randbits(53)
+                    if manual
+                    else source.get("video_seed", secrets.randbits(53))
+                )
                 s["tasks"].append(
                     {
                         "id": _uid("T"),
@@ -4027,6 +4467,13 @@ class DramaService:
                         "shotId": sid,
                         "type": "视频 i2v",
                         "kind": "video",
+                        "videoInput": {
+                            **input_record(req),
+                            "settings": req["project_settings"],
+                            "ratio": proj["ratio"],
+                            "currentFrame": source.get("imageUrl"),
+                            "token": token,
+                        },
                         "state": "queued",
                         "percent": 0,
                         "reserve": cap,
@@ -4038,7 +4485,7 @@ class DramaService:
                         "idem": _uid("IK"),
                         "chargeId": _uid("C"),
                         "upstreamTaskId": None,
-                        "sourceProvider": prov.name,
+                        "sourceProvider": media_name,
                         "note": f"预占 {cap} / 预计实际 {price}；等待 Provider 产出视频",
                         "createdAt": time.strftime("%m-%d %H:%M", time.localtime()),
                     }
@@ -4049,7 +4496,7 @@ class DramaService:
             #   首趟：选一条 queued -> 标 in_flight 落库 -> 出网（锁外）
             #   续跑：回放结果 -> 写回镜头产物 -> 按既有预占/结算/退还规则结算
             # 不再有「percent += 22 然后写死 frames = numeric*7+i」的本地模拟。
-            provider_name = str(getattr(prov, "name", "") or "")
+            provider_name = media_name
             self._settle_legacy_tasks(s, provider_name)
             # 待确认积分自动结算：带上游任务编号的 pending_review 凭据问一次解析器，
             # succeeded / failed 走与 resolveCharge 完全相同的资金路径；没有编号
@@ -4089,6 +4536,18 @@ class DramaService:
                 f"{self._kind_label(task)}已提交给 {provider_name} Provider，等待结果（预占保留）"
             )
             req, first_frame, task_proj, task_shot = self._keyframe_request(self, c, s, task)
+            if req.get("_video_receipt") and (
+                not req["_video_receipt"].get("job") or media_name != "comfyui"
+            ):
+                task.update(state="held", note="原任务编号或服务待复核，已保留预占。")
+                return any(t["state"] in ("queued", "running") for t in s["tasks"])
+            if (
+                self._task_kind(task) == "video"
+                and not req.get("_video_receipt")
+                and not video_review_ready(prov, req, req.get("first_frame_url", ""))
+            ):
+                self._release_task_reserve(s, task, "当前首帧待审，14B 视频任务已取消")
+                return any(t["state"] in ("queued", "running") for t in s["tasks"])
             try:
                 item = self._invoke_task(c, prov, task, req, first_frame, task_proj)
             except _DeferredCall as exc:
@@ -4102,7 +4561,7 @@ class DramaService:
 
         if name == "reconcileMode":
             # 服务启动 / 切换 Provider 时由 start() 调用；也可显式触发排障。
-            return self._settle_legacy_tasks(s, str(getattr(prov, "name", "") or ""))
+            return self._settle_legacy_tasks(s, media_name)
         if name == "injectFault":
             task = next((t for t in s["tasks"] if t["id"] == arg(0)), _MISSING)
             if task is None:
@@ -4144,6 +4603,12 @@ class DramaService:
                 _fail("task_settled", "已结算 / 已释放 / 已取消的任务不能再取消", 409)
             if task["state"] not in ("queued", "running", "draft", "quoted"):
                 _fail("not_cancellable", f"当前状态 {task['state']} 不能取消", 409)
+            if (
+                task.get("sourceProvider") == "comfyui"
+                and task.get("kind") == "video"
+                and self.store.video_job(c["owner"], task)
+            ):
+                _fail("job_already_submitted", "视频已提交，请先查询原任务结果", 409)
             reason = str(arg(1) or "").strip() or "用户主动取消"
             reserve = int(task.get("reserve") or 0)
             task["state"], task["percent"] = "cancelled", 0
@@ -4194,6 +4659,21 @@ class DramaService:
             task = next((t for t in s["tasks"] if t["id"] == arg(0)), _MISSING)
             if task is None:
                 _fail("task_missing", "任务不存在", 404)
+            if (
+                task["state"] == "held"
+                and task.get("kind") == "video"
+                and task.get("sourceProvider") == "comfyui"
+            ):
+                receipt = self.store.video_job(c["owner"], task)
+                if not receipt or not receipt.get("job") or media_name != "comfyui":
+                    _fail("job_unknown", "未能确认原服务任务号，保留预占待复核", 409)
+                task.update(
+                    state="running",
+                    percent=0,
+                    upstreamTaskId=receipt["job"],
+                    note="已排队查询原任务结果",
+                )
+                return None
             if task["state"] == "held":
                 # held = 上游可能已经执行过：再提交一次就是**第二次花上游的钱**。
                 # 所以这里只重新排队、不动预占（它本来就还冻着），并把代价写进备注。
@@ -4238,10 +4718,12 @@ class DramaService:
                 projectId=task["projectId"],
                 taskId=task["id"],
             )
+            if task.get("sourceProvider") == "comfyui" and task.get("kind") == "video":
+                task["idem"] = _uid("IK")
             task["reserve"] = cap
             task["cost"] = unit_cost
             task["state"], task["percent"] = "queued", 0
-            task["sourceProvider"] = prov.name
+            task["sourceProvider"] = media_name
             task["note"] = "重试同一 upstream task_id，不重新提交生成；已重新预占 cap"
             return None
         if name == "pickFrame":
@@ -4269,7 +4751,7 @@ class DramaService:
             )
             if target is not None:
                 if self._task_kind(task) == "video":
-                    target["videoUrl"] = chosen
+                    self._legacy_video_choice(target, chosen, "从任务产物中选择")
                     self._remember_media(target, chosen, "video")
                 else:
                     target["imageUrl"] = chosen
@@ -4300,7 +4782,7 @@ class DramaService:
                 )
             kind = "video" if str((entry or {}).get("kind") or "") == "video" else "image"
             if kind == "video":
-                shot["videoUrl"] = url
+                self._legacy_video_choice(shot, url, "从历史版本恢复")
             else:
                 shot["imageUrl"] = url
             # 恢复本身也是一次「换成这个产物」：必须记进历史，否则恢复不可撤销。
@@ -4358,7 +4840,7 @@ class DramaService:
                     "idem": _uid("IK"),
                     "chargeId": _uid("C"),
                     "upstreamTaskId": None,
-                    "sourceProvider": prov.name,
+                    "sourceProvider": media_name,
                     "note": "重抽：新任务新预占，等待 Provider 产出关键帧",
                     "createdAt": time.strftime("%m-%d %H:%M", time.localtime()),
                 }
@@ -4424,6 +4906,14 @@ class DramaService:
                             dropped += 1
                 for bucket in (proj.get("assets") or {}).values():
                     for item in bucket:
+                        sample_views = {
+                            r[k]
+                            for r in item.get("referenceViews", [])
+                            for k in ("pending", "approved")
+                            if sample(r[k])
+                        }
+                        self._clear_reference_urls(item, sample_views)
+                        dropped += len(sample_views)
                         if sample(item.get("imageUrl")):
                             item["imageUrl"] = ""
                             dropped += 1
@@ -4692,7 +5182,7 @@ class DramaService:
                     "现有成片不再对应当前内容。请在时间线重新执行「预览成片（合成）」后再导出。",
                     409,
                 )
-            offline = prov.name == "mock"
+            offline = media_name == "mock"
             record = {
                 "id": _uid("ex"),
                 "time": time.strftime("%m-%d %H:%M", time.localtime()),
@@ -4818,24 +5308,27 @@ class DramaService:
             return item
         if name == "image-to-video":
             proj = need_project()
-            shot = next((x for x in proj["shots"] if x["id"] == arg(0)), _MISSING)
-            if shot is None:
-                _fail("shot_missing", "镜头不存在", 404)
-            # A1/A2：项目设定 + @角色 引用进请求参数；首帧按
-            # 显式 assetId -> @角色/场景/道具 对应的已生成锚点图 -> 无 取。
-            # 传副本，避免把只供 Provider 消费的字段写回业务 state。
-            req, asset_id = self._shot_request(shot, proj, arg(1))
+            shot, req, asset_id = c["video_input"]
             # 传 bytes 而不是 URL：上游节点只接受图片本体，本地 URL 出不了网。
+            req["prompt"] = revision_prompt(
+                shot, "video", shot.get("videoUrl", ""), req.get("prompt") or req.get("desc", "")
+            )
+            req["seed"] = shot.get("video_seed", shot.get("seed"))
+            if arg(2) is not None:
+                req["seed"] = _generation_seed(arg(2))
+            req["_video_input"] = {**input_record(req), "currentFrame": shot.get("imageUrl") or ""}
             first_frame = self._first_frame(c["owner"], proj, asset_id)
             item = prov.image_to_video(
                 req, proj["ratio"], owner=c["owner"], first_frame=first_frame
             )
             # 真实 Provider 会产出本地视频 URL；写回镜头才能被「预览成片」的合成
             # 步骤引用。mock 的 video_url 为 None，因此离线路径行为不变。
+            record_take(shot, "video", item["payload"])
+            if item["payload"].get("seed") is not None:
+                shot["video_seed"] = item["payload"]["seed"]
             if item["payload"].get("video_url"):
-                shot["videoUrl"] = str(item["payload"]["video_url"])
-                # 写回即记历史：否则再生成一次就永远回不到这一版（文件还在，地址没了）。
-                self._remember_media(shot, str(item["payload"]["video_url"]), "video")
+                if add_take(shot, item["payload"], item.get("provider", "")):
+                    self._remember_media(shot, str(item["payload"]["video_url"]), "video")
             # 离线示例视频带一张同内容的封面图，镜头卡可以直接预览；
             # 真实 Provider 的 cover_url 可能是外部地址，不写进本地素材字段。
             if item["payload"].get("sample") and item["payload"].get("cover_url"):

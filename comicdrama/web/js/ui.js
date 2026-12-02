@@ -28,8 +28,7 @@
   A.closeDrawer = function(){ document.getElementById("drawer").className = "drawer"; };
   /* 窄屏（≤1024）侧栏是覆盖式抽屉，Esc 关掉浮层时一并收起，避免挡住内容。 */
   A.closeNav = function(){
-    if(typeof A.isNarrow !== "function" || !A.isNarrow() || A.DB.ui.navClosed) return;
-    A.DB.ui.navClosed = true; A.renderNav();
+    document.querySelectorAll(".nav-menu[open]").forEach(function(menu){menu.open = false;});
   };
 
   /* ---- 表单控件 ---- */
@@ -39,6 +38,7 @@
       + 'type="'+(opts.type||"text")+'" value="'+A.esc(value==null?"":value)+'"'
       + (opts.placeholder ? ' placeholder="'+A.esc(opts.placeholder)+'"' : "")
       + (opts.min != null ? ' min="'+opts.min+'"' : "")
+      + (opts.step != null ? ' step="'+A.esc(opts.step)+'"' : "")
       + (opts.max != null ? ' max="'+opts.max+'"' : "") + '></div>';
   };
   A.fSelect = function(label, name, options, value){
@@ -72,6 +72,7 @@
   /* ---- 模态框 ---- */
   A._modalSubmit = null;
   A.openModal = function(cfg){
+    if(A.stopTakePreview) A.stopTakePreview();
     var mask = document.getElementById("modal-mask"), box = document.getElementById("modal");
     box.innerHTML = '<h2>'+A.esc(cfg.title)+'</h2>'
       + (cfg.note ? '<div class="notice">'+cfg.note+'</div>' : "")
@@ -84,6 +85,7 @@
     mask.hidden = false;
   };
   A.closeModal = function(){
+    if(A.stopTakePreview) A.stopTakePreview();
     document.getElementById("modal-mask").hidden = true;
     A._modalSubmit = null;
   };

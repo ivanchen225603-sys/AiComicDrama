@@ -244,7 +244,7 @@ async def test_text_and_voice_keys_only_free_their_own_scope(service: DramaServi
     assert cfg["keyframe_price"] > 0
 
 
-async def test_charged_price_matches_the_downloaded_price(service: DramaService):
+async def test_charged_price_matches_the_downloaded_price(service: DramaService, monkeypatch):
     """界面说免费的那一条，扣费必须真的免费——两边共用 BYOK_SCOPE_OF。"""
     service.credentials.save(
         "local",
@@ -257,8 +257,11 @@ async def test_charged_price_matches_the_downloaded_price(service: DramaService)
     cfg = await service.config("local")
     assert cfg["prices"]["script-doctor"] == 0
 
+    text = service.provider_for("local").text
+    monkeypatch.setattr(text, "_chat", lambda *args: {"findings": ["补充对白"]})
     before = (await service.state("local"))["ledger"]
-    await act(service, "script-doctor")
+    response = await act(service, "script-doctor")
+    assert response["result"]["provider"] == "remote"
     after = (await service.state("local"))["ledger"]
     assert after["balance"] == before["balance"], "自带文本模型时不该扣平台积分"
 

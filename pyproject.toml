@@ -25,7 +25,7 @@ comic-drama = "comicdrama.__main__:main"
 include = ["comicdrama*"]
 
 [tool.setuptools.package-data]
-comicdrama = ["web/*", "web/**/*"]
+comicdrama = ["web/*", "web/**/*", "providers/workflows/*.json"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

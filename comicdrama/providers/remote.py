@@ -34,9 +34,10 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from ..compose import (
     FilmPlan,
@@ -55,19 +56,11 @@ from ..liblib.rate_limiter import RateLimiter
 from ..media_store import DramaMediaStore
 from ..sample_media import dimensions, prompt_with_settings
 from .base import result
+from .structured import answer_content, opening, storyboard
 
 logger = logging.getLogger(__name__)
 
-_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
-_SHOT_DEFAULTS: dict[str, Any] = {
-    "dur": 3,
-    "size": "中近景",
-    "desc": "",
-    "prompt": "",
-    "line": "",
-    "move": "微推",
-    "refs": [],
-}
+_T = TypeVar("_T")
 
 # ---------------------------------------------------------------- seedreamV4 尺寸口径
 # 官方文生图（seedreamV4）接受的总像素区间，**已实测**：
@@ -242,6 +235,8 @@ class RemoteDramaConfig:
     secrets: dict[str, str] = field(default_factory=dict, repr=False)
     # 文本模型是否必需。按能力组合的部署里文本可以回落到内置规则，此时不要求配置。
     require_llm: bool = True
+    require_liblib_media: bool = True
+    shot_seconds: int = 3
 
 
 class RemoteDramaProvider:
@@ -250,12 +245,14 @@ class RemoteDramaProvider:
     def __init__(self, config: RemoteDramaConfig, media_store: DramaMediaStore) -> None:
         if config.require_llm and (not config.llm_base_url or not config.llm_model):
             raise ValueError("remote drama provider requires an LLM endpoint and model")
-        if config.t2i_channel == "official":
+        if config.require_liblib_media and config.t2i_channel == "official":
             # 官方通道不用工作流的模板/提示词节点，但必须有官方模板 UUID。
             # 要求工作流模板等于把「只想用官方文生图」的部署挡在启动之外。
             if not config.t2i_official_template_uuid:
                 raise ValueError("official t2i requires a templateUuid for seedreamV4")
-        elif not config.t2i_template_uuid or not config.t2i_prompt_node:
+        elif config.require_liblib_media and (
+            not config.t2i_template_uuid or not config.t2i_prompt_node
+        ):
             raise ValueError("remote drama provider requires a t2i templateUuid and prompt node")
         self.cfg = config
         self.media_store = media_store
@@ -304,7 +301,9 @@ class RemoteDramaProvider:
         try:
             envelope = json.loads(raw)
             content = envelope["choices"][0]["message"]["content"]
-            parsed = json.loads(_FENCE.sub("", content.strip()))
+            if not isinstance(content, str):
+                raise ValueError("missing message content")
+            parsed = json.loads(answer_content(content))
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             # 充值后第一件要核对的就是这里：端点是否支持 json_object、包装形态如何。
             raise AppError(
@@ -315,6 +314,23 @@ class RemoteDramaProvider:
         if not isinstance(parsed, dict) or any(k not in parsed for k in required):
             raise AppError("drama_llm_payload", f"LLM JSON missing required keys {required}", 502)
         return parsed
+
+    def _validated_chat(
+        self, system: str, user: str, key: str, validate: Callable[[dict[str, Any]], _T]
+    ) -> _T:
+        for attempt in range(2):
+            try:
+                return validate(self._chat(system, user, (key,)))
+            except AppError as exc:
+                if exc.code not in {"drama_llm_shape", "drama_llm_payload"} or attempt:
+                    raise
+                detail = exc.message
+            except ValueError as exc:
+                if attempt:
+                    raise AppError("drama_llm_payload", str(exc), 502) from exc
+                detail = str(exc)
+            system += f"\n上次输出未通过校验：{detail}。重新输出完整 JSON。"
+        raise AssertionError("unreachable")
 
     def _pick_voice(self, character: str, fallback: str) -> str:
         voices = [v for v in self.cfg.tts_voices if v]
@@ -727,17 +743,14 @@ class RemoteDramaProvider:
         )
 
     def creative_start(self, kind: str, text: str, *, owner: str) -> dict[str, Any]:
-        data = self._chat(
+        layers = self._validated_chat(
             "你是短剧编剧。只输出 JSON："
             '{"layers":{"logline":"...","outline":"...","body":"..."}}。'
-            "body 用【场景 N · 地点 · 时间】分场，含对白行「角色：台词」。",
+            "三个字段均为非空字符串。body 分场并含对白行「角色：台词」。",
             json.dumps({"kind": kind, "text": text}, ensure_ascii=False),
-            ("layers",),
+            "layers",
+            opening,
         )
-        layers = data["layers"]
-        for key in ("logline", "outline", "body"):
-            if key not in layers:
-                raise AppError("drama_llm_payload", f"creative-start layers missing {key}", 502)
         return result(
             self.name,
             "creative-start",
@@ -776,25 +789,43 @@ class RemoteDramaProvider:
         )
 
     def resplit_shots(self, layers: dict[str, Any], *, owner: str) -> dict[str, Any]:
-        data = self._chat(
-            "把剧本拆成分镜。只输出 JSON："
-            '{"shots":[{"dur":3,"size":"中近景","desc":"..","prompt":"..",'
-            '"line":"..","move":"微推"}]}，最多 24 条。',
-            json.dumps(layers, ensure_ascii=False),
-            ("shots",),
+        layers = dict(layers)
+        seconds = layers.get("shot_seconds", self.cfg.shot_seconds)
+        count = layers.get("shot_count")
+        total = layers.get("total_seconds", count * seconds if count else 30)
+        count = count or (total + seconds - 1) // seconds
+        if not 1 <= count <= 24 or count > total:
+            raise AppError(
+                "invalid_storyboard_timing",
+                "时长须能排入 1 至 24 个正整数秒镜头，请调整镜数或单镜秒数",
+                422,
+            )
+        base, extra = divmod(total, count)
+        layers.update(
+            shot_count=count,
+            total_seconds=total,
+            durations=[base + int(i < extra) for i in range(count)],
         )
-        raw_shots = data.get("shots", [])[:24]
-        shots = []
-        for index, item in enumerate(raw_shots):
-            if not isinstance(item, dict):
-                continue
-            shot = dict(_SHOT_DEFAULTS) | {k: v for k, v in item.items() if k in _SHOT_DEFAULTS}
-            shot["desc"] = str(shot["desc"] or f"镜头 {index + 1}")
-            shot["dur"] = max(1, int(shot["dur"] or 3))
-            shot["refs"] = []
-            shots.append(shot)
-        if not shots:
-            raise AppError("drama_llm_payload", "storyboard returned no usable shots", 502)
+        shots = self._validated_chat(
+            "把剧本拆成分镜，只输出 JSON。shots 为数组，逐镜按 durations 中的整数秒数生成。"
+            "漫剧轻动态约束：人物有稳定支撑，每镜只安排一个轻动作。禁止快步走、大幅度转身和直接递物等复杂手部交互。"
+            "用缓推、缓拉或微摇配合雨滴、发丝、衣角或眼神变化。复杂交互必须拆成相邻的道具特写与人物近景，"
+            "交代道具所在位置和持有者，不在同镜交换。保持前后镜朝向、服饰、手持物和左右位置。每项格式："
+            '{"dur":3,"size":"中近景","desc":"镜头描述","prompt":"画面提示",'
+            '"line":"台词","move":"微推","refs":[]}。'
+            "如给出 shot_count 或 total_seconds，镜头数与 dur 总和须严格匹配。"
+            "重要道具逐镜输出 propBeats 数组，每项含 prop(名称)、location(持有人及左右手或台面位置)、state(形态)、"
+            "visibility(可见或画外)、change(相对上次位置或状态变化的原因，无变化留空)。同一道具复用名称。"
+            "location/state 写入镜时的状态。如镜内变化，补充 endLocation、endState 与 transition（可见动作或剪辑依据）。"
+            "每镜列 referenceNeeds 数组，每个需要单独参考的出镜角色或关键道具填 assetId（清单ID）、"
+            "look（造型或道具状态，普通填默认）、view（正面、侧面、背面、脸部近景或具体细节）。"
+            "按实际构图选择一个视图，镜间同一造型复用相同名字，不为背景摆件或画外物创建视图。"
+            "refs 必须逐镜列出实际出镜的角色、所在场景与所需道具，逐字复制 asset_catalog 内的 ref 或 id。"
+            "人物镜引用角色与场景。无人镜填写 framing 为「空镜」或「道具特写」，只引用实际出现的资产。清单为空时用空数组。禁止编造资产。",
+            json.dumps(layers, ensure_ascii=False),
+            "shots",
+            lambda data: storyboard(data, layers),
+        )
         return result(
             self.name,
             "resplit-shots",
@@ -1393,6 +1424,7 @@ class RemoteDramaProvider:
         # 资产编号拼不出可访问的图片地址，上游会报 100030。
         for asset_id in (
             str(shot.get("anchor_media_id") or ""),
+            *(shot.get("anchor_media_ids") or []),
             str(shot.get("first_frame_asset_id") or ""),
         ):
             if asset_id and asset_id not in reference_asset_ids:

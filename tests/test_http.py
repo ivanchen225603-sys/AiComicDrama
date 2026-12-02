@@ -144,14 +144,14 @@ def test_remote_actions_match_server_branches():
     branches: set[str] = set(re.findall(r'name\s*==\s*"([^"]+)"', service))
     for group in re.findall(r"name\s+in\s+\(([^)]*)\)", service):
         branches.update(re.findall(r'"([^"]+)"', group))
-    assert len(remote) == 60
+    assert len(remote) == 62
     assert remote <= branches, f"服务端缺分支：{sorted(remote - branches)}"
 
 
 # ---------------------------------------------------------------- 完整业务链路
 @pytest.mark.needs_ffmpeg
 async def test_all_actions_reachable_in_one_pipeline(client):
-    """按真实用户顺序走一条流水线，让 60 个动作在满足前置条件时全部返回 200。
+    """按真实用户顺序走一条流水线，让 62 个动作在满足前置条件时全部返回 200。
 
     例外：`resolveCharge` 需要一条「上游结果未知」的待复核凭据，mock Provider 造不出来，
     由 test_residuals.py 用会超时的桩 Provider 单独覆盖（见该文件）。
@@ -284,8 +284,20 @@ async def test_all_actions_reachable_in_one_pipeline(client):
     # 产物回退：视频结算后镜头必然留有产物历史，用最新一条恢复一次。
     # 这是「历史可回退」的端到端证据——以前视频产物只有原地覆盖，没有历史。
     history = next(s for s in project(state)["shots"] if s["id"] == shot_id)["mediaHistory"]
-    assert history and history[0]["kind"] == "video"
-    await do("restoreShotMedia", shot_id, history[0]["url"])
+    previous_video = next(h["url"] for h in history if h["kind"] == "video")
+    active = next(s for s in project(state)["shots"] if s["id"] == shot_id)
+    candidate = next(t for t in active["videoTakes"] if t["url"] != active["videoUrl"])
+    await do(
+        "decideVideoTake",
+        shot_id,
+        {
+            "action": "adopt",
+            "url": candidate["url"],
+            "current": active["videoUrl"],
+            "reason": "剪接更自然",
+        },
+    )
+    await do("restoreShotMedia", shot_id, previous_video)
     # 导出记录现在必须指向真实文件：先逐镜产出视频轨，再走一次本机 FFmpeg 合成。
     # 第一次 preview-film 发生在视频轨之前，只会返回「尚无可合成的视频轨」提示。
     await do("preview-film")
@@ -324,6 +336,8 @@ async def test_all_actions_reachable_in_one_pipeline(client):
     assert len(settled["frames"]) == 1
     assert settled["frames"][0].startswith("/api/v1/drama/assets/")
     await do("pickFrame", task_id, 0)
+    frame = next(s["imageUrl"] for s in project(state)["shots"] if s["id"] == shot_id)
+    await do("reviewShotTake", shot_id, {"kind": "image", "version": frame, "decision": "通过"})
     await do("rerollTask", task_id)
     reroll_id = state["tasks"][-1]["id"]
     assert reroll_id != task_id
