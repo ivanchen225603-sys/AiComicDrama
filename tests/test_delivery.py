@@ -18,7 +18,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -71,6 +73,63 @@ async def project_of(service: DramaService) -> dict[str, Any]:
 
 async def first_shot(service: DramaService) -> str:
     return str((await project_of(service))["shots"][0]["id"])
+
+
+@pytest.mark.needs_ffmpeg
+async def test_export_specs_match_the_download_and_correct_legacy_record(service, tmp_path):
+    path = tmp_path / "actual.mp4"
+    await asyncio.to_thread(
+        subprocess.run,
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=160x288:rate=20",
+            "-frames:v",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+            str(path),
+        ],
+        check=True,
+        timeout=20,
+    )
+    video_url = service.media_store.store("local", "video", path.read_bytes())["url"]
+    state = service.store.state("local")
+    project = state["projects"][0]
+    for shot in project["shots"]:
+        shot["videoUrl"] = video_url
+    project["film"] = {"videoUrl": video_url}
+    project["qa"] = [True] * 4
+    project["res"] = "1080 × 1920 / 24fps"
+    project["exports"] = [
+        {"id": "old-spec", "filmUrl": video_url, "res": project["res"], "duration": 30},
+        {
+            "id": "missing-file",
+            "filmUrl": "/api/v1/drama/assets/missing",
+            "res": project["res"],
+            "duration": 30,
+        },
+    ]
+    service.store.run(lambda db: service.store.replace_in(db, "local", state))
+
+    old, missing = (await project_of(service))["exports"]
+    assert (old["res"], old["duration"]) == ("160 × 288 / 20fps", 1.15)
+    assert (missing["res"], missing["duration"]) == ("规格未核实", None)
+    assert service.store.state("local")["projects"][0]["exports"][0]["duration"] == 30
+    response = await act(service, "exportFilm")
+    record = response["result"]
+    assert (record["res"], record["duration"], record["filmUrl"]) == (
+        "160 × 288 / 20fps",
+        1.15,
+        video_url,
+    )
+    assert service.store.state("local")["projects"][0]["exports"][-1]["duration"] == 1.15
 
 
 def give_video(service: DramaService, shot_id: str, url: str) -> None:

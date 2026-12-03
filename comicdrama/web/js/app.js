@@ -3,6 +3,7 @@
   "use strict";
 
   A.ACTIONS = A.ACTIONS || {};
+  A.scriptDrafts = Object.create(null);
 
   function collect(formId){
     var out = {}, nodes = document.querySelectorAll("#"+formId+" [name]");
@@ -18,30 +19,25 @@
   }
 
   /* ---------------- 渲染 ---------------- */
-  var sections = [
-    ["工作台", ["overview","projects","settings"]],
-    ["制作", ["script","assets","storyboard","generate"]],
-    ["后期", ["audio","timeline","qa"]]
-  ];
-  function navMenu(label, pages, extra){
-    var active = pages.indexOf(A.DB.ui.page) >= 0;
-    return '<details name="studio-menu" class="nav-menu ' + (extra || '') + (active ? ' current' : '')
-      + '"><summary>' + label + '</summary><div class="menu-items">' + pages.map(function(id){
-        var page = A.pageById(id);
-        return '<button data-act="nav" data-page="' + id + '"' + (id === A.DB.ui.page ? ' aria-current="page"' : '')
-          + '>' + A.icon(page.icon) + A.esc(page.name) + '</button>';
-      }).join("") + '</div></details>';
-  }
   var lastNavMarkup;
   A.renderNav = function(){
-    var who = (A.DB.server && A.DB.server.config && A.DB.server.config.owner) || "账户";
-    var html = sections.map(function(group){return navMenu(group[0],group[1]);}).join("");
-    var count = inFlight().length;
-    html += '<button class="nav-tasks' + (A.DB.ui.page === "tasks" ? ' current' : '') + '" data-act="nav" data-page="tasks">'
-      + A.icon("list") + '任务' + (count ? ' (' + count + ')' : '') + '</button>';
-    var accountPages = ["account","credits","models"];
-    if(A.isAdmin()) accountPages.push("admin");
-    html += navMenu(A.icon("users") + A.esc(who), accountPages, "nav-account");
+    var mobile = "", html = "", count = inFlight().length;
+    A.NAV_GROUPS.forEach(function(group){
+      var pages = A.PAGES.filter(function(page){
+        return page.group === group && !page.hidden && (page.id !== "admin" || A.isAdmin());
+      });
+      html += '<section class="work-nav-group"><h2>' + group + '</h2>';
+      mobile += '<optgroup label="' + group + '">';
+      pages.forEach(function(page){
+        var active = page.id === A.DB.ui.page;
+        html += '<button data-act="nav" data-page="' + page.id + '"' + (active ? ' aria-current="page"' : '') + '>'
+          + A.icon(page.icon) + A.esc(page.name)
+          + (page.id === "tasks" && count ? '<small>' + count + '</small>' : '') + '</button>';
+        mobile += '<option value="' + page.id + '"' + (active ? ' selected' : '') + '>' + A.esc(page.name) + '</option>';
+      });
+      html += '</section>'; mobile += '</optgroup>';
+    });
+    html += '<select id="work-page-switch" aria-label="前往工作页">' + mobile + '</select>';
     var nav = document.getElementById("nav");
     if(lastNavMarkup !== html){
       nav.innerHTML = html;
@@ -51,20 +47,22 @@
   A.renderProjectSwitch = function(){
     var sel = document.getElementById("project-switch");
     if(!sel) return;
-    sel.innerHTML = A.activeProjects().map(function(p){
+    var projects = A.activeProjects();
+    sel.disabled = !projects.length;
+    sel.innerHTML = projects.map(function(p){
       return '<option value="'+A.esc(p.id)+'"'+(p.id===A.DB.activeProjectId?" selected":"")+'>'+A.esc(p.name)+'</option>';
-    }).join("");
+    }).join("") || '<option>尚未选择项目</option>';
   };
   A.render = function(){
     A.renderNav(); A.renderProjectSwitch();
     var p = A.pageById(A.DB.ui.page);
     var project = A.project();
-    document.getElementById("page-title").textContent = project && project.episodeTitle || p.name;
+    document.getElementById("page-title").textContent = project && project.episode ? "第 " + project.episode + " 集 · " + p.name : p.name;
     var html;
     /* 没有可用项目时必须给人话，不能把 TypeError 原样抛到页面上。
        触发场景：全部项目被归档、或服务端返回的 activeProjectId 与本地不一致。 */
-    if(!project){
-      html = A.empty('还没有可用的项目。<br><button class="btn primary mt12" data-act="new-project">新建项目</button>', "folder");
+    if(!project && !["projects","tasks","credits","account","models","admin","canvas"].includes(p.id)){
+      html = A.empty('选择项目后即可开始制作。', "folder", '<button class="btn primary" data-act="new-project">新建项目</button> <button class="btn" data-act="nav" data-page="projects">查看我的项目</button>');
     } else {
       try { html = A.pages[A.DB.ui.page](project); }
       catch(e){ html = A.banner('页面加载失败，请刷新后重试。', "danger"); }
@@ -84,8 +82,11 @@
     if(active && active.name && view.contains && view.contains(active)){
       keep = {name: active.name, start: active.selectionStart, end: active.selectionEnd};
     }
+    var outlineOpen = p.id === "script" && project && view.__project === project.id && view.querySelector && view.querySelector(".script-outline[open]");
+    view.__project = project && project.id;
     view.className = "wrap route-" + p.id;
     view.innerHTML = html;
+    if(outlineOpen) view.querySelector(".script-outline").open = true;
     layoutSections(view,p.id);
     A.applyDyn(view);
     if((p.id === "storyboard" || p.id === "generate") && view.querySelector){
@@ -115,8 +116,7 @@
   };
   /* Longer pages keep their existing forms mounted when switching sections. */
   function layoutSections(view, page){
-    var defaults = {script:"剧本编辑",audio:"字幕与逐句配音",timeline:"时间线",qa:"成片",
-      credits:"消费记录",models:"",admin:"待复核",account:"当前账号",settings:"项目参数"};
+    var defaults = {credits:"消费记录",admin:"待复核"};
     if(!(page in defaults) || !view.querySelectorAll) return;
     var cards = Array.from(view.querySelectorAll(".card")).filter(function(card){
       return !card.parentElement.closest(".card");
@@ -140,6 +140,9 @@
     view.append(workspace);
     var remembered = A.DB.ui.sectionIndex || {};
     var initial = remembered[page];
+    if(page === "credits" || page === "admin"){
+      initial = Array.from(rail.children).findIndex(function(btn){ return btn.textContent === remembered[page]; });
+    }
     if(!(initial >= 0 && initial < cards.length)){
       initial = Array.from(rail.children).findIndex(function(btn){return defaults[page] && btn.textContent.startsWith(defaults[page]);});
     }
@@ -152,7 +155,7 @@
   A.ACTIONS["open-section"] = function(el,d){
     var index = Number(d.section);
     var remembered = A.DB.ui.sectionIndex || (A.DB.ui.sectionIndex = {});
-    remembered[A.DB.ui.page] = index;
+    remembered[A.DB.ui.page] = ["credits","admin"].includes(A.DB.ui.page) ? el.textContent : index;
     showSection(el.closest(".section-workspace"), index);
     return false;
   };
@@ -166,8 +169,8 @@
     A.closeNav();
     A.save(); A.render(); document.querySelector(".view").scrollTop = 0;
     /* 地址栏同步当前页（#script 等），刷新或分享链接能回到同一页。 */
-    if(typeof history !== "undefined" && history.replaceState){
-      try { history.replaceState(null, "", "#" + id); } catch(e){}
+    if(typeof history !== "undefined" && history.pushState && location.hash !== "#" + id){
+      try { history.pushState(null, "", "#" + id); } catch(e){}
     }
   };
   /* 地址栏里的 #页面名 优先于上次停留的页面。 */
@@ -184,8 +187,29 @@
 
   /* ---------------- 任务状态机 ---------------- */
   A.ensureTicker = function(){
+    if(A.DB.datasource === "server"){
+      if(!A.remoteMode()) return;
+      A.watchAssetGenerations();
+      if((A.DB.server.config || {}).autopump !== false || A._manualTick) return;
+      A._manualTick = true;
+      (async function(){
+        try {
+          while(A.remoteMode() && (A.DB.server.config || {}).autopump === false && inFlight().length){
+            // Another tab may already own the in-flight job; its worker will publish the result.
+            if(A.DB.tasks.some(function(t){return t.state === "in_flight";})) break;
+            await serverAct("tick",[],A.DB.activeProjectId);
+          }
+        } catch(e){ A.toast((e && e.message) || "任务状态更新失败"); }
+        finally { A._manualTick = false; }
+      })();
+      return;
+    }
     if(A._ticker) return;
     A._ticker = setInterval(function(){
+      if(A.DB.datasource === "server"){
+        clearInterval(A._ticker); A._ticker = null;
+        A.ensureTicker(); return;
+      }
       var had = inFlight().length > 0;
       var still = A.act.tick();
       A.renderNav();
@@ -288,19 +312,28 @@
   /* ---------------- 模态表单 ---------------- */
   function modalProject(){
     A.openModal({title:"新建项目",
-      body:'<div class="grid g2">'
-        + A.fInput("项目名称", "name", "")
+      body:A.fInput("项目名称", "name", "", {placeholder:"例如：嘉宾"})
+        + '<div class="grid g2">'
+        + A.fSelect("画风", "style", A.PROJECT_STYLES, "精致国漫")
+        + A.fSelect("画面比例", "ratio", ["9:16 竖屏","16:9 横屏"], "9:16 竖屏")
+        + '</div><details class="script-outline"><summary>分集、时长与预算</summary><div class="grid g2">'
         + A.fInput("分集标题", "episodeTitle", "第一集")
+        + A.fSelect("题材", "genre", ["都市悬疑","古风","校园","科幻","家庭伦理"], "都市悬疑")
         + A.fInput("季", "season", 1, {type:"number",min:1})
         + A.fInput("集", "episode", 1, {type:"number",min:1})
-        + A.fSelect("题材", "genre", ["都市悬疑","古风","校园","科幻","家庭伦理"], "都市悬疑")
-        + A.fSelect("画风", "style", ["精致国漫","2D 日式动漫","仿真人写实","复古武侠"], "精致国漫")
-        + A.fSelect("画面比例", "ratio", ["9:16 竖屏","16:9 横屏"], "9:16 竖屏")
         + A.fInput("集数", "eps", 12, {type:"number",min:1})
         + A.fInput("单集时长（秒）", "duration", 90, {type:"number",min:1})
         + A.fInput("预算上限（积分）", "budget", 3000, {type:"number",min:1})
-        + '</div>',
-      onSubmit:function(f){ A.act.createProject(f); A.toast("项目已创建并切换为当前项目"); }});
+        + '</div></details>', submitLabel:"创建项目",
+      onSubmit:async function(f){
+        if(!String(f.name || "").trim()) throw new Error("请填写项目名称");
+        if(A.remoteMode()){
+          var response = await A.remote.action("createProject",[f],A.DB.activeProjectId);
+          A.applyState(response.state);
+          A.act.switchProject(response.state.activeProjectId);
+        } else A.act.createProject(f);
+        A.nav("overview"); A.toast("项目已创建");
+      }});
   }
   function modalAsset(type, id){
     var p = A.project();
@@ -308,44 +341,61 @@
     var name = A.ASSET_TYPES.filter(function(x){return x.key===type;})[0].name;
     A.openModal({title:(item?"编辑":"新增")+name,
       body:A.fInput("名称", "name", item?item.name:"")
+        + (type === "characters" ? A.characterPromptEditor(item ? item.prompt : "", p)
+          : A.fTextarea("外观要点（选填）", "prompt", item?item.prompt:"", 2,
+            type === "scenes" ? "如：礼堂两侧有高窗" : "如：铜制，边缘有磨痕"))
+        + '<details><summary>更多资料</summary>'
         + A.fInput("说明", "sub", item?item.sub:"草稿")
         + A.fInput("音色 / 环境音", "voice", item?item.voice:"—")
-        + A.fInput("备注", "note", item?item.note:"")
-        + A.fTextarea("形象描述", "prompt", item?item.prompt:"", 3),
-      onSubmit:function(f){
-        if(item) { A.act.updateAsset(type, id, f); A.toast("已保存"); }
-        else { A.act.addAsset(type, f); A.toast(name+"已新增"); }
+        + A.fInput("备注", "note", item?item.note:"") + '</details>',
+      onSubmit:async function(f){
+        if(type === "characters") f = A.characterPromptForm(f);
+        if(!f.name.trim()) throw new Error("请填写" + name + "名称");
+        await saveAssetChange(item ? "updateAsset" : "addAsset", item ? [type,id,f] : [type,f],p.id);
+        A.toast(item ? "已保存" : name + "已新增");
       }});
   }
   function modalShot(id){
     var p = A.project(), s = id ? A.shotById(p,id) : null;
     A.openModal({title:(s?"编辑":"新增")+"镜头",
-      body:'<div class="grid g2">'
+      body:A.fTextarea("这镜拍什么", "desc", s?s.desc:"", 3, "例如：男生在签到台拿起笔，望向迎宾牌上的合影。")
+        + A.fTextarea("台词（选填）", "line", s?s.line:"", 2)
+        + '<details class="shot-more"><summary>镜头参数与提示词</summary><div class="grid g2">'
         + A.fInput("时长（秒）", "dur", s?s.dur:3, {type:"number",min:1})
         + A.fSelect("景别", "size", ["全景","中景","中近景","近景","特写"], s?s.size:"中景")
         + A.fSelect("运镜", "move", ["固定镜头","缓慢下摇","缓慢横移","微推","后拉","上摇"], s?s.move:"固定镜头")
-        + A.fInput("出镜资产（@角色、@场景、@道具）", "refs", s?s.refs.join(" "):"")
+        + A.fInput("出镜资产（@角色、@场景、@道具）", "refs", s?(s.refs || []).join(" "):"")
         + '</div>'
-        + A.fTextarea("画面描述", "desc", s?s.desc:"", 2)
-        + A.fTextarea("提示词", "prompt", s?s.prompt:"", 2)
-        + A.fTextarea("台词", "line", s?s.line:"", 2)
+        + A.fTextarea("自定义画面提示词（选填）", "prompt", s && s.prompt !== s.desc ? s.prompt : "", 2, "留空时使用上方画面描述")
         + A.fTextarea("道具连续性（每行依次填写道具 | 入镜位置或持有人与手别 | 入镜状态 | 可见或画外 | 跨镜原因，可续填 | 镜末位置 | 镜末状态 | 镜内变化依据）","propText",
-          ((s && s.propBeats) || []).map(function(r){return A.propFields.map(function(k){return r[k]||"";}).join(" | ");}).join("\n"),3),
-      onSubmit:function(f){
+          ((s && s.propBeats) || []).map(function(r){return A.propFields.map(function(k){return r[k]||"";}).join(" | ");}).join("\n"),3) + '</details>',
+      onSubmit:async function(f){
+        if(A.project().id !== p.id) throw new Error("项目已切换，请重新打开镜头");
+        f.desc = f.desc.trim();
+        if(!f.desc) throw new Error("请写下这个镜头拍什么");
+        f.prompt = (f.prompt || "").trim() || f.desc;
         f.propBeats = A.parseProps(f.propText || "");
-        if(s) { A.act.updateShot(id, f); A.toast("镜头已更新"); }
-        else { A.act.addShot(f); A.toast("镜头已新增"); }
+        delete f.propText;
+        var action = s ? "updateShot" : "addShot", args = s ? [id,f] : [f];
+        var shot = A.remoteMode() ? await serverAct(action,args,p.id) : A.act[action].apply(A.act,args);
+        if(!s && shot && shot.id && A.project().id === p.id){
+          A.DB.ui.selectedShot = shot.id;
+          A.save();
+        }
+        A.toast(s ? "镜头已更新" : "镜头已新增");
       }});
   }
   function modalRelease(taskId){
-    /* 谁能把任务打成 held（注入故障 / 上游超时都会），谁就能把它解开：
-       服务端不再要求管理员。代价是自己判断「上游是否执行过」，所以原因必填。 */
-    A.openModal({title:"释放任务（确认上游未执行）",
-      note:"释放会把这条任务的预占积分全额退回余额。只有确认上游**没有**执行过才应该释放；"
-        + "如果上游其实已经出片，释放等于让平台白付一次上游费用。原因会写进流水备查。",
+    var task = A.DB.tasks.find(function(item){return item.id === taskId;});
+    A.openModal({title:"退回冻结积分",
+      note:"确认上游未执行后，可以退回这条任务的冻结积分。原因会保存在积分流水中。",
       body:A.fTextarea("原因", "reason", "", 3),
-      submitLabel:"确认释放",
-      onSubmit:function(f){ A.act.releaseHeld(taskId, f.reason); A.toast("已释放，冻结积分已退还"); }});
+      submitLabel:"确认退回",
+      onSubmit:async function(f){
+        if(A.remoteMode()) await serverAct("releaseHeld", [taskId, f.reason], task && task.projectId);
+        else await A.act.releaseHeld(taskId, f.reason);
+        A.toast("冻结积分已退回");
+      }});
   }
   function modalFault(){
     var list = inFlight().filter(function(t){return !t.settled;});
@@ -396,6 +446,9 @@
     if(!d.id) return false;
     A.act.switchProject(d.id); A.toast("已切换项目");
   };
+  A.ACTIONS["open-project"] = function(el,d){
+    A.act.switchProject(d.id); A.nav("overview"); return false;
+  };
   A.ACTIONS["new-project"] = function(){ modalProject(); return false; };
   A.ACTIONS["copy-project"] = function(el,d){ A.act.copyProject(d.id); A.toast("项目已复制并切换"); };
   A.ACTIONS["archive-project"] = function(el,d){
@@ -416,7 +469,9 @@
     return false;
   };
   A.ACTIONS["save-settings"] = function(){
-    var changed = A.act.saveSettings(collect("settings-form"));
+    var settings = collect("settings-form");
+    settings.res = A.outputSpec(settings.res, settings.ratio);
+    var changed = A.act.saveSettings(settings);
     A.toast(changed ? "已保存，相关分镜已标为待更新" : "已保存");
   };
   A.ACTIONS["restore-defaults"] = function(){
@@ -427,11 +482,38 @@
       });
     return false;
   };
-  A.ACTIONS["save-script"] = function(){ A.act.saveScript(collect("script-form")); A.toast("剧本已保存"); };
-  A.ACTIONS["new-script-version"] = function(){ var v = A.act.newScriptVersion(); A.toast("已存为 "+v.label); };
-  A.ACTIONS["freeze-script"] = function(){ var v = A.act.freezeScript(null); A.toast("已定稿 "+v.label); };
+  async function writeScript(pid, action, args){
+    if(!A.remoteMode()) return A.act[action].apply(null, args);
+    var response = await A.remote.action(action, args, pid, {timeout:A.timeoutFor(action)});
+    if(response.state) A.applyState(response.state);
+    return response.result;
+  }
+  var scriptWrites = new Set();
+  async function saveEditor(next){
+    var p = A.project(), draft = A.scriptDrafts[p.id];
+    if(scriptWrites.has(p.id)) throw new Error("正在保存剧本，请稍候");
+    scriptWrites.add(p.id);
+    try {
+      if(draft){
+        await writeScript(p.id, "saveScript", [draft]);
+        if(A.scriptDrafts[p.id] === draft) delete A.scriptDrafts[p.id];
+      }
+      if(next){
+        var v = await writeScript(p.id, next, next === "freezeScript" ? [null] : []);
+        A.toast((next === "freezeScript" ? "已定稿 " : "已存为 ") + v.label);
+      } else A.toast("剧本已保存");
+    } finally { scriptWrites.delete(p.id); }
+  }
+  A.ACTIONS["save-script"] = function(){ return saveEditor(); };
+  A.ACTIONS["new-script-version"] = function(){ return saveEditor("newScriptVersion"); };
+  A.ACTIONS["freeze-script"] = function(){ return saveEditor("freezeScript"); };
   A.ACTIONS["freeze-version"] = function(el,d){ var v = A.act.freezeScript(d.id); A.toast("已定稿 "+v.label); };
-  A.ACTIONS["rollback-script"] = function(el,d){ A.act.rollbackScript(d.id); A.toast("已恢复到该版本"); };
+  A.ACTIONS["rollback-script"] = function(el,d){
+    var pid = A.project().id;
+    A.openModal({title:"恢复这个版本？", body:"<p>当前编辑内容将替换为所选版本。</p>", submitLabel:"恢复版本",
+      onSubmit:async function(){ await writeScript(pid,"rollbackScript",[d.id]); delete A.scriptDrafts[pid]; A.toast("已恢复到该版本"); }});
+    return false;
+  };
   A.ACTIONS["mark-dirty-script"] = function(){
     A.confirmModal("标记受影响镜头", "已锁定的分镜将标为「待更新」。", function(){
       A.act.markDirtyByScript(); A.toast("受影响镜头已标记");
@@ -543,11 +625,61 @@
     A.save();
     /* 不 return false：让 dispatch 正常重绘，引导块才会真的从页面上消失。 */
   };
-  A.ACTIONS["asset-tab"] = function(el,d){ A.DB.ui.assetTab = d.tab; A.save(); };
+  A.ACTIONS["asset-tab"] = function(el,d){
+    A.DB.ui.assetFilter = "all";
+    A.DB.ui.assetTab = d.tab;
+    A.save(); A.render();
+    var tab = document.querySelector('.asset-tabs [aria-pressed="true"]');
+    if(tab) tab.focus({preventScroll:true});
+    return false;
+  };
+  A.locateAssetCard = function(type,id){
+    A.DB.ui.assetFilter = "all";
+    A.DB.ui.assetTab = type;
+    A.nav("assets");
+    var card = document.getElementById("asset-card-" + id);
+    if(card){ card.focus({preventScroll:true}); card.scrollIntoView({block:"center"}); }
+  };
+  A.ACTIONS["clear-asset-filter"] = function(){ A.DB.ui.assetFilter = "all"; A.save(); };
   A.ACTIONS["add-asset"] = function(el,d){ modalAsset(d.tab, null); return false; };
   A.ACTIONS["edit-asset"] = function(el,d){ modalAsset(d.type, d.id); return false; };
-  A.ACTIONS["delete-asset"] = function(el,d){ A.act.deleteAsset(d.type, d.id); A.toast("资产已删除"); };
-  A.ACTIONS["toggle-asset-lock"] = function(el,d){ A.act.toggleAssetLock(d.type, d.id); };
+  async function saveAssetChange(action,args,projectId){
+    if(A.project().id !== projectId) throw new Error("项目已切换，请重新打开素材卡片");
+    if(A.remoteMode()){
+      var result = await A.remote.action(action,args,projectId);
+      A.applyState(result.state);
+      A.render();
+    }else{ await A.act[action].apply(A.act,args); }
+  }
+  A.ACTIONS["delete-asset"] = function(el,d){
+    var project = A.project();
+    var asset = A.assetByType(project,d.type).find(function(a){return a.id===d.id;});
+    if(!asset) return false;
+    A.openModal({title:"删除「"+asset.name+"」？",
+      body:"<p>删除后无法恢复。仍被镜头引用或有任务在生成的素材会保留。</p>",submitLabel:"确认删除",
+      onSubmit:async function(){
+        await saveAssetChange("deleteAsset",[d.type,d.id],project.id);
+        A.toast("素材已删除");
+      }});
+    return false;
+  };
+  A.ACTIONS["toggle-asset-lock"] = async function(el,d){
+    await saveAssetChange("toggleAssetLock",[d.type,d.id],A.project().id);
+  };
+  A.ACTIONS["open-asset-upload"] = function(el,d){
+    var project = A.project();
+    A.openModal({title:"上传参考图",body:A.uploadForm("reference",d.tab),submitLabel:null});
+    var input = document.getElementById("upload-file-reference");
+    input.dataset.projectId = project.id;
+    input.closest(".modal").addEventListener("input",resetUploadConfirmation);
+    return false;
+  };
+  function resetUploadConfirmation(event){
+    if(!["upload-asset-name","upload-asset-type","upload-file-reference"].includes(event.target.id)) return;
+    var confirm = document.getElementById("asset-upload-confirm");
+    var check = document.getElementById("asset-upload-replace");
+    if(confirm && check){ confirm.hidden = true; check.checked = false; delete check.dataset.image; }
+  }
   var boardTimer;
   function stopBoardPreview(){
     clearTimeout(boardTimer);
@@ -583,7 +715,7 @@
     try {
       var project=A.project(), result=await A.remote.animatic(project.id);
       if(A.project().id!==project.id) return false;
-      A.openModal({title:"分镜预演 · "+result.seconds+" 秒",body:'<video style="width:100%;max-height:55vh" controls playsinline src="'+A.esc(result.url)+'"></video><a class="btn" download="分镜预演.mp4" href="'+A.esc(result.url)+'">保存预演片</a>',submitLabel:"关闭",onSubmit:function(){}});
+      A.openModal({title:"分镜预演 · "+result.seconds+" 秒",body:'<video class="bench-video" controls playsinline src="'+A.esc(result.url)+'"></video><a class="btn" download="分镜预演.mp4" href="'+A.esc(result.url)+'">保存预演片</a>',submitLabel:"关闭",onSubmit:function(){}});
     } finally {el.disabled=false;}
     return false;
   };
@@ -745,16 +877,16 @@
 
   /* 等所有任务收口（queued / running / in_flight 都算在飞）。超时就交给调用方报错，
      绝不无限等——用户需要知道「它卡住了」而不是页面无声转圈。 */
-  function waitForTasks(timeoutMs){
+  function waitForTasks(pid, timeoutMs){
     var started = Date.now();
     return new Promise(function(resolve){
       var tick = function(){
         var active = (A.DB.tasks || []).some(function(t){
-          return t.state === "queued" || t.state === "running" || t.state === "in_flight";
+          return t.projectId === pid && ["queued", "running", "in_flight"].includes(t.state);
         });
         if(!active) return resolve(true);
         if(Date.now() - started > timeoutMs) return resolve(false);
-        setTimeout(function(){ A.refreshState().then(tick, tick); }, 4000);
+        setTimeout(function(){ Promise.resolve(A.refreshState()).then(tick, tick); }, 4000);
       };
       tick();
     });
@@ -777,12 +909,12 @@
     if(plan.needKeyframes){
       A.toast("正在提交 " + plan.needKeyframes + " 张关键帧…");
       await serverAct("submitTasks", [null, 1], pid);
-      if(!await waitForTasks(20 * 60 * 1000)) throw new Error("关键帧等待超时，请到任务页查看");
+      if(!await waitForTasks(pid, 20 * 60 * 1000)) throw new Error("关键帧等待超时，请到任务页查看");
     }
     if(plan.needVideos){
       A.toast("正在提交 " + plan.needVideos + " 条视频…");
       await serverAct("submitVideoTasks", [null], pid);
-      if(!await waitForTasks(40 * 60 * 1000)) throw new Error("视频等待超时，请到任务页查看");
+      if(!await waitForTasks(pid, 40 * 60 * 1000)) throw new Error("视频等待超时，请到任务页查看");
     }
 
     A.toast("正在合成成片…");
@@ -871,7 +1003,13 @@
     return false;
   };
   A.ACTIONS["goto-generate-shot"] = function(el,d){
-    A.DB.ui.selectedShot = d.id; A.DB.ui.productionTab = "image"; A.nav("generate");
+    A.DB.ui.selectedShot = d.id; A.DB.ui.productionTab = d.tab === "video" ? "video" : "image"; A.nav("generate");
+    return false;
+  };
+  A.ACTIONS["open-held-tasks"] = function(){
+    A.DB.ui.taskFilter = "held";
+    A.DB.ui.taskScope = "current";
+    A.nav("tasks");
     return false;
   };
   A.ACTIONS["inject-fault"] = function(){
@@ -885,7 +1023,8 @@
      所以 held 必须先确认，并把代价写在按钮与弹窗里。 */
   A.ACTIONS["retry-task"] = function(el, d){
     var task = (A.DB.tasks || []).filter(function(t){ return t.id === d.id; })[0];
-    if(task && task.state==="held" && task.sourceProvider==="comfyui" && task.kind==="video"){
+    if(task && task.state==="held" && task.sourceProvider==="comfyui"){
+      if(!task.canRecover) throw new Error("没有可用于查询的远端回执，可核实后退回冻结积分");
       return serverAct("retryTask",[d.id],task.projectId).then(function(){A.ensureTicker();A.toast("已排队查询原任务");});
     }
     if(!task || task.state !== "held"){
@@ -977,69 +1116,131 @@
       .catch(function(e){ A.toast("对账失败：" + ((e && e.message) || "未知错误")); });
     return false;
   };
-  function doReset(keepDatasource, label){
-    if(A.remoteMode()){
-      A.resetRemote().then(function(){ A.toast(label); })
-        .catch(function(e){ A.toast("重置失败：" + (e.message || "未知错误")); });
+  async function doReset(keepDatasource, label){
+    if(A.DB.datasource === "server"){
+      if(!A.remoteMode()) throw new Error("无法连接工作台，请恢复连接后重置");
+      await A.resetRemote();
     } else {
-      A.reset(keepDatasource); A.toast(label);
+      A.reset(keepDatasource);
     }
+    A.toast(label);
   }
   A.ACTIONS["reset-demo"] = function(){
     A.confirmModal("重置数据", "项目、任务与流水将恢复为初始状态。", function(){
-        doReset(true, "已重置");
+        return doReset(true, "已重置");
       });
     return false;
   };
   A.ACTIONS["add-voice"] = function(){
     A.openModal({title:"新增角色音色",
-      body:A.fInput("角色", "character", "") + A.fInput("音色", "voice", "声线 A · 清冷女中音")
-        + A.fInput("台词数", "lines", 1, {type:"number",min:0}) + A.fInput("时长", "duration", "3.0s"),
+      body:A.fInput("角色", "character", "", {placeholder:"例如：男生或旁白"})
+        + A.fInput("音色", "voice", "", {placeholder:"例如：年轻男声，低声缓读"}),
       onSubmit:function(f){ A.act.addVoice(f); A.toast("音色已新增"); }});
     return false;
   };
   A.ACTIONS["delete-voice"] = function(el,d){ A.act.deleteVoice(d.id); A.toast("音色已删除"); };
-  A.ACTIONS["add-subtitle"] = function(){
-    A.openModal({title:"新增字幕",
-      body:'<div class="grid g2">'+A.fInput("入点", "in", "00:00")+A.fInput("出点", "out", "00:03")+'</div>'
-        + A.fTextarea("字幕文本", "text", "", 2),
-      onSubmit:function(f){ A.act.addSubtitle(f); A.toast("字幕已新增"); }});
+  function modalSubtitle(id){
+    var p = A.project();
+    var start = p.audio.subtitles.reduce(function(sec,s){return Math.max(sec,A.cueSeconds(s.out) || 0);},0);
+    var sub = id && p.audio.subtitles.find(function(s){return s.id === id;});
+    if(id && !sub) throw new Error("此字幕已删除");
+    A.openModal({title:sub ? "编辑字幕" : "新增字幕",
+      body:A.fTextarea("字幕文本", "text", sub ? sub.text : "", 2) + '<div class="grid g2">'
+        + A.fInput("开始时间（分:秒）", "in", sub ? sub.in : A.cueClock(start))
+        + A.fInput("结束时间（分:秒）", "out", sub ? sub.out : A.cueClock(start + 3)) + '</div>'
+        + (sub && sub.audio_url ? '<p class="hint">修改文字后需要为这句重新配音。仅调整时间会保留配音。</p>' : ''),
+      onSubmit:async function(f){
+        if(A.project().id !== p.id) throw new Error("项目已切换，请重新打开字幕");
+        var from = A.cueSeconds(f.in), to = A.cueSeconds(f.out);
+        if(!f.text.trim()) throw new Error("请填写字幕文本");
+        if(from === null || to === null || to <= from) throw new Error("请填写有效时间，结束时间须晚于开始时间");
+        f.in = A.cueClock(from); f.out = A.cueClock(to);
+        var action = sub ? "updateSubtitle" : "addSubtitle", args = sub ? [id,f] : [f];
+        if(A.remoteMode()) await serverAct(action,args,p.id);
+        else A.act[action].apply(A.act,args);
+        A.toast(sub ? "字幕已更新" : "字幕已新增");
+      }});
     return false;
-  };
+  }
+  A.ACTIONS["add-subtitle"] = function(){ return modalSubtitle(null); };
+  A.ACTIONS["edit-subtitle"] = function(el,d){ return modalSubtitle(d.id); };
   A.ACTIONS["toggle-subtitle"] = function(el,d){ A.act.toggleSubtitle(d.id); };
   A.ACTIONS["delete-subtitle"] = function(el,d){ A.act.deleteSubtitle(d.id); A.toast("字幕已删除"); };
-  A.ACTIONS["save-bgm"] = function(){ A.act.saveBgm(collect("bgm-form")); A.toast("混音配置已保存"); };
+  async function saveProjectMix(el, upload){
+    var project = A.project(), form = document.getElementById("bgm-form");
+    if(!project || !form || (form.reportValidity && !form.reportValidity())) return;
+    var fields = collect("bgm-form");
+    var beforeSave = Object.assign({}, fields);
+    if(upload){ fields.uploadId = upload.id; fields.name = upload.name; }
+    if(el) el.disabled = true;
+    try{
+      if(A.remoteMode()) await serverAct("saveBgm", [fields], project.id);
+      else A.act.saveBgm(fields);
+      A.clearSavedMix(project.id, beforeSave);
+      A.toast(upload ? "已将「" + upload.name + "」设为背景音乐" : "混音配置已保存");
+    } finally { if(el) el.disabled = false; }
+  }
+  A.ACTIONS["save-bgm"] = genGuard(function(el){ return saveProjectMix(el); });
   /* BGM / 参考图上传：raw body 直传 /api/v1/drama/uploads，不经过 /action，
      所以既不进 ACTION_PRICES 也不扣积分。回包是完整 state，直接灌进 A.DB。
      genGuard 定义在下方函数声明里，会被引擎提升，可在此使用。 */
-  A.ACTIONS["upload-media"] = genGuard(async function(el, d){
+  A.ACTIONS["upload-media"] = async function(el, d){
     var kind = (d && d.kind) === "bgm" ? "bgm" : "reference";
     var input = document.getElementById("upload-file-" + kind);
     var file = input && input.files && input.files[0];
     if(!file){ A.toast("请先选择要上传的文件"); return; }
-    var meta = {name:file.name};
+    var project = A.project();
+    if(input.dataset.projectId && (!project || project.id !== input.dataset.projectId)){
+      throw new Error("项目已切换，请重新打开上传窗口");
+    }
+    var meta = {name:file.name, project_id:project && project.id};
     if(kind === "reference"){
       var type = document.getElementById("upload-asset-type");
       var aname = document.getElementById("upload-asset-name");
       meta.asset_type = (type && type.value) || "characters";
-      meta.asset_name = (aname && aname.value) || "";
+      meta.asset_name = ((aname && aname.value) || "").trim();
+      var label = meta.asset_name || file.name.replace(/\.[^.]+$/, "");
+      var existing = A.assetByType(project,meta.asset_type).find(function(a){return a.name===label;});
+      if(existing && existing.imageUrl){
+        var confirm = document.getElementById("asset-upload-confirm");
+        var check = document.getElementById("asset-upload-replace");
+        var message = document.getElementById("asset-upload-message");
+        if(confirm.hidden || !check.checked || check.dataset.image !== existing.imageUrl){
+          confirm.hidden = false;
+          check.checked = false;
+          check.dataset.image = existing.imageUrl;
+          message.textContent = "我确认替换「" + existing.name + "」当前的基础图";
+          check.focus();
+          return false;
+        }
+        meta.expected_image_url = existing.imageUrl;
+      }
     }
-    await A.uploadMedia(kind, file, meta);
+    el.disabled = true;
+    var state;
+    try{ state = await A.uploadMedia(kind, file, meta); }
+    finally{ el.disabled = false; }
     if(input) input.value = "";
-    A.toast("已上传 " + file.name);
-  });
+    if(kind === "reference" && document.getElementById("upload-file-reference") === input) A.closeModal();
+    if(kind === "reference" && state.uploaded && state.uploaded.assetId
+        && A.project() && A.project().id === meta.project_id){
+      A.locateAssetCard(state.uploaded.assetType, state.uploaded.assetId);
+      A.toast("已上传并定位到对应卡片");
+    }else{
+      A.toast("已上传 " + file.name);
+    }
+    return false;
+  };
   A.ACTIONS["use-upload-bgm"] = genGuard(async function(el, d){
     var up = A.uploads("bgm").filter(function(x){ return x.id === (d && d.id); })[0];
-    var f = collect("bgm-form");
-    f.uploadId = (d && d.id) || "";
-    if(up) f.name = up.name;
-    A.act.saveBgm(f);
-    A.toast("已设为背景音乐");
+    if(!up) throw new Error("这条音乐已移除，请重新选择");
+    await saveProjectMix(el, up);
   });
-  A.ACTIONS["delete-upload"] = genGuard(async function(el, d){
-    await A.removeUpload((d && d.id) || "");
-    A.toast("已删除");
-  });
+  A.ACTIONS["delete-upload"] = function(el,d){
+    A.openModal({title:"删除上传文件？",body:"<p>删除后，使用此文件的参考图或配乐也会解除绑定。</p>",submitLabel:"确认删除",
+      onSubmit:async function(){ await A.removeUpload(d.id); A.toast("已删除上传文件"); }});
+    return false;
+  };
   A.ACTIONS["move-clip"] = function(el,d){ A.act.moveClip(d.id, Number(d.dir)); };
   A.ACTIONS["add-note"] = function(){
     A.openModal({title:"添加批注",
@@ -1048,13 +1249,13 @@
     return false;
   };
   A.ACTIONS["toggle-qa"] = function(el,d){ A.act.toggleQA(Number(d.i)); };
-  /* 导出是乐观动作：本地会先落一条记录并提示成功，服务端拒绝后才回滚。
-     所以服务端一定会拒绝的三种情况必须在这里先挡住，不能先报成功再报失败。 */
-  A.ACTIONS["export-film"] = function(){
+  A.ACTIONS["export-film"] = async function(el){
     var p = A.project();
+    if(!p.shots.length){ A.toast("请先创建分镜"); return; }
     if(!p.qa.every(function(x){ return x; })){ A.toast("请先完成全部审片项"); return; }
     if(A.DB.datasource === "server"){
-      if(!(p.film && p.film.videoUrl)){
+      var last = p.lastResult || {};
+      if(!(p.film && p.film.videoUrl) && !(last.action === "preview-film" && last.payload && last.payload.video_url)){
         A.toast("请先合成成片"); return;
       }
       var missing = A.shotsWithoutVideo(p);
@@ -1066,13 +1267,37 @@
         A.toast("成片已过期，请重新合成后再导出"); return;
       }
     }
-    var r = A.act.exportFilm(); A.toast("已导出：" + r.name);
+    if(el) el.disabled = true;
+    try {
+      var r = A.remoteMode() ? await serverAct("exportFilm",[],p.id) : A.act.exportFilm();
+      A.toast("已导出：" + r.name);
+    } finally { if(el) el.disabled = false; }
   };
   A.ACTIONS["return-reshoot"] = function(){ modalReshoot(); return false; };
   A.ACTIONS["task-filter"] = function(el,d){ A.DB.ui.taskFilter = d.filter; A.save(); };
+  A.ACTIONS["task-scope"] = function(el,d){ A.DB.ui.taskScope = d.scope === "current" ? "current" : "all"; A.save(); };
+  A.ACTIONS["goto-task-character"] = function(el,d){
+    A.act.switchProject(d.project);
+    A.locateAssetCard(d.type || "characters",d.id);
+  };
   A.ACTIONS["goto-shot"] = function(el,d){
     A.act.switchProject(d.project); A.DB.ui.selectedShot = d.id; A.DB.ui.page = "storyboard"; A.save();
     A.toast("已定位到镜头");
+  };
+  A.ACTIONS["watch-task-video"] = function(el,d){
+    var charge = d.source === "charge";
+    var task = (charge ? A.DB.charges : A.DB.tasks).find(function(t){return t.id === d.id;});
+    var url = A.taskVideoUrl(task);
+    if(!url) throw new Error("此任务的视频已不可用");
+    var title = charge ? "本次生成的视频" : projectShotLabel(task) + " · 本次生成的视频";
+    A.openModal({title:title,submitLabel:null,
+      body:'<video class="bench-video" controls playsinline autoplay preload="metadata" src="' + A.esc(url) + '"></video>'});
+    return false;
+  };
+  A.ACTIONS["open-task-cut"] = function(el,d){
+    if(A.DB.activeProjectId !== d.project) A.act.switchProject(d.project);
+    A.nav("timeline");
+    return false;
   };
   /* 积分使用上限：空 = 不限。保存后下一次生成立即按新值检查。 */
   A.ACTIONS["save-credit-limits"] = function(){
@@ -1105,7 +1330,7 @@
     /* A.load() 会换掉整份 A.DB（含 ui），所以先把「用户在哪一页」记下来，
        否则登录成功的一瞬间就被弹回项目总览。 */
     var ui = {page:A.DB.ui.page, step:A.DB.ui.step, navClosed:A.DB.ui.navClosed};
-    acc.orders = null; acc.ordersLoaded = false; acc.ordersLoading = false;
+    acc.orders = null; acc.ordersLoaded = false; acc.ordersLoading = false; acc.ordersError = false;
     acc.draft = null; acc.draftRequestId = ""; acc.creating = false;
     try { if(window.localStorage) window.localStorage.removeItem(A.STORE_KEY); } catch(e){}
     A.load();
@@ -1192,7 +1417,7 @@
     var pending = A.loadOrders(true);
     if(!pending){ A.toast("正在刷新，请稍候"); return; }
     await pending;
-    A.toast("订单已刷新");
+    A.toast(A.account.ordersError ? "订单刷新失败，请稍后重试" : "订单已刷新");
   });
 
   /* ---------------- 模型设置 ---------------- */
@@ -1341,6 +1566,7 @@
   }
 
   A.ACTIONS["script-doctor"] = genGuard(async function(){
+    if(A.scriptDrafts[A.project().id]) await saveEditor();
     var r = await A.act["script-doctor"]();
     var n = ((r && r.findings) || []).length;
     A.toast("诊断完成，共 " + n + " 条建议");
@@ -1355,10 +1581,16 @@
               novel:"粘贴小说或长文内容", script:"粘贴已有剧本"}[kind] || "";
     A.openModal({
       title:label,
-      body:A.fTextarea(kind === "idea" ? "你的创意" : "内容", "text", "", 8, ph),
-      submitLabel:"生成剧本",
+      body:A.fTextarea(kind === "idea" ? "你的创意" : "内容", "text", "", kind === "idea" ? 3 : 8, ph)
+        + (A.project().script.layers.body || A.scriptDrafts[A.project().id]
+          ? '<p class="hint">生成成功后将替换当前草稿。需要保留原稿时，请先存为新版本。</p>' : ''),
+      submitLabel:"生成剧本 · " + A.priceText(A.priceOf("creative-start")),
       onSubmit: async function(f){
-        await A.act["creative-start"](kind, f.text || "");
+        var text = String(f.text || "").trim(), pid = A.project().id;
+        if(!text) throw new Error(kind === "idea" ? "请先写一句故事想法" : "请粘贴要使用的内容");
+        var previous = A.scriptDrafts[pid];
+        await A.act["creative-start"](kind, text);
+        if(A.scriptDrafts[pid] === previous) delete A.scriptDrafts[pid];
         A.toast("剧本已生成");
       }
     });
@@ -1367,7 +1599,8 @@
 
   A.ACTIONS["extract-assets"] = genGuard(async function(){
     var r = await A.act["extract-assets"]();
-    A.toast("已提取 " + ((r && r.added) || 0) + " 个角色 / 场景");
+    var count = (r && r.added) || 0;
+    A.toast(count ? "已新增 " + count + " 项素材，请分别检查角色、场景和道具" : "本次没有新增素材");
   });
 
   A.ACTIONS["resplit-shots-v2"] = genGuard(async function(){
@@ -1392,10 +1625,146 @@
     return false;
   });
 
+  var assetRefresh = null;
+  var assetRefreshing = false;
+  A.watchAssetGenerations = function(){
+    if(!A.remoteMode() || assetRefresh || assetRefreshing) return;
+    var jobs = A.assetGenerations();
+    var active = A.musicPolling(A.DB.musicJobs) || jobs.some(function(c){ return c.state === "in_flight"; })
+      || A.DB.tasks.some(function(t){return ["queued","running","in_flight"].includes(t.state);});
+    var late = jobs.some(function(c){
+      return c.result.assetGeneration.lateUntil > Date.now() / 1000;
+    });
+    if(!active && !late) return;
+    assetRefresh = setTimeout(async function(){
+      assetRefresh = null;
+      assetRefreshing = true;
+      try {
+        var before = A.DB;
+        var state = await A.remote.state();
+        A.musicSyncStatus(false);
+        if(state && A.DB === before && A.remoteMode()){
+          var tasksChanged = JSON.stringify(state.charges) !== JSON.stringify(before.charges)
+            || JSON.stringify(state.tasks) !== JSON.stringify(before.tasks);
+          var musicChanged = JSON.stringify(state.musicJobs || []) !== JSON.stringify(before.musicJobs || []);
+          if(tasksChanged || musicChanged){
+            var audioOnly = before.ui.page === "audio" && A.project()
+              && JSON.stringify(A.project().audio) === JSON.stringify((state.projects.find(function(p){return p.id === before.activeProjectId;}) || {}).audio)
+              && JSON.stringify(before.uploads) === JSON.stringify(state.uploads);
+            A.applyState(state);
+            if(audioOnly){ A.refreshMusicPanel(); if(tasksChanged) A.renderNav(); }
+            else if(tasksChanged || before.ui.page === "audio") A.render();
+            if((A.DB.server.config || {}).autopump === false && inFlight().length) A.ensureTicker();
+          }
+        }
+      } catch(e){ A.musicSyncStatus(true); }
+      finally {
+        assetRefreshing = false;
+        A.watchAssetGenerations();
+      }
+    }, active ? 3000 : 15000);
+    if(assetRefresh && typeof assetRefresh.unref === "function") assetRefresh.unref();
+  };
+
   A.ACTIONS["gen-asset-candidates"] = genGuard(async function(el, d){
-    var r = await A.act.generateAssetCandidates(d.type, d.id);
-    var url = (r && r.image_url) || "";
-    A.toast(url ? "形象图已生成" : "未生成图片，请稍后重试");
+    if(!A.remoteMode()) throw new Error("请连接工作台后生成素材");
+    return A.ACTIONS["asset-template"](el, {type:d.type, id:d.id, basis:"description"});
+  });
+
+  function assetJobForProject(id){
+    var p = A.project();
+    return p && A.assetGenerations(p.id).find(function(c){ return c.id === id; });
+  }
+
+  A.ACTIONS["stop-asset-generation"] = function(el, d){
+    A.openModal({
+      title:"结束等待",
+      body:'<p>冻结积分会退回。远端可能仍在生成，迟到的图片会放入图片历史。</p>',
+      submitLabel:"结束等待",
+      onSubmit:async function(){
+        var result = await A.act.stopAssetGeneration(d.id);
+        A.toast(result && result.status === "stopped" ? "已结束等待" : "任务已有结果，请查看角色卡片");
+      }
+    });
+  };
+
+  A.ACTIONS["asset-generation-details"] = function(el, d){
+    var charge = assetJobForProject(d.id);
+    if(!charge) return;
+    var job = charge.result.assetGeneration;
+    var status = A.assetGenerationLabel(charge);
+    var deadline = new Date(job.deadline * 1000).toLocaleTimeString("zh-CN", {hour12:false});
+    var credits = charge.state === "in_flight" ? "冻结 " + charge.cap + " 积分"
+      : charge.state === "settled" ? "已结算 " + charge.cost + " 积分" : "已退回 " + charge.cap + " 积分";
+    A.openModal({
+      title:"资产出图任务",
+      body:'<p>' + A.esc(status + " · " + credits) + '</p><p>任务号 ' + A.esc(charge.id)
+        + '</p>' + (charge.state === "in_flight" ? '<p>最晚等待到 ' + A.esc(deadline) + '</p>' : '')
+        + (charge.sourceProvider === "mock" ? '<p>来源为本地演示</p>' : ''),
+      submitLabel:null
+    });
+  };
+
+  A.ACTIONS["asset-image-history"] = function(el, d){
+    var jobs = A.assetGenerations(A.project().id, d.id).filter(function(c){
+      return c.result.assetGeneration.url && c.result.assetGeneration.purpose !== "sheet";
+    });
+    A.openModal({
+      title:"图片历史",
+      body:jobs.map(function(c){
+        var job = c.result.assetGeneration;
+        var stamp = new Date(c.createdAt * 1000).toLocaleString("zh-CN", {hour12:false});
+        return '<div class="version-row"><span>' + A.esc(stamp) + ' · '
+          + A.esc(job.status === "late" ? "迟到的结果" : job.decision ? "已查看" : "待选择") + '</span>'
+          + '<button class="btn sm" data-act="compare-asset-image" data-id="' + A.esc(c.id)
+          + '">查看对比</button></div>';
+      }).join(""),
+      submitLabel:null
+    });
+  };
+
+  A.ACTIONS["compare-asset-image"] = function(el, d){
+    var charge = assetJobForProject(d.id);
+    if(!charge) return;
+    var job = charge.result.assetGeneration;
+    var asset = A.assetByType(A.project(), job.assetType || "characters").find(function(a){
+      return charge.target === "asset:" + a.id;
+    });
+    if(!asset || !job.url) return;
+    var slot = job.view && (asset.referenceViews || []).find(function(ref){
+      return ref.look === job.view.look && ref.view === job.view.view;
+    });
+    var current = job.view ? (slot && slot.approved) || "" : asset.imageUrl || "";
+    function picture(url, label){
+      return '<figure><figcaption>' + label + '</figcaption>'
+        + (url ? A.referenceZoomButton(url,label) : '<p>尚未采用图片</p>')
+        + '</figure>';
+    }
+    var alreadyAdopted = current === job.url;
+    var body = '<div class="take-compare">'
+      + picture(alreadyAdopted ? job.previous : current, alreadyAdopted ? "采用前的形象" : "当前形象")
+      + picture(job.url, alreadyAdopted ? "当前形象" : "本次候选") + '</div>';
+    if(!alreadyAdopted){
+      body += '<button class="btn sm" data-act="keep-asset-image" data-id="' + A.esc(charge.id)
+        + '">保留当前形象</button>';
+    }
+    A.openModal({
+      title:asset.name + (job.view ? " · " + job.view.look + " · " + job.view.view : " · 图片对比"),
+      note:job.status === "late" ? "在结束等待后取回的图片。采用这张图也不会补扣积分。"
+        : charge.sourceProvider === "mock" ? "这张图片来自本地演示。" : "",
+      body:body,
+      submitLabel:alreadyAdopted ? null : "采用这张图",
+      onSubmit:async function(){
+        await A.act.decideAssetGeneration(charge.id, "adopt", current);
+        A.toast(job.view ? "已采用为该视角的参考图" : "已更新资产图片");
+      }
+    });
+  };
+
+  A.ACTIONS["keep-asset-image"] = genGuard(async function(el, d){
+    await A.act.decideAssetGeneration(d.id, "keep");
+    A.closeModal();
+    A.toast("已保留当前形象，候选图仍可在图片历史里查看");
   });
 
   /* 试听有两个入口：音色行的「试听」(data-id=音色 id) 与字幕行的「按句试听」
@@ -1519,7 +1888,7 @@
     var outcome = d.outcome === "failed" ? "failed" : "succeeded";
     var text = outcome === "failed"
       ? "冻结的 " + d.cap + " 积分将全额退还。"
-      : "将按价格扣费，多冻结的部分退还。";
+      : "将按原价结算，多冻结的部分退还。确认结算只更新账单，无法找回生成结果。";
     A.confirmModal(outcome === "failed" ? "确认退款" : "确认结算", text + "此操作不可撤销。", function(){
       A.resolveCharge(d.id, outcome)
         .then(function(){ A.toast(outcome === "failed" ? "已退款" : "已结算"); })
@@ -1569,8 +1938,7 @@
   };
   A.ACTIONS["reset-all"] = function(){
     A.confirmModal("重置全部数据", "所有项目、任务与流水将被清空，且无法恢复。", function(){
-        doReset(false, "已重置");
-        if(A.remoteMode()){ A.setDatasource("offline"); A.render(); }
+        return doReset(false, "已重置");
       });
     return false;
   };
@@ -1589,6 +1957,7 @@
 
   A.init = function(){
     A.load();
+    document.addEventListener("error", function(e){ A.projectCoverError(e.target); }, true);
     if(A.pageFromHash()) A.DB.ui.page = A.pageFromHash();
     if(typeof window !== "undefined" && window.addEventListener){
       window.addEventListener("hashchange", function(){
@@ -1605,17 +1974,40 @@
       e.preventDefault();
       dispatch(el.getAttribute("data-act"), el, el.dataset);
     });
+    document.addEventListener("input", function(e){
+      A.rememberMusicInput(e.target);
+      if(e.target.form && e.target.form.id === "script-form"){
+        var project = A.project();
+        var fields = collect("script-form");
+        if(Object.keys(fields).some(function(key){ return fields[key] !== project.script.layers[key]; })) A.scriptDrafts[project.id] = fields;
+        else delete A.scriptDrafts[project.id];
+        document.getElementById("script-save-status").textContent = A.scriptDrafts[project.id] ? "有未保存的修改" : "";
+      }
+    });
     document.addEventListener("change", function(e){
+      if(e.target && e.target.id === "asset-filter"){ A.DB.ui.assetFilter = e.target.value; A.save(); A.render(); }
+      if(e.target && e.target.id === "work-page-switch") A.nav(e.target.value);
       if(e.target && e.target.id === "project-switch"){
         A.act.switchProject(e.target.value); A.render();
+      }
+      if(e.target && e.target.id === "subtitle-voice"){
+        var voices = A.DB.ui.subtitleVoice || (A.DB.ui.subtitleVoice = {});
+        voices[A.project().id] = e.target.value; A.save();
       }
     });
     document.addEventListener("submit", function(e){ e.preventDefault(); });
     document.addEventListener("keydown", function(e){
       if(e.key === "Escape"){ A.closeModal(); A.closeDrawer(); A.closeNav(); }
+      if(e.key !== "Tab" || !e.target.closest("#modal") || e.target.closest("dialog")) return;
+      var stops = Array.from(document.querySelectorAll('#modal button,#modal a[href],#modal input,#modal select,#modal textarea,#modal summary'))
+        .filter(function(node){return !node.disabled && node.tabIndex >= 0 && node.getClientRects().length;});
+      var first = stops[0], last = stops[stops.length-1];
+      if(first && e.shiftKey && (e.target === first || !stops.includes(e.target))){ e.preventDefault(); last.focus(); }
+      else if(first && !e.shiftKey && e.target === last){ e.preventDefault(); first.focus(); }
     });
     A.render();
-    if(inFlight().length) A.ensureTicker();
+    var served = typeof location !== "undefined" && /^https?:$/.test(location.protocol);
+    if(!served && inFlight().length) A.ensureTicker();
     /* 每秒更新「已等待」计时与顶部忙碌条；只改文字，不重绘页面。 */
     if(typeof setInterval === "function" && typeof document !== "undefined"){
       var waitTimer = setInterval(function(){
@@ -1631,8 +2023,11 @@
     A.startTabSync();
     /* 由后端同源提供时自动连接服务器，以服务端数据为准；
        探测失败（例如直接打开本地文件）会降级为离线模式。 */
-    if(typeof location !== "undefined" && /^https?:$/.test(location.protocol)){
-      A.probeServer().then(function(){ A.render(); });
+    if(served){
+      A.probeServer().then(function(){
+        A.render();
+        if(A.remoteMode() && inFlight().length) A.ensureTicker();
+      });
     }
   };
 

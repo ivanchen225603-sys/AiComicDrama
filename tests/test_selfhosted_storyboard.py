@@ -34,6 +34,44 @@ def envelope(content):
     )
 
 
+def test_llm_url_uses_current_tunnel_and_keeps_legacy_deployments(tmp_path, monkeypatch):
+    env = tmp_path / ".env"
+    env.write_text("COMIC_DRAMA_LLM_BASE_URL=http://legacy.test/v1\n", encoding="utf-8")
+    assert Settings(_env_file=env).drama_llm_base_url == "http://legacy.test/v1"
+    env.write_text(
+        "LLM_BASE_URL=http://fresh.test/v1\nCOMIC_DRAMA_LLM_BASE_URL=http://legacy.test/v1\n",
+        encoding="utf-8",
+    )
+    assert Settings(_env_file=env).drama_llm_base_url == "http://fresh.test/v1"
+    monkeypatch.setenv("COMIC_DRAMA_LLM_BASE_URL", "http://process.test/v1")
+    assert Settings(_env_file=env).drama_llm_base_url == "http://process.test/v1"
+    monkeypatch.setenv("LLM_BASE_URL", "http://current.test/v1")
+    assert Settings(_env_file=env).drama_llm_base_url == "http://current.test/v1"
+
+
+def test_selfhosted_text_can_use_an_endpoint_without_bearer_auth(tmp_path, monkeypatch):
+    service = _build_service(
+        Settings(
+            _env_file=None,
+            data_dir=tmp_path,
+            drama_provider="selfhosted",
+            drama_llm_base_url="http://ollama.test/v1",
+            drama_llm_model="r1",
+            drama_llm_key_env="",
+        ),
+        frozenset(),
+    )
+    data = {"layers": {"logline": "雨夜", "outline": "回到家", "body": "一人走进门廊。"}}
+    network = Mock(return_value=envelope(json.dumps(data)))
+    monkeypatch.setattr("urllib.request.urlopen", network)
+    output = service.provider_for("local").creative_start("idea", "雨夜", owner="local")
+    assert output["payload"]["layers"] == {
+        **data["layers"],
+        "body": "【场景 1 · 开场】\n一人走进门廊。",
+    }
+    assert network.call_args.args[0].get_header("Authorization") is None
+
+
 def test_opening_repairs_invalid_json_and_coerces_layers(svc, monkeypatch):
     data = {
         "layers": {"logline": "雨夜", "outline": ["开门", "收信"], "body": [{"林砚": "你来了"}]}
@@ -55,7 +93,7 @@ def test_opening_repairs_invalid_json_and_coerces_layers(svc, monkeypatch):
     assert result["payload"]["layers"] == {
         "logline": "雨夜",
         "outline": "开门\n收信",
-        "body": "林砚：你来了",
+        "body": "【场景 1 · 开场】\n林砚：你来了",
     }
     assert network.call_count == 2
     assert "校验" in json.loads(network.call_args.args[0].data)["messages"][0]["content"]
@@ -75,6 +113,50 @@ def test_opening_retries_bad_schema_once_and_skips_transport_retry(svc, monkeypa
     with pytest.raises(AppError, match="LLM request failed"):
         provider.creative_start("idea", "雨夜", owner="local")
     assert replies.call_count == 1
+
+
+async def test_opening_sends_only_current_project_brief_and_respects_silent_film(svc, monkeypatch):
+    settings = {
+        "name": "嘉宾",
+        "genre": "当代中国婚礼",
+        "eps": 5,
+        "episode": 3,
+        "duration": 30,
+        "style": "仿真人写实",
+    }
+    created = await svc.action("local", "createProject", [settings])
+    pid = created["result"]["id"]
+    idea = "毕业后，他在婚礼上再见她。全片无对白。"
+    outputs = ["场景：礼堂\n男生：恭喜。", "场景：礼堂\n男生在签到册上落笔。\n字幕：嘉宾。"]
+    network = Mock(
+        side_effect=[
+            envelope(json.dumps({"layers": {"logline": idea, "outline": "扫码签到", "body": body}}))
+            for body in outputs
+        ]
+    )
+    monkeypatch.setattr("urllib.request.urlopen", network)
+    packet = await svc.action("local", "creative-start", ["idea", idea], project_id=pid)
+    assert network.call_count == 2
+    messages = json.loads(network.call_args_list[0].args[0].data)["messages"]
+    assert "无对白" in messages[0]["content"] and "【场景 1 · 地点】" in messages[0]["content"]
+    request = json.loads(messages[1]["content"])
+    assert request["kind"] == "idea" and request["text"] == idea
+    assert {key: request["project"][key] for key in settings} == settings
+    assert "episodeTitle" not in request["project"] and "era" not in request["project"]
+    assert "credentials" not in request["project"]
+    body = packet["result"]["payload"]["layers"]["body"]
+    assert body == "【场景 1 · 礼堂】\n男生在签到册上落笔。\n字幕：嘉宾。\n（全片无对白）"
+
+
+def test_llm_import_preserves_original_actions_and_dialogue(svc, monkeypatch):
+    original = "【场景 1 · 礼堂】\n  男生收好嘉宾卡。\n\n场景 2：门外\n新娘：路上小心。"
+    rewrite = {"layers": {"logline": "重逢", "outline": "从礼堂到门外", "body": "被改写的正文"}}
+    network = Mock(return_value=envelope(json.dumps(rewrite)))
+    monkeypatch.setattr("urllib.request.urlopen", network)
+    result = svc.provider_for("local").creative_start("script", original, owner="local")
+    assert result["payload"]["layers"]["body"] == original.replace(
+        "场景 2：门外", "【场景 2 · 门外】"
+    )
 
 
 @pytest.mark.parametrize("count", [6, 8])

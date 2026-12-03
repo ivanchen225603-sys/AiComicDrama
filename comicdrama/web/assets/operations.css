@@ -1,0 +1,100 @@
+.ops-tasks, .ops-task-results, .ops-sections > *, .ops-settings > * {
+  min-width: 0;
+}
+.ops-scope, .ops-task-filters {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.ops-scope {
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+}
+.ops-scope button, .ops-task-filters button {
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  padding: 6px 11px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  transition: background .14s, color .14s, border-color .14s;
+}
+.ops-scope button[aria-pressed="true"], .ops-task-filters button[aria-pressed="true"] {
+  background: var(--brand-soft);
+  color: var(--brand);
+  border-color: rgba(255,179,68,.35);
+  font-weight: 600;
+}
+.ops-task-filters {
+  margin: 0 0 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.ops-task-filters button:hover, .ops-scope button:hover {
+  color: var(--ink);
+  background: var(--panel-2);
+}
+.ops-task-results table { table-layout: auto; }
+.ops-task-results th, .ops-task-results td { vertical-align: middle; }
+.ops-task-results td:nth-child(2),
+.ops-task-results td:nth-child(3),
+.ops-task-results td:nth-child(4),
+.ops-task-results td:nth-last-child(2) {
+  white-space: nowrap;
+}
+.ops-task-results td:first-child { max-width: 170px; }
+.ops-task-results td:last-child { min-width: 9.5em; white-space: nowrap; }
+.ops-task-results td:last-child .btn + .btn { margin-left: 6px; }
+.ops-task-results progress {
+  display: block;
+  width: 180px;
+  max-width: 100%;
+  height: 6px;
+  margin: 6px 0 4px;
+  accent-color: var(--brand);
+}
+.ops-settings { align-items: start; }
+.ops-settings fieldset {
+  min-width: 0;
+  margin: 0 0 18px;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+}
+.ops-settings fieldset:last-of-type { border: 0; margin-bottom: 0; }
+.ops-settings legend, .ops-register summary {
+  color: var(--ink);
+  font-size: 16px;
+  font-weight: 650;
+  margin-bottom: 14px;
+}
+.ops-register { padding: 16px 20px; border: 1px solid var(--line); border-radius: var(--radius); }
+.ops-register summary { margin: 0; cursor: pointer; }
+.ops-register[open] summary { margin-bottom: 16px; }
+.ops-model-routes dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr));
+  gap: 18px;
+  margin: 18px 0 0;
+}
+.ops-model-routes dt { color: var(--muted); }
+.ops-model-routes dd {
+  margin: 5px 0 0;
+  color: var(--ink);
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 640px) {
+  .ops-scope { max-width: 100%; }
+  .ops-task-filters button { padding: 5px 7px; }
+  .ops-settings .grid, .ops-sections.grid { grid-template-columns: 1fr; }
+}
+.task-receipt { margin-top: 4px; font-size: 12px; color: var(--muted); }
+.task-receipt code { overflow-wrap: anywhere; user-select: all; }

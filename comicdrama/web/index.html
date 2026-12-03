@@ -4,15 +4,20 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>漫剧工作台</title>
-<link rel="stylesheet" href="assets/styles.css?v=studio-4">
+<link rel="stylesheet" href="assets/styles.css?v=studio-14">
+<link rel="stylesheet" href="assets/workspace.css?v=studio-14">
+<link rel="stylesheet" href="assets/production.css?v=studio-13">
+<link rel="stylesheet" href="assets/operations.css?v=studio-12">
 </head>
 <body>
 <div class="shell">
+  <aside class="studio-rail">
+    <button class="studio-brand" aria-label="漫剧工作台" data-act="nav" data-page="overview"><span>漫</span><b>漫剧工作台</b></button>
+    <nav id="nav" class="studio-nav" aria-label="工作区"></nav>
+  </aside>
   <section class="work">
     <header class="studio-top">
-      <button class="studio-brand" data-act="nav" data-page="overview"><span>漫</span><b>漫剧工作台</b></button>
       <div class="studio-project"><select id="project-switch" aria-label="切换项目"></select><span>/</span><b id="page-title"></b></div>
-      <nav id="nav" class="studio-nav" aria-label="工作区"></nav>
     </header>
     <div class="busybar" id="busybar" hidden></div>
     <main class="view"><div class="wrap" id="view"><div class="boot" aria-hidden="true">
@@ -27,13 +32,16 @@
 <div class="modal-mask" id="modal-mask" role="dialog" aria-modal="true" hidden><div class="modal" id="modal"></div></div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<script src="js/core.js"></script>
-<script src="js/store.js?v=studio-4"></script>
-<script src="js/datasource.js"></script>
-<script src="js/ui.js?v=studio-4"></script>
-<script src="js/pages.js?v=studio-4"></script>
-<script src="js/references.js?v=studio-4"></script>
-<script src="js/app.js?v=studio-4"></script>
-<script src="js/video_takes.js?v=studio-4"></script>
+<script src="js/core.js?v=studio-12"></script>
+<script src="js/store.js?v=studio-12"></script>
+<script src="js/datasource.js?v=studio-12"></script>
+<script src="js/ui.js?v=studio-12"></script>
+<script src="js/character_prompts.js?v=studio-12"></script>
+<script src="js/music.js?v=studio-13"></script>
+<script src="js/pages.js?v=studio-15"></script>
+<script src="js/references.js?v=studio-12"></script>
+<script src="js/asset_prompts.js?v=studio-12"></script>
+<script src="js/app.js?v=studio-15"></script>
+<script src="js/video_takes.js?v=studio-12"></script>
 </body>
 </html>

@@ -29,7 +29,15 @@ from typing import Any, NoReturn
 from urllib.parse import urlsplit
 
 from . import obs
-from .compose import parse_resolution, parse_subtitle_mode
+from .asset_prompts import (
+    ASSET_TEMPLATES,
+    REFERENCE_ANCHORS,
+    TEXT_ANCHORS,
+    asset_subject,
+    character_portrait_prompt,
+)
+from .audio_upload import validate_bgm
+from .compose import mix_levels, parse_clock, parse_resolution, parse_subtitle_mode, video_file_spec
 from .credentials import CredentialStore
 from .errors import AppError
 from .media_store import _LOCAL_URL, DramaMediaStore
@@ -43,6 +51,7 @@ from .moderation import (
     parse_label_positions,
     parse_reject_action,
 )
+from .music_jobs import MusicJobs
 from .pending_resolver import (
     OfflinePendingChargeResolver,
     PendingChargeResolver,
@@ -61,11 +70,20 @@ from .pricing import (
 )
 from .providers import DramaProvider, MockDramaProvider
 from .providers.base import AI_DISCLOSURE, DEFAULT_AI_LABEL
+from .providers.comfyui import ComfyUIProvider
+from .providers.hybrid import HybridDramaProvider
 from .providers.structured import asset_catalog
 from .references import PREFIXES as ASSET_REF_PREFIXES
 from .references import asset_aliases, reference_needs, reference_plan, view_key, view_slot
 from .reports import daily_report
-from .sample_media import SAMPLE_HINT, SAMPLE_LABEL
+from .sample_media import (
+    SAMPLE_HINT,
+    SAMPLE_LABEL,
+    character_identity,
+    character_sheet_prompt,
+    character_view_prompt,
+    prompt_with_settings,
+)
 from .script_diff import diff_scripts
 from .shot_review import (
     current_review,
@@ -75,7 +93,7 @@ from .shot_review import (
     revision_prompt,
     video_review_ready,
 )
-from .store import DEFAULT_SETTINGS, MEDIA_HISTORY_MAX, DramaStore
+from .store import ASSET_GENERATION_ACTION, DEFAULT_SETTINGS, MEDIA_HISTORY_MAX, DramaStore
 from .video_takes import add_take, decide_take, input_record
 from .wallet import SEED_POINTS
 
@@ -439,6 +457,18 @@ def _candidate_count(value: Any) -> int:
     return max(CANDIDATES_MIN, min(CANDIDATES_MAX, number))
 
 
+def _clear_subtitle_audio(audio: dict[str, Any], sub: dict[str, Any]) -> None:
+    """旧项目在无逐句配音时混入音色试听，避免已改词或删除的旧配音回到片头。"""
+    url = sub.pop("audio_url", None)
+    if not url:
+        return
+    for voice in audio["voices"]:
+        if voice.get("audio_url") == url:
+            voice.pop("audio_url", None)
+    sub.pop("voiceId", None)
+    sub.pop("audioCharacter", None)
+
+
 def _as_dict(value: Any, field: str) -> dict[str, Any]:
     """把「必须是对象」的入参挡成可读 400，而不是让 .get() 抛 AttributeError。
 
@@ -538,7 +568,9 @@ class DramaService:
         daily_cap: int = DEFAULT_DAILY_CAP,
         autopump: bool = True,
         pump_seconds: float = 2.0,
+        asset_wait_seconds: float = 900.0,
         media_quota: int = 0,
+        upload_body_cap: int | None = None,
         ai_label: str = DEFAULT_AI_LABEL,
         ai_disclosure: str = "",
         audit_provider: str = "local",
@@ -550,8 +582,18 @@ class DramaService:
         dev_tools: bool = False,
     ) -> None:
         self.store = DramaStore(path)
+        self.upload_limits = {
+            kind: {
+                **rule,
+                "max_bytes": min(rule["max_bytes"], upload_body_cap)
+                if upload_body_cap is not None
+                else rule["max_bytes"],
+            }
+            for kind, rule in UPLOAD_LIMITS.items()
+        }
         # 真实素材落在这里：上游 7 天 URL 一律由 Provider 立即转存成本地文件。
         self.media_store = DramaMediaStore(path.parent / "drama_media", quota_bytes=media_quota)
+        self.music = MusicJobs(self.store, self.media_store)
         # 生成能力一律经 Provider；默认离线 mock，显式配置才换成真实适配器。
         self.provider: DramaProvider = provider or MockDramaProvider()
         # 演示工具开关。示例模式一律打开（教程要演示故障注入），真实模式看配置。
@@ -603,6 +645,11 @@ class DramaService:
         self._locks: dict[str, asyncio.Lock] = {}
         self._locks_guard = asyncio.Lock()
         self._pump: asyncio.Task[None] | None = None
+        self._music_pump: asyncio.Task[None] | None = None
+        self._music_stop = asyncio.Event()
+        self._asset_pump: asyncio.Task[None] | None = None
+        self._asset_workers: dict[tuple[str, str], asyncio.Task[None]] = {}
+        self.asset_wait_seconds = asset_wait_seconds
         # 每次 pump 推进了几个 owner，供 /config 与排障观察。
         self._pump_ticks = 0
         # 「出网中」凭据的存活上限。超过它仍然停在 in_flight，说明那次续跑不会
@@ -686,7 +733,6 @@ class DramaService:
             return cached[1]
         from dataclasses import replace
 
-        from .providers.hybrid import HybridDramaProvider
         from .providers.remote import RemoteDramaConfig, RemoteDramaProvider
 
         base = self.remote_template or RemoteDramaConfig(llm_base_url="", llm_model="")
@@ -782,7 +828,12 @@ class DramaService:
         # 解析器没结论时是纯读，不会写库、不会重复入账。
         await self.sweep_pending_charges()
         if self.autopump and self._pump is None:
+            self._music_stop.clear()
+            self._music_pump = asyncio.create_task(self._music_loop(), name="music-generation")
             self._pump = asyncio.create_task(self._pump_loop(), name="drama-pump")
+            self._asset_pump = asyncio.create_task(
+                self._asset_generation_loop(), name="asset-generation"
+            )
 
     def _sweep_in_flight(self) -> None:
         swept = 0
@@ -861,13 +912,38 @@ class DramaService:
         return reaped
 
     async def close(self) -> None:
+        if self._music_pump is not None:
+            self._music_stop.set()
+            if not self._music_pump.cancelled():
+                await self._music_pump
+            self._music_pump = None
         if self._pump is not None:
             # 先取消再等，避免关闭时 pump 正持着锁去写一个已关闭的连接。
             self._pump.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._pump
             self._pump = None
+        if self._asset_pump is not None:
+            self._asset_pump.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._asset_pump
+            self._asset_pump = None
+        # A submit response can still supply the durable prompt ID during shutdown.
+        if self._asset_workers:
+            _, waiting = await asyncio.wait(list(self._asset_workers.values()), timeout=25)
+            for worker in waiting:
+                worker.cancel()
+            await asyncio.gather(*waiting, return_exceptions=True)
         await asyncio.to_thread(self.store.close)
+
+    async def _music_loop(self) -> None:
+        while not self._music_stop.is_set():
+            try:
+                await asyncio.to_thread(self.music.step)
+            except Exception:
+                logger.exception("Could not advance the music generation queue")
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._music_stop.wait(), timeout=self.pump_seconds)
 
     async def _pump_loop(self) -> None:
         """每 pump_seconds 推进一次有活动任务的项目。
@@ -899,8 +975,228 @@ class DramaService:
                 # 单轮失败不能让 pump 死掉，否则任务会永久停住且没有任何提示。
                 logger.exception("drama pump failed; will retry next tick")
 
+    async def _asset_generation_loop(self) -> None:
+        while True:
+            try:
+                owners = await asyncio.to_thread(
+                    self.store.owners_with_asset_generation, time.time()
+                )
+                for owner in owners:
+                    lock = await self._lock_for(owner)
+                    async with lock:
+                        steps = await asyncio.to_thread(self._plan_asset_steps, owner)
+                    for charge_id, job in steps:
+                        key = (owner, charge_id)
+                        self._asset_workers[key] = asyncio.create_task(
+                            self._run_asset_step(owner, charge_id, job)
+                        )
+            except Exception:
+                logger.exception("Role image generation pump failed")
+            await asyncio.sleep(self.pump_seconds)
+
+    def _plan_asset_steps(self, owner: str) -> list[tuple[str, dict[str, Any]]]:
+        state = self.store.read(lambda db: self.store._state_in(db, owner))
+        now = time.time()
+        changed = False
+        steps: list[tuple[str, dict[str, Any]]] = []
+        for charge in state["charges"]:
+            if charge["action"] != ASSET_GENERATION_ACTION:
+                continue
+            job = charge["result"]["assetGeneration"]
+            active = charge["state"] == "in_flight"
+            if active and now >= job["deadline"]:
+                self._end_asset_wait(state, charge, job, "timed_out")
+                active = False
+                changed = True
+            if not active and now >= job.get("lateUntil", 0):
+                continue
+            if (owner, charge["id"]) in self._asset_workers:
+                continue
+            if active and job["status"] == "submitting":
+                # A restart after marking a submit cannot tell whether the POST arrived.
+                job.update(status="reconnecting", nextPoll=0)
+                changed = True
+            if (
+                len(self._asset_workers) + len(steps) >= 8
+                or now < job.get("nextPoll", 0)
+                or not (job.get("input") and job["status"] == "waiting" or job.get("receipt"))
+            ):
+                continue
+            if job["status"] == "waiting":
+                job["status"] = "submitting"
+                changed = True
+            steps.append((charge["id"], {**job, "sourceProvider": charge["sourceProvider"]}))
+        if changed:
+            self._assert_conservation(state)
+            self.store.run(lambda db: self.store.replace_in(db, owner, state))
+        return steps
+
+    async def _run_asset_step(self, owner: str, charge_id: str, job: dict[str, Any]) -> None:
+        try:
+            outcome: dict[str, Any] | Exception
+            try:
+                outcome = await asyncio.to_thread(self._call_asset_job, owner, job)
+            except Exception as exc:
+                outcome = exc
+            lock = await self._lock_for(owner)
+            async with lock:
+                await asyncio.to_thread(self._record_asset_step, owner, charge_id, outcome)
+        except Exception:
+            logger.exception("Could not update role image task %s", charge_id)
+        finally:
+            self._asset_workers.pop((owner, charge_id), None)
+
+    def _call_asset_job(self, owner: str, job: dict[str, Any]) -> dict[str, Any]:
+        provider = self.provider_for(owner)
+        media = provider.media if isinstance(provider, HybridDramaProvider) else provider
+        if media.name != job["sourceProvider"]:
+            raise AppError("asset_service_unavailable", "当前图片生成服务已切换", 503)
+        if isinstance(media, ComfyUIProvider) and (receipt := job.get("receipt")):
+            return media.check_asset_job(receipt, owner=owner)
+        req = job["input"]
+        reference = req.get("first_frame_url")
+        frame = self._first_frame(owner, {}, reference) if reference else None
+        if reference and not frame:
+            _fail("missing_reference", "生成所用参考图已不存在", 422)
+        if isinstance(media, ComfyUIProvider):
+            receipt = media.submit_asset_job(req, owner=owner, first_frame=frame)
+            return {"receipt": {**receipt, "assetId": req["id"]}}
+        if frame:
+            return {"result": provider.keyframe(req, owner=owner, first_frame=frame)}
+        return {"result": provider.asset_candidates(req, owner=owner)}
+
+    def _record_asset_step(
+        self, owner: str, charge_id: str, outcome: dict[str, Any] | Exception
+    ) -> None:
+        state = self.store.read(lambda db: self.store._state_in(db, owner))
+        charge = next(
+            (
+                c
+                for c in state["charges"]
+                if c["id"] == charge_id and c["action"] == ASSET_GENERATION_ACTION
+            ),
+            None,
+        )
+        if charge is None:
+            return
+        job = charge["result"]["assetGeneration"]
+        now = time.time()
+        if charge["state"] == "in_flight" and now >= job["deadline"]:
+            self._end_asset_wait(state, charge, job, "timed_out")
+        active = charge["state"] == "in_flight"
+        if not active and not job.get("lateUntil"):
+            return
+        ctx: dict[str, Any] = {"owner": owner, "state": state, "media_pending": []}
+        if isinstance(outcome, Exception):
+            code = getattr(outcome, "code", "")
+            logger.warning("Role image task %s: %s", charge_id, outcome)
+            if self._unknown_outcome(outcome) and (
+                job.get("receipt") or code != "asset_service_unavailable"
+            ):
+                if active:
+                    job["status"] = "reconnecting"
+                job["nextPoll"] = now + (10 if active else 30)
+            elif active:
+                reason = (
+                    "图片生成服务暂时不可用，请稍后重试"
+                    if code == "asset_service_unavailable"
+                    else "图片生成失败，请检查提示词或稍后重试"
+                )
+                self._end_asset_wait(state, charge, job, "failed", reason)
+            else:
+                job.pop("lateUntil", None)
+                job.pop("receipt", None)
+        elif receipt := outcome.get("receipt"):
+            charge["upstreamTaskId"] = receipt["job"]
+            job.update(receipt=receipt, nextPoll=now)
+            job.pop("input", None)
+            if active:
+                job["status"] = "queued"
+        elif result := outcome.get("result"):
+            payload = result.get("payload") or {}
+            url = str(payload.get("image_url") or "")
+            if (
+                not self._media_id(url)
+                or self.media_store.path_for_url(owner, url) is None
+                or (audit_outcome(self._audit_status_of(payload)) == "rejected")
+            ):
+                if active:
+                    self._end_asset_wait(state, charge, job, "failed", "未取得可用的图片")
+                job.pop("lateUntil", None)
+                job.pop("receipt", None)
+            else:
+                if active:
+                    self._settle_charge(state, charge, result)
+                self._media(ctx, result, charge["projectId"])
+                job.update(status="ready" if active else "late", url=url, seed=payload.get("seed"))
+                for key in ("lateUntil", "receipt", "input", "nextPoll"):
+                    job.pop(key, None)
+        else:
+            if active:
+                job["status"] = outcome["status"]
+            job["nextPoll"] = now + (4 if active and outcome["status"] != "reconnecting" else 15)
+        charge["result"] = {"assetGeneration": job}
+        self._assert_conservation(state)
+
+        def commit(db: sqlite3.Connection) -> None:
+            for media_row in ctx["media_pending"]:
+                db.execute("INSERT INTO drama_media VALUES(?,?,?,?,?,?,?,?)", media_row)
+            self.store.replace_in(db, owner, state)
+
+        self.store.run(commit)
+
+    def _end_asset_wait(
+        self,
+        state: dict[str, Any],
+        charge: dict[str, Any],
+        job: dict[str, Any],
+        status: str,
+        reason: str = "",
+    ) -> None:
+        may_have_submitted = job["status"] != "waiting" and status != "failed"
+        reason = reason or ("等待超时" if status == "timed_out" else "你已结束等待")
+        self._release_charge(
+            {"state": state}, charge, ASSET_GENERATION_ACTION, charge["projectId"], reason=reason
+        )
+        prior_status = job["status"]
+        job.update(status=status, message=reason, remoteMayRun=may_have_submitted)
+        job.pop("input", None)
+        if may_have_submitted and (job.get("receipt") or prior_status == "submitting"):
+            job["lateUntil"] = time.time() + 3600
+        else:
+            job.pop("receipt", None)
+            job.pop("nextPoll", None)
+        charge["result"] = {"assetGeneration": job}
+
     async def state(self, owner: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self.store.state, owner)
+        return await asyncio.to_thread(
+            lambda: self._with_export_specs(owner, self.store.state(owner))
+        )
+
+    def _film_file_spec(self, owner: str, url: str) -> tuple[str, float]:
+        path = self.media_store.path_for_url(owner, url)
+        if path is None:
+            raise AppError("film_missing", "成片文件不可用，请重新合成", 409)
+        ffmpeg = self.remote_template.ffmpeg if self.remote_template else "ffmpeg"
+        return video_file_spec(path, ffmpeg)
+
+    def _with_export_specs(self, owner: str, state: dict[str, Any]) -> dict[str, Any]:
+        for project in state["projects"]:
+            film = project.get("film") or {}
+            for record in project["exports"]:
+                url = record.get("filmUrl") or ""
+                try:
+                    record["res"], record["duration"] = self._film_file_spec(owner, url)
+                except AppError:
+                    record.update(res="规格未核实", duration=None)
+            if film.get("videoUrl"):
+                try:
+                    film["actualRes"], film["actualDuration"] = self._film_file_spec(
+                        owner, film["videoUrl"]
+                    )
+                except AppError:
+                    film.update(actualRes="规格未核实", actualDuration=None)
+        return state
 
     async def daily_report(self, owner: str, *, days: int = 30) -> dict[str, Any]:
         """按日对账报表（管理员）。纯读：不写库、不改价。
@@ -1033,6 +1329,11 @@ class DramaService:
         liblib_byok = byok_scopes["liblib"]
         return {
             "provider": provider.name,
+            "cover_media": self.media_store.cover_media(owner, state["projects"]),
+            "music_generation": {
+                "provider": "ACE-Step 1.5",
+                "configured": self.music.provider is not None,
+            },
             "offline": provider.name == "mock",
             # 用户自填密钥的打码视图与部署前提（视频首帧需要公网 https 地址）。
             "credentials": view,
@@ -1047,7 +1348,11 @@ class DramaService:
             "self_check": self.self_check(provider.name, owner),
             # 演示工具：示例模式默认开（教程要演示「上游超时 -> 待复核」），
             # 真实模式默认关——把正常任务打进人工复核不该出现在日常界面里。
-            "dev_tools": bool(self.dev_tools or provider.name == "mock"),
+            "dev_tools": bool(
+                self.dev_tools
+                or getattr(provider, "media_name", provider.name) == "mock"
+                or owner in self.admins
+            ),
             "owner": owner,
             "points_per_cny": 100,
             "capabilities": list(CAPABILITIES),
@@ -1066,6 +1371,17 @@ class DramaService:
             # 真实模式下如实下发「现在用的是哪条通道」，供管理页显示；mock 没有
             # channels 属性，用 getattr 兜成空 dict，不因为 mock 而报错。
             "channels": getattr(provider, "channels", {}) or {},
+            "comfyui_video_timeout_seconds": getattr(
+                getattr(provider, "media", provider), "video_timeout", None
+            ),
+            "asset_templates": {
+                typ: [{"id": key, "label": label} for key, (label, _) in templates.items()]
+                for typ, templates in ASSET_TEMPLATES.items()
+            },
+            "llm_timeout_seconds": (
+                getattr(getattr(provider, "cfg", None), "llm_timeout", None)
+                or (template.llm_timeout if template is not None else None)
+            ),
             "daily_cap": self.daily_cap,
             "daily_used": await asyncio.to_thread(self.store.daily_spend, owner, day),
             "daily_day": day,
@@ -1095,7 +1411,7 @@ class DramaService:
                     "label": value["label"],
                     "store_kind": value["store_kind"],
                 }
-                for key, value in UPLOAD_LIMITS.items()
+                for key, value in self.upload_limits.items()
             },
             # 素材占用：配额为 0 表示不限。管理页据此显示用量条。
             "media": self.media_store.stats(owner),
@@ -1307,7 +1623,7 @@ class DramaService:
                         hit = await self._idempotent_replay(owner, action_type, rid)
                         if hit is not None:
                             return hit
-                    return await asyncio.to_thread(
+                    response = await asyncio.to_thread(
                         self._action_sync,
                         owner,
                         action_type,
@@ -1317,6 +1633,8 @@ class DramaService:
                         proxy,
                         resume,
                     )
+                await asyncio.to_thread(self._with_export_specs, owner, response["state"])
+                return response
             except _DeferredCall as exc:
                 # 预占凭据 id 由 _charged 补上；定价 0 的动作没有凭据，保持空。
                 deferred = exc
@@ -1355,6 +1673,12 @@ class DramaService:
                 f"不能再用它执行「{action_type}」；请换一个新的 requestId",
                 409,
             )
+        if action_type == ASSET_GENERATION_ACTION:
+            return {
+                "state": await self.state(owner),
+                "result": {"id": hit["id"]},
+                "message": "",
+            }
         if hit.get("state") == "in_flight":
             # 上一趟还在锁外出网，结果没落地。此时既不能回放（没结果），
             # 也不能再执行一次（上游会被调两遍），只能让客户端等。
@@ -1531,6 +1855,11 @@ class DramaService:
         return written
 
     async def reset(self, owner: str) -> dict[str, Any]:
+        provider = self.provider_for(owner)
+        media_name = getattr(provider, "media_name", provider.name)
+        # 本地和模拟环境保留一键体验入口，真实部署的普通远程账号不能清空数据。
+        if media_name != "mock" and owner != "local":
+            self._require_admin(owner, "重置数据")
         lock = await self._lock_for(owner)
         async with lock:
             await asyncio.to_thread(self.store.reset, owner)
@@ -1549,6 +1878,8 @@ class DramaService:
         view_asset_id: str = "",
         look: str = "默认",
         view: str = "",
+        project_id: str | None = None,
+        expected_image_url: str = "",
     ) -> dict[str, Any]:
         """上传 BGM / 参考图。全程本地、不扣积分、不经过生成动作的账本。
 
@@ -1568,6 +1899,8 @@ class DramaService:
                 view_asset_id,
                 look,
                 view,
+                project_id,
+                expected_image_url,
             )
 
     def _upload_sync(
@@ -1581,8 +1914,10 @@ class DramaService:
         view_asset_id: str = "",
         look: str = "默认",
         view: str = "",
+        project_id: str | None = None,
+        expected_image_url: str = "",
     ) -> dict[str, Any]:
-        limit = UPLOAD_LIMITS.get(str(kind or ""))
+        limit = self.upload_limits.get(str(kind or ""))
         if limit is None:
             _fail(
                 "upload_kind",
@@ -1598,7 +1933,7 @@ class DramaService:
             _fail(
                 "upload_too_large",
                 f"{limit['label']} 单个文件不能超过 "
-                f"{int(limit['max_bytes']) // (1024 * 1024)} MB，实际 {len(data)} 字节",
+                f"{limit['max_bytes']} 字节，实际 {len(data)} 字节",
                 409,
             )
         # 审核必须落在**落盘之前**：被拒的上传不写文件、不占配额、不进 uploads。
@@ -1619,11 +1954,16 @@ class DramaService:
                 f"{limit['label']} 最多保留 {limit['max_count']} 个，请先删除旧文件",
                 409,
             )
+        pid = project_id or state.get("activeProjectId")
+        proj = next((p for p in state["projects"] if p["id"] == pid), None)
+        if project_id and proj is None:
+            _fail("project_missing", "上传目标项目不存在", 404)
         slot = None
+        bucket = None
+        item = None
+        label = ""
+        asset_type = str(asset_type or "").strip()
         if view_asset_id or view:
-            proj = next(
-                (p for p in state["projects"] if p["id"] == state.get("activeProjectId")), None
-            )
             if not proj or kind != "reference" or asset_type not in ("characters", "props"):
                 _fail("invalid_field", "请选择当前项目的角色或道具", 400)
             target = next((a for a in proj["assets"][asset_type] if a["id"] == view_asset_id), None)
@@ -1635,7 +1975,20 @@ class DramaService:
                 slot = view_slot(target, view_key({"look": look, "view": view}))
             except ValueError as exc:
                 _fail("invalid_field", str(exc), 400)
+        elif proj is not None and kind == "reference" and asset_type in ASSET_TYPES:
+            label = str(asset_name or "").strip() or clean_name.rsplit(".", 1)[0] or clean_name
+            bucket = proj["assets"].setdefault(asset_type, [])
+            item = next((a for a in bucket if a.get("name") == label), None)
+            if item and self._blocking_work(state, target=f"asset:{item['id']}"):
+                _fail("target_busy", "该资产正在生成，完成后即可上传基础图", 409)
+            current = (item.get("imageUrl") or "") if item else ""
+            if current != expected_image_url:
+                _fail("asset_changed", "请确认当前基础图后再上传，原图已保留", 409)
         try:
+            if kind == "bgm":
+                validate_bgm(
+                    data, self.remote_template.ffmpeg if self.remote_template else "ffmpeg"
+                )
             saved = self.media_store.store(owner, str(limit["store_kind"]), data)
         except AppError as exc:
             if exc.code in ("asset_format", "asset_too_large", "asset_kind", "asset_empty"):
@@ -1648,36 +2001,26 @@ class DramaService:
                 )
             raise
         upload_id = _uid("up")
-        asset_type = str(asset_type or "").strip()
         bound_asset_id = ""
-        pid = state.get("activeProjectId")
         if slot is not None:
             slot["pending"] = saved["url"]
             bound_asset_id = view_asset_id
-        elif kind == "reference" and asset_type in ASSET_TYPES:
-            proj = next((x for x in state["projects"] if x["id"] == pid), None)
-            if proj is not None:
-                label = str(asset_name or "").strip() or clean_name.rsplit(".", 1)[0]
-                bucket = proj["assets"].setdefault(asset_type, [])
-                item = next((a for a in bucket if a.get("name") == label), None)
-                if item is None:
-                    item = {
-                        "id": _uid("a"),
-                        "name": label,
-                        "sub": "上传参考图",
-                        "voice": "—",
-                        "note": "用户上传的参考图（非模型生成）",
-                        "prompt": "",
-                        "seed": 1,
-                        "locked": False,
-                        "imageUrl": "",
-                    }
-                    bucket.append(item)
-                # 写回资产后，`@角色:名字` 解析（_anchor_assets）与首帧（_first_frame）
-                # 会自动选中这张上传图，无需另开一条引用链路。
-                item["imageUrl"] = saved["url"]
-                item["sub"] = "上传参考图"
-                bound_asset_id = str(item["id"])
+        elif bucket is not None:
+            if item is None:
+                item = {
+                    "id": _uid("a"),
+                    "name": label,
+                    "sub": "上传参考图",
+                    "voice": "—",
+                    "note": "用户上传的参考图（非模型生成）",
+                    "prompt": "",
+                    "seed": 1,
+                    "locked": False,
+                    "imageUrl": "",
+                }
+                bucket.append(item)
+            item["imageUrl"] = saved["url"]
+            bound_asset_id = str(item["id"])
         row = {
             "id": upload_id,
             "kind": kind,
@@ -1713,7 +2056,7 @@ class DramaService:
                 "INSERT INTO drama_audit VALUES(?,?,?,?,?)",
                 (_uid("a"), owner, f"upload-{kind}", clean_name, time.time()),
             )
-            return self.store._state_in(db, owner)
+            return {**self.store._state_in(db, owner), "uploaded": row}
 
         return self.store.run(op)
 
@@ -1740,8 +2083,18 @@ class DramaService:
                         asset["sub"] = "草稿"
         state["uploads"] = [x for x in state.get("uploads", []) if x["id"] != upload_id]
         self._refresh_film_stale(state)
+
+        def remove_upload(db: sqlite3.Connection) -> dict[str, Any]:
+            db.execute(
+                "UPDATE drama_music_jobs SET status='dismissed',url='',message=?,updated=? "
+                "WHERE owner=? AND url=? AND status='ready'",
+                ("配乐文件已删除。", time.time(), owner, url),
+            )
+            return self._write_state(db, owner, state)
+
+        result = self.store.run(remove_upload)
         self.media_store.remove(owner, url)
-        return self.store.run(lambda db: self._write_state(db, owner, state))
+        return result
 
     @staticmethod
     def _clear_reference_urls(asset: dict[str, Any], urls: set[str]) -> None:
@@ -1756,6 +2109,43 @@ class DramaService:
     def _write_state(self, db: Any, owner: str, state: dict[str, Any]) -> dict[str, Any]:
         self.store.replace_in(db, owner, state)
         return self.store._state_in(db, owner)
+
+    async def music_action(
+        self,
+        owner: str,
+        pid: str,
+        operation: str,
+        *,
+        job_id: str = "",
+        request_id: str = "",
+        direction: str = "",
+        expected_url: str = "",
+    ) -> dict[str, Any]:
+        def transact(db: sqlite3.Connection) -> dict[str, Any]:
+            state = self.store._state_in(db, owner)
+            project = next((p for p in state["projects"] if p["id"] == pid), None)
+            if project is None:
+                raise AppError("project_missing", "项目不存在", 404)
+            if project["archived"]:
+                raise AppError("project_archived", "请先恢复归档项目", 409)
+            if operation == "queue":
+                jid = self.music.queue(db, owner, project, request_id, direction)
+            else:
+                jid = job_id
+                adopted = self.music.update(
+                    db, owner, project, state["uploads"], jid, operation, expected_url
+                )
+                if adopted:
+                    self._refresh_film_stale(state)
+                    self._assert_conservation(state)
+                    self.store.replace_in(db, owner, state)
+            state = self.store._state_in(db, owner)
+            return {"job": next(r for r in state["musicJobs"] if r["id"] == jid), "state": state}
+
+        lock = await self._lock_for(owner)
+        async with lock:
+            await asyncio.to_thread(self.store.ensure_owner, owner)
+            return await asyncio.to_thread(self.store.run, transact)
 
     async def export_doc(self, owner: str) -> dict[str, Any]:
         return await asyncio.to_thread(self.store.export_doc, owner)
@@ -1858,6 +2248,7 @@ class DramaService:
         ordered += [sid for sid in shots if sid not in set(ordered)]
         audio = proj.get("audio") or {}
         bgm = audio.get("bgm") or {}
+        levels = mix_levels(bgm)
         doc = {
             "shots": [
                 [sid, int(shots[sid].get("dur") or 0), str(shots[sid].get("videoUrl") or "")]
@@ -1876,8 +2267,8 @@ class DramaService:
             "voices": [str(x.get("audio_url") or "") for x in audio.get("voices") or []],
             "bgm": [
                 str(bgm.get("url") or ""),
-                int(bgm.get("voiceLevel", 100) or 100),
-                int(bgm.get("bgmLevel", 25) or 25),
+                levels["voice"],
+                levels["bgm"],
             ],
         }
         raw = json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -1907,6 +2298,109 @@ class DramaService:
         req = dict(item)
         req["project_settings"] = cls._project_settings(proj)
         return req
+
+    def _asset_template_request(
+        self,
+        owner: str,
+        project: dict[str, Any],
+        typ: str,
+        item: dict[str, Any],
+        fields: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any], str, str]:
+        key = str(fields.get("template") or "")
+        from_description = fields.get("basis") == "description"
+        preset = ASSET_TEMPLATES.get(typ, {}).get(key)
+        if from_description and key == "card" and typ == "characters" and item.get("prompt"):
+            preset = ("沿用角色卡构图", "")
+        if preset is None:
+            _fail("invalid_field", "请选择该类素材支持的提示词模板", 400)
+        source = str(fields.get("source") or "")
+        refs = item.get("referenceViews", [])
+        allowed = {item.get("imageUrl") or ""}
+        for ref in refs:
+            allowed.update((ref.get("approved"), ref.get("pending")))
+        if from_description and (source or key == "view"):
+            _fail("invalid_field", "指定角色视角需要先选一张参考图", 400)
+        if not from_description and (
+            not source or source not in allowed or not self.media_store.path_for_url(owner, source)
+        ):
+            _fail("missing_reference", "请选择该资产仍可用的参考图", 409)
+        change = fields.get("change", "")
+        if not isinstance(change, str) or len(change) > 2000:
+            _fail("invalid_field", "本次调整最多可填写 2000 字", 400)
+        if key in ("lighting", "state") and not change.strip():
+            _fail("invalid_field", "请填写本次要切换的时间或状态", 400)
+        req = self._asset_request(item, project)
+        settings = req["project_settings"]
+        subject, subject_source = asset_subject(item, project, typ)
+        meta: dict[str, Any] = {
+            "assetType": typ,
+            "purpose": "template",
+            "template": preset[0],
+            "subjectSource": subject_source,
+        }
+        if key == "card":
+            prompt = subject
+        elif key == "sheet":
+            prompt, settings = character_sheet_prompt(subject, settings)
+            meta["purpose"] = "sheet"
+        elif key == "portrait":
+            prompt = character_portrait_prompt(
+                subject, settings["ratio"], has_reference=not from_description
+            )
+        elif key == "view":
+            try:
+                look, view = view_key(fields)
+                if view not in ("正面", "侧面", "背面"):
+                    raise ValueError("请选择正面、侧面或背面")
+                slot = view_slot(item, (look, view), create=False)
+            except ValueError as exc:
+                _fail("invalid_field", str(exc), 400)
+            prompt = character_view_prompt(subject, look, view)
+            meta["view"] = {"look": look, "view": view}
+            meta["previous"] = slot["approved"]
+        else:
+            if typ == "characters":
+                subject = f"【人物】\n{character_identity(subject)}"
+            anchors = TEXT_ANCHORS if from_description else REFERENCE_ANCHORS
+            framing = preset[1]
+            if from_description and key == "lighting":
+                framing = "单张空景，门窗、通道与主要陈设清楚可见，呈现所选时段的光线和阴影。"
+            if typ != "characters":
+                subject = f"【{'场景' if typ == 'scenes' else '道具'}】\n{subject}"
+            technique = {
+                "characters": "自然透视，面部和服装细节清楚可辨。",
+                "scenes": "保持垂直线和空间透视稳定，近景、中景、远景层次清晰。",
+                "props": "聚焦主体边缘与关键材质，照明清楚交代结构和表面状态。",
+            }[typ]
+            prompt = f"{subject}\n\n【构图】\n{framing}\n\n【技术】\n{technique}\n\n【保证】\n{anchors[typ]}"
+        if change.strip():
+            prompt += f"\n\n【本次调整】\n{change.strip()}"
+        req.update(
+            prompt=prompt,
+            project_settings=settings,
+            first_frame_url=source,
+            first_frame_asset_id=self._media_id(source),
+        )
+        effective = prompt_with_settings(prompt, settings)
+        fingerprint = json.dumps(
+            [project["id"], item["id"], typ, key, source, effective, settings.get("res")],
+            ensure_ascii=False,
+        )
+        return req, meta, effective, hashlib.sha256(fingerprint.encode()).hexdigest()
+
+    async def asset_template_preview(
+        self, owner: str, project_id: str, typ: str, asset_id: str, fields: dict[str, Any]
+    ) -> dict[str, str]:
+        state = await self.state(owner)
+        project = next((p for p in state["projects"] if p["id"] == project_id), None)
+        if project is None:
+            _fail("project_missing", "项目不存在", 404)
+        item = next((a for a in project["assets"].get(typ, []) if a["id"] == asset_id), None)
+        if item is None:
+            _fail("asset_missing", "资产不存在", 404)
+        _, meta, prompt, key = self._asset_template_request(owner, project, typ, item, fields)
+        return {"prompt": prompt, "previewKey": key, "subjectSource": meta["subjectSource"]}
 
     @classmethod
     def _shot_request(
@@ -1968,7 +2462,7 @@ class DramaService:
 
         if name == "image-to-video":
             return f"shot:{at(0)}" if at(0) else ""
-        if name in ("generateAssetCandidates", "asset-candidates"):
+        if name in ("generateAssetCandidates", "asset-candidates", ASSET_GENERATION_ACTION):
             return f"asset:{at(1)}" if at(1) else ""
         return ""
 
@@ -2125,6 +2619,21 @@ class DramaService:
         {"script-doctor", "creative-start", "extract-assets", "resplit-shots-v2"}
     )
 
+    @staticmethod
+    def _opening_context(proj: dict[str, Any]) -> dict[str, Any]:
+        keys = (
+            "name",
+            "genre",
+            "season",
+            "episode",
+            "episodeTitle",
+            "eps",
+            "duration",
+            "style",
+            "ratio",
+        )
+        return {key: proj[key] for key in keys if proj.get(key) not in (None, "", "未命名")}
+
     @classmethod
     def _moderation_texts(cls, name: str, args: list[Any], s: dict[str, Any]) -> list[str]:
         """收集「这次真的要送给上游 / 真的会落库」的文本。
@@ -2157,6 +2666,8 @@ class DramaService:
         if name in cls.SCRIPT_ACTIONS:
             pid = s.get("activeProjectId")
             proj = next((p for p in s.get("projects", []) if p.get("id") == pid), None)
+            if name == "creative-start":
+                add(cls._opening_context(proj or {}))
             layers = ((proj or {}).get("script") or {}).get("layers") or {}
             for key in ("logline", "outline", "body"):
                 add(layers.get(key))
@@ -2472,6 +2983,143 @@ class DramaService:
             projectId=pid,
         )
 
+    def _reserve_charge(self, name: str, c: dict[str, Any], price: int) -> dict[str, Any]:
+        s, proj, owner = c["state"], c["project"], c["owner"]
+        ledger, pid = s["ledger"], proj["id"]
+        cap = _cap_of(price)
+        day = time.strftime("%Y-%m-%d", time.localtime())
+
+        # 先看有没有「上一次同动作结果未知」：有就不许再提交。
+        # 实测路径：模拟超时 -> 504 -> 用户再点一次 -> 上游被调了两次。
+        pending = next(
+            (
+                ch
+                for ch in s.get("charges", [])
+                if ch.get("state") == "pending_review"
+                and ch.get("action") == name
+                and ch.get("projectId") == pid
+            ),
+            None,
+        )
+        if pending is not None:
+            _fail(
+                "pending_review",
+                f"该项目上一次「{name}」上游结果未知（凭据 {pending['id']}，"
+                f"已冻结 {pending['cap']} 积分）。为避免重复扣上游的钱，"
+                "在管理员复核（resolveCharge）之前不允许再次提交同一动作。",
+                409,
+            )
+
+        # 第 7 项：同一次生成的「在飞」窗口。刷新页面会换 requestId，
+        # `_idempotent_replay` 只按同一个 requestId 查，认不出来；前端
+        # `pending[name]` 又是刷新即丢的内存态，于是换号重复提交会真调上游
+        # 两次、各记一次账（真实 socket 实测 980 -> 976）。这里按
+        # (owner 隔离的 state, action, projectId, target) 挡住第二次。
+        # 只在首趟检查：续跑（resume 非空）是同一个请求回来结算，不能拦自己。
+        target = self._target_of(name, c)
+        flying = next(
+            (
+                ch
+                for ch in s.get("charges", [])
+                if ch.get("state") == "in_flight"
+                and ch.get("projectId") == pid
+                and str(ch.get("target") or "") == target
+                and (
+                    ch.get("action") == name
+                    or (
+                        target.startswith("asset:")
+                        and ch.get("action")
+                        in (ASSET_GENERATION_ACTION, "generateAssetCandidates", "asset-candidates")
+                    )
+                )
+            ),
+            None,
+        )
+        if flying is not None:
+            _fail(
+                "action_in_flight",
+                f"「{name}」正在生成中（凭据 {flying['id']}，已预占 {flying['cap']} 积分，"
+                f"目标 {target or '当前项目'}）。换 requestId 或刷新页面都不会绕过："
+                "请等待当前请求返回，不要重复提交。",
+                409,
+            )
+
+        # 本次动作实际提交给哪个 Provider：判「是否真实消费」只用这一个不变式，
+        # `"mock"` 是唯一表示本地模拟的名字（见 providers/base.py）。
+        # 存 Provider.name 原值，不写厂商名/通道名：`_settle_legacy_tasks` 拿它做
+        # 等值比较，记通道名会把同模式下正当在跑的任务误判成「切换模式遗留」退钱。
+        provider = c["provider"]
+        provider_name = getattr(provider, "source_names", {}).get(
+            BYOK_SCOPE_OF.get(name, "liblib" if name == ASSET_GENERATION_ACTION else ""),
+            getattr(provider, "media_name", provider.name),
+        )
+        simulated = provider_name == "mock"
+
+        self._afford(owner, proj, cap, what=name, simulated=simulated)
+        if name == ASSET_GENERATION_ACTION or any(
+            ch["action"] == ASSET_GENERATION_ACTION and ch["state"] == "in_flight"
+            for ch in s["charges"]
+        ):
+            reserved = [ch for ch in s["charges"] if ch["state"] in UNSETTLED_CHARGE_STATES]
+            project_cap = sum(ch["cap"] for ch in reserved if ch["projectId"] == pid)
+            daily_cap = sum(
+                ch["cap"]
+                for ch in reserved
+                if ch["day"] == day and ch.get("sourceProvider") != "mock"
+            )
+            budget = int(proj.get("budget") or 0)
+            if budget and self.store.project_spend(owner, pid) + project_cap + cap > budget:
+                _fail("budget_exceeded", "已有任务占用项目预算，暂不能提交新任务", 409)
+            if (
+                not simulated
+                and self.daily_cap
+                and (self.store.daily_spend(owner, day) + daily_cap + cap > self.daily_cap)
+            ):
+                _fail("daily_cap_exceeded", "已有任务占用今日积分额度，暂不能提交新任务", 409)
+        self._check_credit_limits(s, price, price)
+        self._require_balance(ledger, cap, f"{name}（定价 {price} × 1.2）")
+
+        ledger["balance"] -= cap
+        ledger["frozen"] += cap
+        self._tx(
+            s,
+            "reserve",
+            f"{name} 预占",
+            -cap,
+            f"定价 {price} / 单次上限 {cap}",
+            projectId=pid,
+        )
+        # 出网之前先把凭据落成 in_flight：出网期间进程被杀，下次启动会把它
+        # 扫成 pending_review（钱可能已经花了），而不是无声消失。
+        charge = {
+            "id": _uid("CH"),
+            "projectId": pid,
+            "action": name,
+            "requestId": c.get("request_id") or "",
+            # 目标键跟着凭据一起落库：出网期间刷新页面，前端才能从
+            # state.charges 把这条「生成中」映射回具体镜头/资产。
+            "target": target,
+            "price": price,
+            "cap": cap,
+            "cost": 0,
+            "state": "in_flight",
+            "result": None,
+            "note": f"已预占 {cap}，等待上游返回",
+            "createdAt": time.time(),
+            "day": day,
+            # 身份随凭据落库：日上限按它区分「真钱」与「本地模拟」，
+            # 事后无法补救（同一 owner 当天可能先离线再切真实）。
+            "sourceProvider": provider_name,
+            # 上游任务编号：出网之前拿不到，先留 NULL。结算 / 待复核时由
+            # provider 结果的 payload / usage 补上；mock 没有真实编号就保持 NULL。
+            "upstreamTaskId": None,
+            # 上游成本未知时先留 NULL（不是 0），结算时按上游回报的真值覆盖。
+            "upstreamPoints": None,
+            "upstreamBalance": None,
+        }
+        s.setdefault("charges", []).append(charge)
+        return charge
+
     def _charged(self, name: str, c: dict[str, Any], price: int) -> Any:
         """预占 -> 执行 -> 结算退差。口径与关键帧 t2i 完全一致。
 
@@ -2488,8 +3136,6 @@ class DramaService:
         s, proj = c["state"], c["project"]
         if proj is None:
             _fail("project_missing", "当前项目不存在", 404)
-        ledger = s["ledger"]
-        owner = c["owner"]
         pid = str(proj["id"])
         resume = str(c.get("resume_charge") or "")
 
@@ -2513,110 +3159,8 @@ class DramaService:
             day = str(charge.get("day") or "")
             pid = str(charge.get("projectId") or pid)
         else:
-            cap = _cap_of(price)
-            day = time.strftime("%Y-%m-%d", time.localtime())
-
-            # 先看有没有「上一次同动作结果未知」：有就不许再提交。
-            # 实测路径：模拟超时 -> 504 -> 用户再点一次 -> 上游被调了两次。
-            pending = next(
-                (
-                    ch
-                    for ch in s.get("charges", [])
-                    if ch.get("state") == "pending_review"
-                    and ch.get("action") == name
-                    and ch.get("projectId") == pid
-                ),
-                None,
-            )
-            if pending is not None:
-                _fail(
-                    "pending_review",
-                    f"该项目上一次「{name}」上游结果未知（凭据 {pending['id']}，"
-                    f"已冻结 {pending['cap']} 积分）。为避免重复扣上游的钱，"
-                    "在管理员复核（resolveCharge）之前不允许再次提交同一动作。",
-                    409,
-                )
-
-            # 第 7 项：同一次生成的「在飞」窗口。刷新页面会换 requestId，
-            # `_idempotent_replay` 只按同一个 requestId 查，认不出来；前端
-            # `pending[name]` 又是刷新即丢的内存态，于是换号重复提交会真调上游
-            # 两次、各记一次账（真实 socket 实测 980 -> 976）。这里按
-            # (owner 隔离的 state, action, projectId, target) 挡住第二次。
-            # 只在首趟检查：续跑（resume 非空）是同一个请求回来结算，不能拦自己。
-            target = self._target_of(name, c)
-            flying = next(
-                (
-                    ch
-                    for ch in s.get("charges", [])
-                    if ch.get("state") == "in_flight"
-                    and ch.get("action") == name
-                    and ch.get("projectId") == pid
-                    and str(ch.get("target") or "") == target
-                ),
-                None,
-            )
-            if flying is not None:
-                _fail(
-                    "action_in_flight",
-                    f"「{name}」正在生成中（凭据 {flying['id']}，已预占 {flying['cap']} 积分，"
-                    f"目标 {target or '当前项目'}）。换 requestId 或刷新页面都不会绕过："
-                    "请等待当前请求返回，不要重复提交。",
-                    409,
-                )
-
-            # 本次动作实际提交给哪个 Provider：判「是否真实消费」只用这一个不变式，
-            # `"mock"` 是唯一表示本地模拟的名字（见 providers/base.py）。
-            # 存 Provider.name 原值，不写厂商名/通道名：`_settle_legacy_tasks` 拿它做
-            # 等值比较，记通道名会把同模式下正当在跑的任务误判成「切换模式遗留」退钱。
-            provider = c["provider"]
-            provider_name = getattr(provider, "source_names", {}).get(
-                BYOK_SCOPE_OF.get(name, ""), getattr(provider, "media_name", provider.name)
-            )
-            simulated = provider_name == "mock"
-
-            self._afford(owner, proj, cap, what=name, simulated=simulated)
-            self._check_credit_limits(s, price, price)
-            self._require_balance(ledger, cap, f"{name}（定价 {price} × 1.2）")
-
-            ledger["balance"] -= cap
-            ledger["frozen"] += cap
-            self._tx(
-                s,
-                "reserve",
-                f"{name} 预占",
-                -cap,
-                f"定价 {price} / 单次上限 {cap}",
-                projectId=pid,
-            )
-            # 出网之前先把凭据落成 in_flight：出网期间进程被杀，下次启动会把它
-            # 扫成 pending_review（钱可能已经花了），而不是无声消失。
-            charge = {
-                "id": _uid("CH"),
-                "projectId": pid,
-                "action": name,
-                "requestId": c.get("request_id") or "",
-                # 目标键跟着凭据一起落库：出网期间刷新页面，前端才能从
-                # state.charges 把这条「生成中」映射回具体镜头/资产。
-                "target": target,
-                "price": price,
-                "cap": cap,
-                "cost": 0,
-                "state": "in_flight",
-                "result": None,
-                "note": f"已预占 {cap}，等待上游返回",
-                "createdAt": time.time(),
-                "day": day,
-                # 身份随凭据落库：日上限按它区分「真钱」与「本地模拟」，
-                # 事后无法补救（同一 owner 当天可能先离线再切真实）。
-                "sourceProvider": provider_name,
-                # 上游任务编号：出网之前拿不到，先留 NULL。结算 / 待复核时由
-                # provider 结果的 payload / usage 补上；mock 没有真实编号就保持 NULL。
-                "upstreamTaskId": None,
-                # 上游成本未知时先留 NULL（不是 0），结算时按上游回报的真值覆盖。
-                "upstreamPoints": None,
-                "upstreamBalance": None,
-            }
-            s.setdefault("charges", []).append(charge)
+            charge = self._reserve_charge(name, c, price)
+            cap, day = charge["cap"], charge["day"]
 
         try:
             result = self._dispatch_inner(name, c)
@@ -2683,6 +3227,21 @@ class DramaService:
             self._assert_conservation(s)
             return result
 
+        self._settle_charge(s, charge, result, rejected=rejected)
+        return result
+
+    def _settle_charge(
+        self,
+        s: dict[str, Any],
+        charge: dict[str, Any],
+        result: dict[str, Any] | None,
+        *,
+        rejected: bool = False,
+    ) -> None:
+        ledger = s["ledger"]
+        name, cap, price = charge["action"], charge["cap"], charge["price"]
+        payload = (result or {}).get("payload")
+        points, balance = self._upstream_of(payload)
         # 结算：冻结内核销 price，cap - price 退回余额。
         # （`settle` 与「没有审核态」走同一条路；settle 只在 note / 标记上体现。）
         ledger["frozen"] = max(0, int(ledger["frozen"]) - cap)
@@ -2693,7 +3252,7 @@ class DramaService:
             f"{name} 结算",
             0,
             f"冻结内核销 {price} 积分，余额不变",
-            projectId=str(proj["id"]),
+            projectId=charge["projectId"],
         )
         diff = cap - price
         if diff > 0:
@@ -2704,7 +3263,7 @@ class DramaService:
                 f"{name} 结算退差",
                 diff,
                 f"预占 {cap} - 实际 {price} 退回余额",
-                projectId=str(proj["id"]),
+                projectId=charge["projectId"],
             )
         # 就地改写那条 in_flight 凭据：result 也进快照，幂等命中要回放它，
         # 导出/导入也要带着它才自洽。
@@ -2719,7 +3278,8 @@ class DramaService:
                     if rejected
                     else f"定价 {price} / 预占 {cap}"
                 ),
-                "upstreamTaskId": self._upstream_task_id_of(payload),
+                "upstreamTaskId": self._upstream_task_id_of(payload)
+                or charge.get("upstreamTaskId"),
                 "upstreamPoints": points,
                 "upstreamBalance": balance,
             }
@@ -2729,7 +3289,6 @@ class DramaService:
             # 账单页看起来像一次正常成功。
             charge["auditRejected"] = True
         self._assert_conservation(s)
-        return result
 
     def _refund_audit_reject(
         self,
@@ -2857,7 +3416,13 @@ class DramaService:
         return True
 
     def _release_charge(
-        self, c: dict[str, Any], charge: dict[str, Any], name: str, pid: str
+        self,
+        c: dict[str, Any],
+        charge: dict[str, Any],
+        name: str,
+        pid: str,
+        *,
+        reason: str = "上游明确未执行",
     ) -> None:
         """上游**明确没执行**：预占原路退回，凭据改 released（留痕，不删行）。
 
@@ -2870,11 +3435,11 @@ class DramaService:
         ledger["frozen"] = max(0, int(ledger["frozen"]) - cap)
         ledger["balance"] += cap
         charge["state"], charge["cost"], charge["result"] = "released", 0, None
-        charge["note"] = f"上游明确未执行，预占 {cap} 全额退回"
+        charge["note"] = f"{reason}，预占 {cap} 全额退回"
         self._tx(
             state,
             "release",
-            f"{name} 未执行退回",
+            f"{name} 预占退回" if name == ASSET_GENERATION_ACTION else f"{name} 未执行退回",
             cap,
             f"预占 {cap} 退回余额",
             projectId=pid,
@@ -3116,12 +3681,10 @@ class DramaService:
         同一个 `_first_frame` 取首帧），尺寸同样取项目比例，不另写一套——
         否则「任务批量出视频」与「单镜点生成视频」会拿不同的首帧。
         """
+        size = str((task.get("videoInput") or {}).get("ratio") or (proj or {}).get("ratio") or "")
+        if req.get("_comfy_receipt"):
+            return prov.recover_render(req["_comfy_receipt"], req, size, owner=c["owner"])
         if DramaService._task_kind(task) == "video":
-            size = str(
-                (task.get("videoInput") or {}).get("ratio") or (proj or {}).get("ratio") or ""
-            )
-            if req.get("_video_receipt") and not c.get("resume_charge"):
-                return prov.recover_video(req["_video_receipt"], req, size, owner=c["owner"])
             return prov.image_to_video(req, size, owner=c["owner"], first_frame=first_frame)
         return prov.keyframe(req, owner=c["owner"], first_frame=first_frame)
 
@@ -3166,12 +3729,8 @@ class DramaService:
                 and task["state"] in ("queued", "running")
                 and not task["settled"]
             ):
-                if (
-                    origin == "comfyui"
-                    and task.get("kind") == "video"
-                    and task.get("upstreamTaskId")
-                ):
-                    task.update(state="held", note="请切回原 ComfyUI 服务查询已提交的视频")
+                if origin == "comfyui" and task.get("canRecover"):
+                    task.update(state="held", note="请连接原 ComfyUI 实例查询已提交的任务")
                     continue
                 self._release_task_reserve(
                     s,
@@ -3245,14 +3804,17 @@ class DramaService:
                 **input_record(req),
                 "currentFrame": source.get("currentFrame", shot.get("imageUrl") or ""),
             }
-            if task.get("sourceProvider") == "comfyui" and task.get("idem"):
-                receipt = service.store.video_job(c["owner"], task)
-                if receipt:
-                    req["_video_receipt"] = receipt
-                    return req, None, proj, shot
-                req["_video_checkpoint"] = lambda receipt: service.store.checkpoint_video(
-                    c["owner"], task, receipt
-                )
+        if task.get("sourceProvider") == "comfyui" and task.get("idem"):
+            req["_comfy_checkpoint"] = lambda receipt: service.store.checkpoint_render(
+                c["owner"], task, receipt
+            )
+            req["_comfy_progress"] = lambda progress: service.store.checkpoint_render_progress(
+                c["owner"], task, progress
+            )
+            receipt = service.store.render_receipt(c["owner"], task)
+            if receipt:
+                req["_comfy_receipt"] = receipt
+                return req, None, proj, shot
         first_frame = service._first_frame(c["owner"], proj, asset_id)
         return req, first_frame, proj, shot
 
@@ -3338,7 +3900,7 @@ class DramaService:
         """把一次 Provider 调用的结果（dict 或异常）落到 task / shot / 账本。
 
         关键帧与视频**共用这一条资金路径**：预占留在 frozen，成功按 cost 结算并退差，
-        明确失败整笔退还，结果未知保留冻结并转 held（管理员 releaseHeld 是唯一出口）。
+        明确失败整笔退还，结果未知保留冻结并转 held，可查询原任务或带原因退回。
         只有「写回哪个字段 / 流水文案」按 `kind` 分叉——复制一份平行实现，两份迟早漂移，
         而漂移的地方是钱。
 
@@ -3351,8 +3913,8 @@ class DramaService:
         if isinstance(outcome, BaseException) and not isinstance(outcome, dict):
             code = str(getattr(outcome, "code", type(outcome).__name__))
             receipt = (
-                self.store.video_job(c["owner"], task)
-                if task.get("sourceProvider") == "comfyui" and kind == "video"
+                self.store.render_receipt(c["owner"], task)
+                if task.get("sourceProvider") == "comfyui"
                 else None
             )
             known_job = (receipt or {}).get("job")
@@ -3383,10 +3945,9 @@ class DramaService:
                     f"{label}生成结果未知（{code}）：预占 {task['reserve']} 保留，"
                     "禁止自动重提；请管理员在任务中心「带原因释放」"
                 )
-                if task.get("upstreamTaskId") and task.get("sourceProvider") == "comfyui":
-                    task["note"] = (
-                        f"任务 {task['upstreamTaskId']} 已提交，预占保留。可查询原任务取回视频。"
-                    )
+                if task.get("sourceProvider") == "comfyui":
+                    detail = str(getattr(outcome, "message", outcome))[:220]
+                    task["note"] = detail + "。冻结积分保留，请在任务页查询原任务或带原因退回。"
                 return
             detail = str(getattr(outcome, "message", outcome) or "")[:220]
             self._release_task_reserve(
@@ -3436,7 +3997,11 @@ class DramaService:
             if shot is not None and urls:
                 shot["imageUrl"] = urls[0]
                 self._remember_media(shot, urls[0], "image")
-            task["upstreamTaskId"] = "kf-" + task["id"][-6:]
+            task["upstreamTaskId"] = (
+                payload.get("prompt_id")
+                or payload.get("upstream_task_id")
+                or "kf-" + task["id"][-6:]
+            )
             task["note"] = f"关键帧由 {provider} 产出真图并写回镜头；" + (
                 "示例，非模型生成" if sample else "真实 Provider 文生图"
             )
@@ -3493,6 +4058,7 @@ class DramaService:
         就是用户点一下按钮丢掉正在用的成片。
         """
         urls: set[str] = set()
+        urls.update(job["url"] for job in state.get("musicJobs", []) if job["status"] == "ready")
         for item in state.get("uploads", []):
             urls.add(str((item or {}).get("url") or ""))
         for proj in state.get("projects", []):
@@ -3523,6 +4089,20 @@ class DramaService:
             urls.add(str((proj.get("film") or {}).get("videoUrl") or ""))
             for exp in proj.get("exports") or []:
                 urls.add(str((exp or {}).get("filmUrl") or ""))
+        roles = {
+            (p.get("id"), f"asset:{a['id']}")
+            for p in state.get("projects", [])
+            for bucket in (p.get("assets") or {}).values()
+            for a in bucket
+            if a.get("id")
+        }
+        for charge in state.get("charges", []):
+            if (
+                charge["action"] == ASSET_GENERATION_ACTION
+                and (charge["projectId"], charge["target"]) in roles
+            ):
+                job = charge["result"]["assetGeneration"]
+                urls.update((job.get("url", ""), job.get("previous", "")))
         return frozenset(
             asset_id for asset_id in (self.media_store.asset_id_of_url(u) for u in urls) if asset_id
         )
@@ -3803,7 +4383,12 @@ class DramaService:
             return item
         if name == "creative-start":
             proj = need_project()
-            item = prov.creative_start(str(arg(0, "idea")), str(arg(1, "")), owner=c["owner"])
+            kind, text = str(arg(0, "idea")), str(arg(1, ""))
+            if not text.strip():
+                _fail("empty_script", "请写下一句故事想法或粘贴原文", 400)
+            item = prov.creative_start(
+                kind, text, owner=c["owner"], context=self._opening_context(proj)
+            )
             proj["script"]["layers"] = item["payload"]["layers"]
             if proj["script"]["frozenVersionId"]:
                 proj["script"]["dirtySinceFreeze"] = True
@@ -3913,11 +4498,117 @@ class DramaService:
             item = next((x for x in asset_bucket(arg(0)) if x["id"] == arg(1)), _MISSING)
             if item is None:
                 return None
-            if not item["locked"] and not item["prompt"].strip():
-                _fail("prompt_required", "请先填写提示词再锁定锚点")
+            if not item["locked"] and not item["prompt"].strip() and not item.get("imageUrl"):
+                _fail("prompt_required", "请填写外观要点或采用一张基础图后锁定素材")
             item["locked"] = not item["locked"]
             item["sub"] = "已锁定锚点" if item["locked"] else "草稿"
             return None
+        if name == "queueAssetGeneration":
+            proj = need_project()
+            typ = arg(0)
+            item = next((x for x in asset_bucket(typ) if x["id"] == arg(1)), None)
+            if item is None:
+                _fail("asset_missing", "资产不存在", 404)
+            options = arg(2)
+            req = self._asset_request(item, proj)
+            meta = {"assetType": typ, "purpose": "portrait"}
+            if options is not None:
+                fields = _as_dict(options, "资产出图选项")
+                if fields.get("purpose") == "template":
+                    req, meta, _, key = self._asset_template_request(
+                        c["owner"], proj, typ, item, fields
+                    )
+                    if fields.get("previewKey") != key:
+                        _fail("stale_preview", "画风、资产或模板已更新，请重新预览", 409)
+                elif fields.get("purpose") == "sheet" and typ == "characters":
+                    subject = fields.get("prompt", item["prompt"])
+                    if not isinstance(subject, str) or not subject.strip() or len(subject) > 12000:
+                        _fail("invalid_field", "请填写角色设定，最多 12000 字", 400)
+                    prompt, settings = character_sheet_prompt(subject, req["project_settings"])
+                    reference = item.get("imageUrl") or ""
+                    req.update(
+                        prompt=prompt,
+                        project_settings=settings,
+                        first_frame_url=reference,
+                        first_frame_asset_id=self._media_id(reference),
+                    )
+                    meta["purpose"] = "sheet"
+                else:
+                    _fail("invalid_field", "未知的资产出图类型", 400)
+            self._moderate("generateAssetCandidates", {**c, "args": [req["prompt"]]})
+            asset_price = 0 if s.get("_byok_liblib") else PRICE_T2I
+            charge = self._reserve_charge(name, c, asset_price)
+            req["seed"] = None if media_name == "comfyui" else req.get("seed")
+            charge["result"] = {
+                "assetGeneration": {
+                    "status": "waiting",
+                    "input": req,
+                    "previous": item.get("imageUrl") or "",
+                    "deadline": charge["createdAt"] + self.asset_wait_seconds,
+                    **meta,
+                }
+            }
+            return {"id": charge["id"]}
+
+        if name in ("stopAssetGeneration", "decideAssetGeneration"):
+            proj = need_project()
+            job_charge = next(
+                (
+                    ch
+                    for ch in s["charges"]
+                    if ch["id"] == arg(0)
+                    and ch["projectId"] == proj["id"]
+                    and ch["action"] == ASSET_GENERATION_ACTION
+                ),
+                None,
+            )
+            if job_charge is None:
+                _fail("task_missing", "角色出图任务不存在", 404)
+            job = job_charge["result"]["assetGeneration"]
+            if name == "stopAssetGeneration":
+                if job_charge["state"] == "in_flight":
+                    self._end_asset_wait(s, job_charge, job, "stopped")
+                return {"status": job["status"]}
+            if job.get("purpose") == "sheet":
+                _fail("invalid_field", "角色设定板保存在独立记录中", 409)
+            if job["status"] not in ("ready", "late") or not job.get("url"):
+                _fail("task_not_ready", "图片还未生成完成", 409)
+            item = next(
+                (
+                    x
+                    for x in asset_bucket(job.get("assetType") or "characters")
+                    if f"asset:{x['id']}" == job_charge["target"]
+                ),
+                None,
+            )
+            if item is None:
+                _fail("asset_missing", "角色不存在", 404)
+            if arg(1) not in ("adopt", "keep"):
+                _fail("invalid_outcome", "请选择采用新图或保留当前图片", 400)
+            if arg(1) == "adopt":
+                destination_view: dict[str, Any] | None = None
+                if target_view := job.get("view"):
+                    destination_view = view_slot(item, view_key(target_view))
+                current = (
+                    destination_view["approved"]
+                    if destination_view is not None
+                    else item.get("imageUrl") or ""
+                )
+                if current != job["url"]:
+                    if current != arg(2):
+                        _fail("asset_changed", "当前形象已更新，请重新打开对比后再选择", 409)
+                    if self.media_store.path_for_url(c["owner"], job["url"]) is None:
+                        _fail("asset_missing", "候选图片文件已不存在", 404)
+                    job["previous"] = current
+                    if destination_view is not None:
+                        destination_view["approved"] = job["url"]
+                    else:
+                        item["imageUrl"] = job["url"]
+                        if job.get("seed") is not None:
+                            item["seed"] = job["seed"]
+            job["decision"] = arg(1)
+            return {"status": job["status"], "decision": job["decision"]}
+
         if name in ("generateAssetCandidates", "asset-candidates"):
             proj = need_project()
             item = next((x for x in asset_bucket(arg(0)) if x["id"] == arg(1)), _MISSING)
@@ -3946,8 +4637,12 @@ class DramaService:
                 if not frame and not c.get("resume_charge"):
                     _fail("missing_reference", "请先选择本项资产的基础图或已确认视图", 409)
                 req.update(
-                    prompt=f"{item['prompt']}\n以参考图保持身份和外形。造型或状态：{slot_key[0]}。"
-                    f"只画{slot_key[1]}的单幅参考图，主体清晰，背景简洁。",
+                    prompt=(
+                        character_view_prompt(item["prompt"], *slot_key)
+                        if arg(0) == "characters"
+                        else f"{item['prompt']}\n以参考图保持外形。状态：{slot_key[0]}。"
+                        f"只画{slot_key[1]}的单幅参考图，主体清晰，背景简洁。"
+                    ),
                     anchor_asset_id=item["id"],
                     first_frame_asset_id=self._media_id(source),
                     anchor_media_ids=[self._media_id(source)],
@@ -4069,14 +4764,18 @@ class DramaService:
             if shot is None:
                 _fail("shot_missing", "镜头不存在", 404)
             data = _as_dict(arg(1), "审片记录")
-            kind = data.get("kind")
-            current = shot.get("imageUrl" if kind == "image" else "videoUrl")
+            review_kind = data.get("kind")
+            current = shot.get("imageUrl" if review_kind == "image" else "videoUrl")
             if not current or data.get("version") != current:
                 _fail("stale_review", "画面版本已变，请查看当前素材再提交审片结论", 409)
             try:
-                prior = current_review(shot, kind, current) if isinstance(kind, str) else None
+                prior = (
+                    current_review(shot, review_kind, current)
+                    if isinstance(review_kind, str)
+                    else None
+                )
                 duration = (prior or {}).get("duration", shot["dur"])
-                review = make_review(kind, current, data, duration)
+                review = make_review(review_kind, current, data, duration)
             except ValueError as exc:
                 _fail("invalid_field", str(exc), 400)
             shot["takeReviews"] = [*shot.get("takeReviews", []), review][-100:]
@@ -4536,14 +5235,17 @@ class DramaService:
                 f"{self._kind_label(task)}已提交给 {provider_name} Provider，等待结果（预占保留）"
             )
             req, first_frame, task_proj, task_shot = self._keyframe_request(self, c, s, task)
-            if req.get("_video_receipt") and (
-                not req["_video_receipt"].get("job") or media_name != "comfyui"
+            receipt = req.get("_comfy_receipt")
+            if receipt:
+                task["note"] = "正在查询原任务，冻结积分保留"
+            if receipt and (
+                not (receipt.get("job") or receipt.get("marker")) or media_name != "comfyui"
             ):
                 task.update(state="held", note="原任务编号或服务待复核，已保留预占。")
                 return any(t["state"] in ("queued", "running") for t in s["tasks"])
             if (
                 self._task_kind(task) == "video"
-                and not req.get("_video_receipt")
+                and not receipt
                 and not video_review_ready(prov, req, req.get("first_frame_url", ""))
             ):
                 self._release_task_reserve(s, task, "当前首帧待审，14B 视频任务已取消")
@@ -4563,17 +5265,26 @@ class DramaService:
             # 服务启动 / 切换 Provider 时由 start() 调用；也可显式触发排障。
             return self._settle_legacy_tasks(s, media_name)
         if name == "injectFault":
+            if not (self.dev_tools or media_name == "mock"):
+                self._require_admin(c["owner"], "注入故障")
             task = next((t for t in s["tasks"] if t["id"] == arg(0)), _MISSING)
             if task is None:
                 _fail("task_missing", "任务不存在", 404)
             if task["settled"] or task["state"] in ("succeeded", "released"):
                 _fail("task_settled", "已结算任务不能再注入故障", 409)
+            if task["state"] in ("failed", "cancelled", "in_flight"):
+                _fail("invalid_fault_state", "当前任务状态不能注入故障", 409)
+            if task.get("sourceProvider") == "comfyui" and self.store.render_receipt(
+                c["owner"], task
+            ):
+                _fail("job_already_submitted", "任务已提交，请先查询原任务结果", 409)
             kind = str(arg(1) or "lost")
             if kind == "reject":
                 # 上游明确拒绝：任务未执行，自动退还预占（不是管理员释放 held）。
                 # 这样 failed 状态在本地 mock 下可达，「重试同一 task_id」按钮才有意义。
                 reserve = int(task["reserve"])
                 task["state"], task["percent"] = "failed", 0
+                task["reserve"] = 0
                 task["note"] = "上游明确拒绝：任务未执行，预占自动退还（同一 task_id 可重试）"
                 ledger["frozen"] = max(0, ledger["frozen"] - reserve)
                 ledger["balance"] += reserve
@@ -4603,15 +5314,14 @@ class DramaService:
                 _fail("task_settled", "已结算 / 已释放 / 已取消的任务不能再取消", 409)
             if task["state"] not in ("queued", "running", "draft", "quoted"):
                 _fail("not_cancellable", f"当前状态 {task['state']} 不能取消", 409)
-            if (
-                task.get("sourceProvider") == "comfyui"
-                and task.get("kind") == "video"
-                and self.store.video_job(c["owner"], task)
+            if task.get("sourceProvider") == "comfyui" and self.store.render_receipt(
+                c["owner"], task
             ):
-                _fail("job_already_submitted", "视频已提交，请先查询原任务结果", 409)
+                _fail("job_already_submitted", "任务已提交，请先查询原任务结果", 409)
             reason = str(arg(1) or "").strip() or "用户主动取消"
             reserve = int(task.get("reserve") or 0)
             task["state"], task["percent"] = "cancelled", 0
+            task["reserve"] = 0
             task["note"] = "已取消 / 原因：" + reason
             if reserve > 0:
                 ledger["frozen"] = max(0, ledger["frozen"] - reserve)
@@ -4627,8 +5337,8 @@ class DramaService:
             )
             return None
         if name == "releaseHeld":
-            # **不做管理员闸门**：谁能把任务打成 held（`injectFault` 对所有账号开放、
-            # 上游超时也会自动打），谁就必须能把它解开。原来的闸门并没有提供
+            # **不做管理员闸门**：上游超时也会把任务打成 held，任务归属人需要处理入口。
+            # 原来的闸门并没有提供
             # 「管理员替别人解冻」的能力——动作只操作调用者自己的 state，管理员也
             # 只改自己的数据，于是非管理员账号的冻结额**没有任何出口**，只能重启。
             # 代价是用户自己判断「上游是否执行过」，所以必须带原因，且写进流水，
@@ -4654,23 +5364,24 @@ class DramaService:
                 projectId=task["projectId"],
                 taskId=task["id"],
             )
+            task["reserve"] = 0
             return None
         if name == "retryTask":
             task = next((t for t in s["tasks"] if t["id"] == arg(0)), _MISSING)
             if task is None:
                 _fail("task_missing", "任务不存在", 404)
-            if (
-                task["state"] == "held"
-                and task.get("kind") == "video"
-                and task.get("sourceProvider") == "comfyui"
-            ):
-                receipt = self.store.video_job(c["owner"], task)
-                if not receipt or not receipt.get("job") or media_name != "comfyui":
+            if task["state"] == "held" and task.get("sourceProvider") == "comfyui":
+                receipt = self.store.render_receipt(c["owner"], task)
+                if (
+                    not receipt
+                    or not (receipt.get("job") or receipt.get("marker"))
+                    or media_name != "comfyui"
+                ):
                     _fail("job_unknown", "未能确认原服务任务号，保留预占待复核", 409)
                 task.update(
                     state="running",
                     percent=0,
-                    upstreamTaskId=receipt["job"],
+                    upstreamTaskId=receipt.get("job"),
                     note="已排队查询原任务结果",
                 )
                 return None
@@ -4718,8 +5429,9 @@ class DramaService:
                 projectId=task["projectId"],
                 taskId=task["id"],
             )
-            if task.get("sourceProvider") == "comfyui" and task.get("kind") == "video":
+            if task.get("sourceProvider") == "comfyui" or media_name == "comfyui":
                 task["idem"] = _uid("IK")
+                task["upstreamTaskId"] = None
             task["reserve"] = cap
             task["cost"] = unit_cost
             task["state"], task["percent"] = "queued", 0
@@ -5040,20 +5752,31 @@ class DramaService:
             proj = need_project()
             proj["audio"]["voices"] = [x for x in proj["audio"]["voices"] if x["id"] != arg(0)]
             return None
-        if name == "addSubtitle":
+        if name in ("addSubtitle", "updateSubtitle"):
             proj = need_project()
-            f = _as_dict(arg(0), "addSubtitle 的参数")
-            if not str(f.get("text") or "").strip():
+            audio = proj["audio"]
+            edit = name == "updateSubtitle"
+            f = _as_dict(arg(1 if edit else 0), f"{name} 的参数")
+            text = str(f.get("text") or "").strip()
+            if not text:
                 _fail("invalid_text", "字幕文本不能为空")
-            proj["audio"]["subtitles"].append(
-                {
-                    "id": _uid("st"),
-                    "in": f.get("in") or "00:00",
-                    "out": f.get("out") or "00:03",
-                    "text": str(f["text"]).strip(),
-                    "checked": False,
-                }
-            )
+            start = str(f.get("in", "00:00")).strip()
+            end = str(f.get("out", "00:03")).strip()
+            if not all(re.fullmatch(r"\d+(?::[0-5]?\d){0,2}", t) for t in (start, end)):
+                _fail("invalid_time", "请填写有效的字幕时间")
+            if parse_clock(end) <= parse_clock(start):
+                _fail("invalid_time", "字幕结束时间须晚于开始时间")
+            data = {"in": start, "out": end, "text": text}
+            if edit:
+                sub = next((x for x in audio["subtitles"] if x["id"] == arg(0)), None)
+                if sub is None:
+                    _fail("subtitle_missing", "字幕不存在", 404)
+                if sub["text"] != text:
+                    _clear_subtitle_audio(audio, sub)
+                if any(sub.get(k) != v for k, v in data.items()):
+                    sub.update(data, checked=False)
+            else:
+                audio["subtitles"].append({"id": _uid("st"), **data, "checked": False})
             return None
         if name == "toggleSubtitle":
             proj = need_project()
@@ -5063,6 +5786,9 @@ class DramaService:
             return None
         if name == "deleteSubtitle":
             proj = need_project()
+            for sub in proj["audio"]["subtitles"]:
+                if sub["id"] == arg(0):
+                    _clear_subtitle_audio(proj["audio"], sub)
             proj["audio"]["subtitles"] = [
                 x for x in proj["audio"]["subtitles"] if x["id"] != arg(0)
             ]
@@ -5088,16 +5814,24 @@ class DramaService:
                 url = str(found["url"])
                 name = f.get("name") or found["name"] or name
             # 只认本账号上传入口登记的本地音频：请求体里塞外链一律拒绝。
-            if url and not any(
-                x["kind"] == "bgm" and x["url"] == url for x in s.get("uploads", [])
-            ):
-                _fail("bgm_url", "BGM 必须是本账号通过上传入口登记的本地音频文件", 400)
+            if url and not upload_id:
+                found = next(
+                    (x for x in s.get("uploads", []) if x["kind"] == "bgm" and x["url"] == url),
+                    None,
+                )
+                if found is None:
+                    _fail("bgm_url", "BGM 必须是本账号通过上传入口登记的本地音频文件", 400)
+                upload_id = str(found["id"])
+                name = f.get("name") or found["name"] or name
+
+            def level(key: str, default: int) -> int:
+                value = f.get(key, previous.get(key))
+                return default if value in (None, "") else min(100, _as_int(value, key, 0))
+
             proj["audio"]["bgm"] = {
                 "name": name,
-                "voiceLevel": max(
-                    0, min(100, _as_int(f.get("voiceLevel") or 100, "voiceLevel", 0))
-                ),
-                "bgmLevel": max(0, min(100, _as_int(f.get("bgmLevel") or 25, "bgmLevel", 0))),
+                "voiceLevel": level("voiceLevel", 100),
+                "bgmLevel": level("bgmLevel", 25),
                 "ambient": f.get("ambient") or "无",
                 "url": url or str(previous.get("url") or ""),
                 "uploadId": upload_id or str(previous.get("uploadId") or ""),
@@ -5164,8 +5898,7 @@ class DramaService:
                     "导出记录必须指向真实视频文件，不再产出纯留痕。",
                     409,
                 )
-            # 合成会跳过没有视频轨的镜头。导出记录写的是全部镜头数与总时长，
-            # 成片里却只有其中一部分画面，对不上，必须先补齐（或删掉这些镜头）。
+            # 导出要求所有镜头齐备，即使旧版合成已为其中一部分写出文件。
             missing = [x for x in proj["shots"] if not x.get("videoUrl")]
             if missing:
                 _fail(
@@ -5183,13 +5916,14 @@ class DramaService:
                     409,
                 )
             offline = media_name == "mock"
+            actual_res, actual_duration = self._film_file_spec(c["owner"], str(film_url))
             record = {
                 "id": _uid("ex"),
                 "time": time.strftime("%m-%d %H:%M", time.localtime()),
                 "name": f"{proj['name']} · 第 {proj['episode']} 集",
-                "res": proj["res"],
+                "res": actual_res,
                 "shots": len(proj["shots"]),
-                "duration": sum(int(x["dur"]) for x in proj["shots"]),
+                "duration": actual_duration,
                 "filmUrl": str(film_url),
                 "artifact": "示例成片（本机 FFmpeg 合成，非模型生成）"
                 if offline

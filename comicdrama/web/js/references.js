@@ -60,9 +60,48 @@
     if(item)card({type:"props",id:item.id});
     return false;
   };
-  function preview(url,label){
-    return url?'<figure class="reference-preview"><img src="'+esc(url)+'" alt="'+esc(label)+'"><figcaption>'+esc(label)+'</figcaption></figure>':"";
-  }
+  A.referenceZoomButton = function(url,label,classes){
+    return '<button type="button" class="reference-zoom '+esc(classes||"")+'"'
+      +' data-act="zoom-reference" data-url="'+esc(url)+'" data-label="'+esc(label)+'" aria-label="放大'+esc(label)+'">'
+      +'<img src="'+esc(url)+'" alt="'+esc(label)+'" loading="lazy" decoding="async"></button>';
+  };
+  A.referenceImagePreview = function(url,label){
+    return url?'<figure class="reference-preview">'+A.referenceZoomButton(url,label)+'<figcaption>'+esc(label)
+      +' <span class="hint">点击放大</span></figcaption></figure>':"";
+  };
+  var preview = A.referenceImagePreview;
+  A.ACTIONS["compare-characters"] = function(){
+    var items=A.project().assets.characters.filter(function(a){return a.imageUrl;});
+    if(items.length < 2) return false;
+    function column(label,selected){
+      var options=items.map(function(a){return {value:a.id,label:a.name};});
+      return '<div>'+A.fSelect(label,label,options,selected.id)+'<div class="character-compare-image">'
+        +preview(selected.imageUrl,selected.name)+'</div></div>';
+    }
+    A.openModal({title:"对比角色",submitLabel:null,body:'<div class="take-compare character-compare">'
+      +column("左侧角色",items[0])+column("右侧角色",items[1])+'</div>'});
+    var columns=document.querySelectorAll(".character-compare select");
+    columns.forEach(function(select){ select.addEventListener("change",function(){
+      var next=items.find(function(a){return a.id===select.value;});
+      if(next) select.closest(".field").nextElementSibling.innerHTML=preview(next.imageUrl,next.name);
+    }); });
+    return false;
+  };
+  A.ACTIONS["zoom-reference"] = function(el,d){
+    if(!/^\/api\/v1\/drama\/assets\/[0-9a-f]{16}$/.test(d.url || "")) return false;
+    var viewer = document.createElement("dialog");
+    viewer.className = "reference-viewer";
+    viewer.setAttribute("aria-label", d.label || "参考图");
+    viewer.innerHTML = '<div class="row-actions"><button type="button" class="btn sm">关闭</button>'
+      +'<a class="btn sm" href="'+esc(d.url)+'" target="_blank" rel="noopener">查看原图</a></div>'
+      +'<img src="'+esc(d.url)+'" alt="'+esc(d.label || "参考图")+'">';
+    viewer.querySelector("button").addEventListener("click", function(){ viewer.close(); });
+    viewer.addEventListener("keydown", function(event){ if(event.key === "Escape") event.stopPropagation(); });
+    viewer.addEventListener("close", function(){ viewer.remove(); if(el && el.isConnected) el.focus(); });
+    document.body.appendChild(viewer);
+    viewer.showModal();
+    return false;
+  };
   function slotForm(){var result={};
     ["look","view","source"].forEach(function(k){var node=document.querySelector('#modal [name="'+k+'"]');
       if(node) result[k]=node.value.trim();});
@@ -72,6 +111,13 @@
   function card(d){
     var p=A.project(), asset=currentAsset(d);
     if(!asset) throw new Error("资产不存在");
+    if(d.type === "scenes"){
+      A.openModal({title:asset.name+" · 参考图",submitLabel:null,
+        body:asset.imageUrl ? '<div class="reference-library">'+preview(asset.imageUrl,"基础图")
+          +'<div class="btnbar">'+A.assetTemplateButton(d.type,d.id,asset.imageUrl)+'</div></div>'
+          : '<p>这个场景还没有基础图。可生成场景图，或上传参考图并填入当前场景名称。</p>'});
+      return;
+    }
     var rows=asset.referenceViews||[], tag=attrs(d.type,d.id), sources=[];
     if(asset.imageUrl) sources.push({value:asset.imageUrl,label:"基础图"});
     rows.filter(r=>r.approved).forEach(r=>sources.push({value:r.approved,label:r.look+" · "+r.view}));
@@ -81,13 +127,14 @@
       body:'<div class="reference-library">'+preview(asset.imageUrl,"基础图")+(shots.length?'<details><summary>用于 '+shots.length+' 个镜头</summary><p>'+shots.map(esc).join("<br>")+'</p></details>':"")
         +rows.map(function(r,i){return '<section class="view-pair"><h3>'+esc(r.look+" · "+r.view)+'</h3><div class="take-compare">'
           +preview(r.approved,"已采用")+preview(r.pending,"待审")+'</div>'
-          +(r.pending?'<div class="btnbar">'+["采用","弃用"].map(x=>'<button class="btn sm '+(x==="采用"?"accent":"")+'" data-act="review-reference"'+tag
-            +' data-index="'+i+'" data-url="'+esc(r.pending)+'" data-choice="'+x+'">'+x+'</button>').join("")+'</div>':"")+'</section>';}).join("")
+          +'<div class="btnbar">'+(r.pending?["采用","弃用"].map(x=>'<button class="btn sm '+(x==="采用"?"accent":"")+'" data-act="review-reference"'+tag
+            +' data-index="'+i+'" data-url="'+esc(r.pending)+'" data-choice="'+x+'">'+x+'</button>').join(""):"")
+          +A.assetTemplateButton(d.type,d.id,r.pending||r.approved,r.look,r.view)+'</div></section>';}).join("")
         +'<div class="grid g2">'+A.fInput("造型或道具状态","look",d.look||"默认")
         +A.fInput("要补的视角","view",d.view||"正面")+'</div>'
         +(sources.length?A.fSelect("生成依据","source",sources,sources[0].value):"")
         +'<div class="btnbar">'+(sources.length?'<button class="btn sm" data-act="make-reference"'+tag+'>生成这个视角</button>'
-          +'<button class="btn sm" data-act="make-reference" data-set="three"'+tag+'>补齐正、侧、背三视图</button>':"")
+          +(d.type === "characters" ? '<button class="btn sm" data-act="make-reference" data-set="three"'+tag+'>补齐正、侧、背三视图</button>' : ''):"")
         +(asset.imageUrl?'<button class="btn sm" data-act="label-base-view"'+tag+' data-url="'+esc(asset.imageUrl)+'">将基础图用作此视角</button>':"")
         +'</div><div class="field"><label for="view-upload">上传此视角的参考图</label><input id="view-upload" type="file" accept="image/png,image/jpeg,image/webp"></div>'
         +'<button class="btn sm" data-act="upload-view"'+tag+'>上传待审图</button></div>'});
@@ -112,9 +159,12 @@
   A.ACTIONS["upload-view"]=async function(el,d){
     var f=slotForm(), file=document.getElementById("view-upload").files[0];
     if(!A.remoteMode() || !file || !f.view)throw new Error("请连接本机服务，填写视角并选择图片");
+    var pid=A.project().id;
     el.disabled=true;
-    try{var state=await A.remote.uploadMedia("reference",file,{name:file.name,asset_type:d.type,view_asset_id:d.id,look:f.look,view:f.view});
-      A.applyState(state);A.render();card({...d,...f});
+    try{var state=await A.remote.uploadMedia("reference",file,{name:file.name,asset_type:d.type,view_asset_id:d.id,look:f.look,view:f.view,project_id:pid});
+      A.applyState(state);
+      if(A.project().id===pid){A.locateAssetCard(d.type,d.id);card({...d,...f});}
+      else{A.closeModal();A.render();}
     }finally{el.disabled=false;}
     return false;
   };
@@ -125,8 +175,10 @@
     if(!todo.length)throw new Error("三个视角都已有图片，可直接审核");
     if(!f.source||!todo.every(Boolean))throw new Error("请选择生成依据并填写视角");
     var running=false;
+    var price=A.priceOf("generateAssetCandidates");
+    var quote=price == null ? A.priceText(price) : "预计 "+A.priceText(todo.length*price);
     A.openModal({title:asset.name+" · 生成参考图",submitLabel:"开始生成",
-      body:'<p>'+esc(f.look+" · "+todo.join("、"))+'</p><p>共 '+todo.length+' 张，按张计费，预计 '+esc(todo.length*A.priceOf("generateAssetCandidates"))+' 积分。</p>',
+      body:'<p>'+esc(f.look+" · "+todo.join("、"))+'</p><p>共 '+todo.length+' 张，按张计费。'+esc(quote)+'。</p>',
       onSubmit:async function(){
         if(running)return false;
         running=true;

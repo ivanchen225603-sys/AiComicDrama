@@ -12,6 +12,7 @@ license-files = ["LICENSE"]
 requires-python = ">=3.11,<3.14"
 dependencies = [
   "fastapi==0.135.4", "uvicorn==0.42.0", "pydantic==2.13.5", "pydantic-settings==2.14.2",
+  "websockets==16.0",
 ]
 
 [project.optional-dependencies]

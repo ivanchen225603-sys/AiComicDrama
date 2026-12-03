@@ -175,6 +175,38 @@ class DramaMediaStore:
             return False
         return match.group(1) in self.sample_ids(owner)
 
+    def cover_media(self, owner: str, projects: list[dict[str, Any]]) -> dict[str, str]:
+        """Identify only cover candidates referenced in this account's current projects."""
+        candidates = set()
+        for project in projects:
+            for shot in project.get("shots") or []:
+                candidates.add(shot.get("imageUrl"))
+            assets = project.get("assets") or {}
+            for kind in ("scenes", "characters"):
+                for item in assets.get(kind) or []:
+                    candidates.add(item.get("imageUrl"))
+                    candidates.update(v.get("approved") for v in item.get("referenceViews") or [])
+        if not any(candidates):
+            return {}
+        samples = self.sample_ids(owner)
+        images = {
+            f.stem
+            for f in self._files(owner)
+            if f.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+        }
+        result = {}
+        for url in candidates:
+            asset_id = self.asset_id_of_url(url)
+            if asset_id:
+                result[url] = (
+                    "sample"
+                    if asset_id in samples
+                    else "image"
+                    if asset_id in images
+                    else "missing"
+                )
+        return result
+
     # ---------- 给上游平台的公网地址 ----------
     # Liblib 只能从公网拉参考图 / 首帧，拉取时不带我们的登录凭据，所以不能直接用
     # /api/v1/drama/assets（需要登录）。这里签发一个带有效期的免登录地址，只对

@@ -33,7 +33,7 @@ from .providers import MockDramaProvider
 from .providers.comfyui import ComfyUIProvider
 from .providers.hybrid import HybridDramaProvider
 from .providers.remote import RemoteDramaConfig, RemoteDramaProvider
-from .service import UPLOAD_LIMITS, DramaService
+from .service import DramaService
 from .store import SCHEMA_VERSION
 
 logger = logging.getLogger("comicdrama")
@@ -112,7 +112,11 @@ def _build_service(settings: Settings, admins: frozenset[str]) -> DramaService:
         daily_cap=settings.drama_daily_cap,
         autopump=settings.drama_autopump,
         pump_seconds=settings.drama_pump_seconds,
+        asset_wait_seconds=settings.drama_media_timeout,
         media_quota=settings.drama_media_quota_mb * 1024 * 1024,
+        upload_body_cap=settings.request_bytes
+        if "request_bytes" in settings.model_fields_set
+        else None,
         ai_label=settings.drama_ai_label,
         ai_disclosure=settings.drama_ai_disclosure,
         ai_label_positions=settings.drama_ai_label_positions,
@@ -130,6 +134,18 @@ def _build_service(settings: Settings, admins: frozenset[str]) -> DramaService:
         ),
         dev_tools=settings.drama_dev_tools,
     )
+    if settings.drama_acestep_backend == "comfyui" and settings.drama_comfyui_url:
+        from .providers.comfy_music import ComfyMusicProvider
+
+        drama.music.provider = ComfyMusicProvider(settings.drama_comfyui_url)
+    elif settings.drama_acestep_backend == "rest" and settings.drama_acestep_base_url:
+        import os
+
+        from .providers.acestep import AceStepProvider
+
+        drama.music.provider = AceStepProvider(
+            settings.drama_acestep_base_url, os.environ.get(settings.drama_acestep_key_env, "")
+        )
     if settings.drama_provider == "mock" and settings.drama_mock_fault:
         drama.set_provider(MockDramaProvider(faults=settings.drama_mock_fault))
     # 用户在页面填写自有密钥时使用的公共配置：只含部署方掌握的东西
@@ -170,6 +186,7 @@ def _build_service(settings: Settings, admins: frozenset[str]) -> DramaService:
             llm_base_url=settings.drama_llm_base_url,
             llm_model=settings.drama_llm_model,
             llm_key_env=settings.drama_llm_key_env,
+            use_llm_auth=bool(settings.drama_llm_key_env.strip()),
             require_liblib_media=False,
         )
         remote = RemoteDramaProvider(cfg, drama.media_store)
@@ -271,11 +288,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await drama.close()
 
     app = FastAPI(title="AI Comic Drama Studio", version="0.1.0", lifespan=lifespan)
-    # Preserve explicitly configured global ceilings. Standard reference images use their media limit.
-    reference_bytes = int(UPLOAD_LIMITS["reference"]["max_bytes"])
-    if "request_bytes" in settings.model_fields_set:
-        reference_bytes = min(reference_bytes, settings.request_bytes)
-    app.add_middleware(BodyLimit, max_bytes=settings.request_bytes, reference_bytes=reference_bytes)
+    app.add_middleware(
+        BodyLimit,
+        max_bytes=settings.request_bytes,
+        upload_bytes={kind: rule["max_bytes"] for kind, rule in drama.upload_limits.items()},
+    )
 
     def allowed_hosts() -> set[str]:
         """启动时固定的本机/配置域名 + 运行期可变的对外地址域名。"""
@@ -367,6 +384,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             response.headers["X-Request-ID"] = request.state.request_id
             response.headers["X-Content-Type-Options"] = "nosniff"
             response.headers["Content-Security-Policy"] = CSP
+            if request.url.path in ("/", "/index.html"):
+                response.headers["Cache-Control"] = "no-cache"
             return response
         finally:
             # 访问日志补上耗时：原来只有 method/status，排查「哪一步慢」时

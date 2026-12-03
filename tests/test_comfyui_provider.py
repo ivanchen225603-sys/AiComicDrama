@@ -1,14 +1,105 @@
 import io
 import json
+import sys
+import time
+import urllib.error
+from contextlib import nullcontext
+from threading import Thread
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
+from websockets.sync.server import serve
 
 from comicdrama.app import _build_service
 from comicdrama.config import Settings
 from comicdrama.errors import AppError
+from comicdrama.providers import comfyui
+from comicdrama.providers.comfy_progress import PromptProgress, progress_socket
 from comicdrama.providers.comfyui import ComfyUIProvider
 from comicdrama.sample_media import sample_image_bytes
+from scripts import smoke_comfyui_sample
+
+
+@pytest.mark.parametrize(
+    ("profile", "dotenv_timeout", "env_timeout", "expected"),
+    [
+        (None, None, None, 600),
+        ("wan22_5b", None, None, 600),
+        ("wan22_14b_fp8", None, None, 3600),
+        ("wan22_14b_fp8", 600, None, 600),
+        ("wan22_14b_fp8", 1800, 1500, 1500),
+        ("wan22_5b", None, 120, 120),
+    ],
+)
+async def test_effective_video_timeout_matches_app_and_smoke_cli(
+    tmp_path, monkeypatch, profile, dotenv_timeout, env_timeout, expected
+):
+    lines = ["COMIC_DRAMA_PROVIDER=selfhosted", "COMFYUI_BASE_URL=http://127.0.0.1:9"]
+    key = "COMIC_DRAMA_COMFYUI_VIDEO_TIMEOUT"
+    if profile:
+        lines.append(f"COMFYUI_VIDEO_PROFILE={profile}")
+    if dotenv_timeout is not None:
+        lines.append(f"{key}={dotenv_timeout}")
+    if env_timeout is not None:
+        monkeypatch.setenv(key, str(env_timeout))
+    dotenv = tmp_path / "studio.env"
+    dotenv.write_text("\n".join(lines), encoding="utf-8")
+    settings = Settings(_env_file=dotenv, data_dir=tmp_path / "data")
+    assert settings.drama_comfyui_video_timeout == expected
+    svc = _build_service(settings, frozenset())
+    svc.store.install()
+    try:
+        provider = svc.provider_for("local").media
+        assert provider.video_timeout == expected
+        assert svc.in_flight_seconds >= 2 * expected
+        assert (await svc.config("local"))["comfyui_video_timeout_seconds"] == expected
+        if dotenv_timeout is None and env_timeout is None:
+            direct = ComfyUIProvider(
+                provider.cfg,
+                svc.media_store,
+                provider.base_url,
+                video_profile=provider.video_profile,
+            )
+            assert direct.video_timeout == expected
+    finally:
+        svc.store.close()
+    # Capture the real CLI's constructed adapter before its first request.
+    observed = []
+    monkeypatch.setattr(
+        smoke_comfyui_sample, "smoke", lambda adapter, *_: observed.append(adapter.video_timeout)
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["smoke_comfyui_sample.py", "--stage", "health", "--env-file", str(dotenv)]
+    )
+    assert smoke_comfyui_sample.main() == 0 and observed == [expected]
+
+
+def test_long_14b_sample_keeps_polling_one_job_at_twenty_minutes(service, monkeypatch):
+    default = service.provider_for("local").media
+    provider = ComfyUIProvider(
+        default.cfg, service.media_store, default.base_url, video_profile="wan22_14b_fp8"
+    )
+    now = 0.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=advance)
+    monkeypatch.setattr(comfyui, "time", clock)
+    history = {"known-job": {"status": {"completed": True}}}
+
+    def local_history(path, **kwargs):
+        assert path == "/history/known-job"
+        return json.dumps(history if now >= 1260 else {}).encode()
+
+    monkeypatch.setattr(provider, "_http", local_history)
+    monkeypatch.setattr(
+        provider, "_job_output", lambda record, *args: {"result": "clip"} if record else None
+    )
+    assert provider._wait_for_output("known-job", "9", "i2v", "local") == {"result": "clip"}
+    assert 1260 <= now < 3600
 
 
 @pytest.fixture
@@ -35,6 +126,387 @@ def service(tmp_path):
     svc.store.install()
     yield svc
     svc.store.close()
+
+
+def _role_job(state, task_id):
+    charge = next(c for c in state["charges"] if c["id"] == task_id)
+    return charge, charge["result"]["assetGeneration"]
+
+
+async def _advance_role_jobs(service):
+    for task_id, job in service._plan_asset_steps("local"):
+        await service._run_asset_step("local", task_id, job)
+
+
+def _role_clock(now):
+    return SimpleNamespace(time=lambda: now, localtime=time.localtime, strftime=time.strftime)
+
+
+def test_two_expert_progress_combines_steps_and_ignores_other_jobs():
+    updates = []
+    tracker = PromptProgress(None, "ours", {"9": [0, 15, 40], "16": [15, 25, 40]}, updates.append)
+
+    def event(job, node, value, total):
+        tracker.update(
+            {
+                "type": "progress",
+                "data": {"prompt_id": job, "node": node, "value": value, "max": total},
+            }
+        )
+
+    event("other", "9", 10, 15)
+    event("ours", "9", 15, 15)
+    event("ours", "16", 1, 25)
+    event("ours", "9", 4, 15)
+    event("ours", "16", 25, 25)
+    assert [(row["step"], row["total"]) for row in updates] == [(15, 40), (16, 40), (40, 40)]
+
+
+def test_progress_websocket_uses_the_configured_base_path():
+    requests = []
+    updates = []
+
+    def handler(ws):
+        requests.append(ws.request.path)
+        ws.send(b"binary image")
+        ws.send("not JSON")
+        ws.send(json.dumps({"type": "execution_start", "data": {"prompt_id": "ours"}}))
+        ws.send(
+            json.dumps(
+                {
+                    "type": "progress",
+                    "data": {
+                        "prompt_id": "ours",
+                        "node": "9",
+                        "value": 1,
+                        "max": 4,
+                    },
+                }
+            )
+        )
+
+    with serve(handler, "127.0.0.1", 0) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        host, port = server.socket.getsockname()
+        try:
+            with progress_socket(f"http://{host}:{port}/comfyui", "client-test") as socket:
+                assert socket is not None
+                tracker = PromptProgress(socket, "ours", {"9": [0, 4, 4]}, updates.append)
+                for _ in range(4):
+                    assert tracker.read(1)
+        finally:
+            server.shutdown()
+            worker.join(timeout=2)
+    assert requests == ["/comfyui/ws?clientId=client-test"]
+    assert updates == [{"stage": "running"}, {"stage": "sampling", "step": 1, "total": 4}]
+
+
+@pytest.mark.parametrize("outcome", ["success", "failed", "wrong-job"])
+async def test_keyframe_progress_and_frozen_points_after_disconnect(service, monkeypatch, outcome):
+    owner = "local"
+    provider = service.provider_for(owner).media
+    provider.cfg = SimpleNamespace(media_timeout=2, poll_seconds=0.03)
+    original = {}
+    posts = 0
+    reads = 0
+    steady = False
+    output = sample_image_bytes("recovered", width=64, height=64)
+    reported = []
+
+    def read_events():
+        yield json.dumps(
+            {
+                "type": "progress",
+                "data": {
+                    "prompt_id": "original-frame",
+                    "node": "2",
+                    "value": 4,
+                    "max": 8,
+                },
+            }
+        )
+        reported.append(service.store.state(owner)["tasks"][-1]["remoteProgress"])
+        raise OSError("WebSocket disconnected")
+
+    events = iter(read_events())
+    socket = SimpleNamespace(recv=lambda **__: next(events))
+    monkeypatch.setattr(comfyui, "progress_socket", lambda *args: nullcontext(socket))
+
+    def upstream(path, **kwargs):
+        nonlocal posts, reads
+        if path == "/prompt":
+            posts += 1
+            original.update(json.loads(kwargs["data"]))
+            assert original["client_id"] == original["extra_data"]["comicdrama_attempt"]
+            return b'{"prompt_id":"original-frame"}'
+        if path == "/queue":
+            return b'{"queue_running":[],"queue_pending":[]}'
+        if path == "/history/original-frame":
+            reads += 1
+            if not steady:
+                if reads == 1:
+                    return b"{}"
+                raise AppError(
+                    "drama_generation_held", "local test disconnect", 502, retryable=True
+                )
+            marker = {} if outcome == "wrong-job" else original["extra_data"]
+            return json.dumps(
+                {
+                    "original-frame": {
+                        "prompt": [0, "original-frame", {}, marker],
+                        "status": {"status_str": "error" if outcome == "failed" else "success"},
+                        "outputs": {"9": {"images": [{"filename": "frame.png", "type": "output"}]}},
+                    }
+                }
+            ).encode()
+        assert path.startswith("/view?") and outcome == "success"
+        return output
+
+    monkeypatch.setattr(provider, "_http", upstream)
+    before = await service.state(owner)
+    project = before["projects"][0]
+    shot = project["shots"][0]
+    queued = await service.action(owner, "submitTasks", [[shot["id"]]], project["id"])
+    task = queued["state"]["tasks"][-1]
+    held = (await service.action(owner, "tick", [], project["id"]))["state"]
+    assert reported == [{"stage": "node", "node": "2", "step": 4, "total": 8}]
+    assert held["tasks"][-1]["state"] == "held" and held["tasks"][-1]["canRecover"]
+    assert held["ledger"]["frozen"] == before["ledger"]["frozen"] + task["reserve"]
+    assert reads == 4 and posts == 1
+
+    steady = True
+    provider.base_url = "http://new-tunnel.test"
+    await service.action(owner, "retryTask", [task["id"]], project["id"])
+    checked = (await service.action(owner, "tick", [], project["id"]))["state"]
+    current = checked["tasks"][-1]
+    if outcome == "wrong-job":
+        assert current["state"] == "held"
+        assert checked["ledger"]["frozen"] == held["ledger"]["frozen"]
+        checked = (
+            await service.action(
+                owner, "releaseHeld", [task["id"], "已和远端核实未执行"], project["id"]
+            )
+        )["state"]
+        with pytest.raises(AppError, match="只有 held"):
+            await service.action(owner, "releaseHeld", [task["id"], "再次点击"], project["id"])
+    elif outcome == "failed":
+        assert current["state"] == "failed" and current["reserve"] == 0
+    else:
+        assert current["state"] == "succeeded" and current["settled"]
+        url = checked["projects"][0]["shots"][0]["imageUrl"]
+        assert service.media_store.path_for_url(owner, url).read_bytes() == output
+        with pytest.raises(AppError, match="只有失败或待复核"):
+            await service.action(owner, "retryTask", [task["id"]], project["id"])
+    assert posts == 1 and checked["ledger"]["frozen"] == before["ledger"]["frozen"]
+    charge = task["cost"] if outcome == "success" else 0
+    assert checked["ledger"]["balance"] == before["ledger"]["balance"] - charge
+
+
+@pytest.mark.parametrize("purpose", ["back", "sheet"])
+async def test_character_view_and_sheet_send_new_composition(service, monkeypatch, purpose):
+    owner = "local"
+    initial = await service.state(owner)
+    role = initial["projects"][0]["assets"]["characters"][0]
+    image = sample_image_bytes("reference", width=64, height=64)
+    await service.upload(
+        owner, "reference", "base.png", image, asset_type="characters", asset_name=role["name"]
+    )
+    state = await service.state(owner)
+    current = state["projects"][0]["assets"]["characters"][0]["imageUrl"]
+    prompt = "【人物】\n穿白色缎面婚纱，平视镜头。\n\n【构图】\n正面半身，眼睛看向相机。"
+    await service.action(owner, "updateAsset", ["characters", role["id"], {"prompt": prompt}])
+    await service.action(owner, "saveSettings", [{"style": "3D 国漫"}])
+    paths = []
+
+    def respond(req, timeout):
+        path = urlsplit(req.full_url).path
+        paths.append(path)
+        if path == "/queue":
+            payload = {"queue_running": [], "queue_pending": []}
+        elif path == "/upload/image":
+            assert image in req.data
+            payload = {"name": "base.png", "subfolder": ""}
+        elif path == "/prompt":
+            graph = json.loads(req.data)["prompt"]
+            sent = graph["1"]["inputs"]["text"]
+            assert graph["2"]["inputs"]["image"] == "base.png"
+            assert "白色缎面婚纱" in sent and "画风：3D 国漫" in sent
+            assert "正面半身" not in sent and "平视镜头" not in sent
+            if purpose == "sheet":
+                assert "左侧约三分之二" in sent and "2 列 3 行" in sent and "16:9 横屏" in sent
+            else:
+                assert "相机在人物正后方" in sent and "后脑、后颈、后背" in sent
+            payload = {"prompt_id": "asset-job"}
+        elif path == "/history/asset-job":
+            payload = {
+                "asset-job": {
+                    "outputs": {"9": {"images": [{"filename": "role.png", "type": "output"}]}}
+                }
+            }
+        else:
+            assert path == "/view"
+            return io.BytesIO(sample_image_bytes("result", width=64, height=64))
+        return io.BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setattr(service.provider.media._opener, "open", respond)
+    if purpose == "sheet":
+        enqueued = await service.action(
+            owner, "queueAssetGeneration", ["characters", role["id"], {"purpose": "sheet"}]
+        )
+        task_id = enqueued["result"]["id"]
+        assert not paths
+        await _advance_role_jobs(service)
+        await _advance_role_jobs(service)
+        state = await service.state(owner)
+        charge, job = _role_job(state, task_id)
+        assert charge["state"] == "settled" and job["purpose"] == "sheet" and job["url"]
+        with pytest.raises(AppError, match="独立记录"):
+            await service.action(owner, "decideAssetGeneration", [task_id, "adopt", current])
+    else:
+        response = await service.action(
+            owner,
+            "generateAssetCandidates",
+            ["characters", role["id"], {"look": "默认", "view": "背面", "source": current}],
+        )
+        state = response["state"]
+        view = state["projects"][0]["assets"]["characters"][0]["referenceViews"][0]
+        assert view["view"] == "背面" and view["pending"]
+    assert paths.count("/prompt") == 1
+    assert state["projects"][0]["assets"]["characters"][0]["imageUrl"] == current
+
+
+@pytest.mark.parametrize("end_wait", [None, "timeout", "stop"])
+async def test_background_role_image_lifecycle(service, monkeypatch, end_wait):
+    media = service.provider.media
+    initial = await service.state("local")
+    role = initial["projects"][0]["assets"]["characters"][0]
+    balance = initial["ledger"]["balance"]
+    await service.action("local", "saveSettings", [{"style": "仿真人写实"}])
+    await service.action(
+        "local",
+        "updateAsset",
+        [
+            "characters",
+            role["id"],
+            {"prompt": "【人物】\n深炭灰色衬衫。日系动漫风格，左前方柔光。"},
+        ],
+    )
+    paths = []
+    remote = {"matching": False}
+
+    def respond(req, timeout):
+        path = urlsplit(req.full_url).path
+        paths.append(path)
+        if path == "/prompt":
+            packet = json.loads(req.data)
+            prompt = packet["prompt"]["1"]["inputs"]["text"]
+            assert "深炭灰色衬衫" in prompt and "左前方柔光" in prompt
+            assert "日系动漫" not in prompt
+            assert prompt.count("画风：仿真人写实") == 1
+            assert prompt.startswith("【风格】\n画风：仿真人写实")
+            remote["marker"] = packet["extra_data"]["comicdrama_attempt"]
+            payload = {"prompt_id": "role-job"}
+        elif path == "/queue":
+            payload = {"queue_running": [], "queue_pending": []}
+        elif path == "/history/role-job":
+            marker = remote["marker"] if remote["matching"] else "another-task"
+            payload = {
+                "role-job": {
+                    "prompt": [0, "role-job", {}, {"comicdrama_attempt": marker}],
+                    "outputs": {"9": {"images": [{"filename": "role.png", "type": "output"}]}},
+                }
+            }
+        else:
+            assert path == "/view"
+            return io.BytesIO(sample_image_bytes("candidate", width=64, height=64))
+        return io.BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setattr(media._opener, "open", respond)
+    args = ["characters", role["id"]]
+    response = await service.action("local", "queueAssetGeneration", args, request_id="req-role")
+    task_id = response["result"]["id"]
+    assert not paths and response["state"]["ledger"]["frozen"] == 36
+    replay = await service.action("local", "queueAssetGeneration", args, request_id="req-role")
+    assert replay["result"]["id"] == task_id
+    with pytest.raises(AppError, match="正在生成"):
+        await service.action("local", "queueAssetGeneration", args, request_id="another")
+
+    await _advance_role_jobs(service)
+    service._sweep_in_flight()
+    charge, job = _role_job(await service.state("local"), task_id)
+    assert charge["upstreamTaskId"] == "role-job" and job["status"] == "queued"
+    assert charge["state"] == "in_flight"
+
+    monkeypatch.setattr(media, "base_url", "http://new-tunnel.test")
+    await _advance_role_jobs(service)
+    _, job = _role_job(await service.state("local"), task_id)
+    assert job["status"] == "reconnecting" and "/view" not in paths
+    if end_wait == "stop":
+        for _ in range(2):
+            stopped = await service.action("local", "stopAssetGeneration", [task_id])
+            assert stopped["result"]["status"] == "stopped"
+            assert stopped["state"]["ledger"]["balance"] == balance
+    now = job["deadline"] if end_wait == "timeout" else job["nextPoll"]
+    remote["matching"] = True
+    with monkeypatch.context() as clock:
+        clock.setattr("comicdrama.service.time", _role_clock(now + 1))
+        await _advance_role_jobs(service)
+
+    state = await service.state("local")
+    charge, job = _role_job(state, task_id)
+    assert charge["state"] == ("released" if end_wait else "settled")
+    assert job["status"] == ("late" if end_wait else "ready")
+    expected = balance if end_wait else balance - 30
+    assert state["ledger"]["balance"] == expected and state["ledger"]["frozen"] == 0
+    assert state["projects"][0]["assets"]["characters"][0]["imageUrl"] == role["imageUrl"]
+    assert paths.count("/prompt") == 1
+    assert service._media_id(job["url"]) in service._live_asset_ids(state)
+
+    await service.action("local", "decideAssetGeneration", [task_id, "keep"])
+    with pytest.raises(AppError, match="已更新"):
+        await service.action("local", "decideAssetGeneration", [task_id, "adopt", "stale-url"])
+    adopted = await service.action(
+        "local", "decideAssetGeneration", [task_id, "adopt", role["imageUrl"]]
+    )
+    assert adopted["state"]["projects"][0]["assets"]["characters"][0]["imageUrl"] == job["url"]
+    assert adopted["state"]["ledger"]["balance"] == expected
+
+
+@pytest.mark.parametrize("during_submit", [False, True])
+async def test_role_image_network_failures_never_repost(service, monkeypatch, during_submit):
+    media = service.provider.media
+    initial = await service.state("local")
+    role = initial["projects"][0]["assets"]["characters"][0]
+    paths = []
+
+    def respond(req, timeout):
+        path = urlsplit(req.full_url).path
+        paths.append(path)
+        if during_submit and path == "/queue":
+            return io.BytesIO(b'{"queue_running":[],"queue_pending":[]}')
+        raise urllib.error.URLError("tunnel offline")
+
+    monkeypatch.setattr(media._opener, "open", respond)
+    request = await service.action("local", "queueAssetGeneration", ["characters", role["id"]])
+    task_id = request["result"]["id"]
+    await _advance_role_jobs(service)
+    state = await service.state("local")
+    charge, job = _role_job(state, task_id)
+    if during_submit:
+        assert job["status"] == "reconnecting" and charge["state"] == "in_flight"
+        expiry = job["deadline"] + 1
+        monkeypatch.setattr("comicdrama.service.time", _role_clock(expiry))
+        await _advance_role_jobs(service)
+        state = await service.state("local")
+        charge, job = _role_job(state, task_id)
+        assert job["status"] == "timed_out"
+    else:
+        assert job["status"] == "failed"
+    assert charge["state"] == "released"
+    assert state["ledger"]["balance"] == initial["ledger"]["balance"]
+    assert state["ledger"]["frozen"] == 0
+    assert paths == (["/queue", "/prompt"] if during_submit else ["/queue"])
 
 
 @pytest.mark.parametrize("mode", ["t2i", "i2i", "i2v"])
@@ -163,6 +635,13 @@ async def test_candidate_reconnect_uses_original_prompt_and_reserve(
     known = failure != "lost-post-reply"
     calls = []
     first = True
+    original = {}
+
+    def history():
+        return {
+            "prompt": [1, "original-job", original["prompt"], original["extra_data"]],
+            "outputs": {"9": {"videos": [{"filename": "original.mp4", "type": "output"}]}},
+        }
 
     def http(self, path, **kwargs):
         nonlocal first
@@ -170,29 +649,31 @@ async def test_candidate_reconnect_uses_original_prompt_and_reserve(
         if path == "/upload/image":
             return b'{"name":"keyframe.png"}'
         if path == "/prompt":
+            original.update(json.loads(kwargs["data"]))
             if not known:
                 raise AppError("drama_generation_held", "lost reply", 502)
             return b'{"prompt_id":"original-job"}'
         if path == "/history/original-job":
             if first:
+                running = service.store.state("local")["tasks"][-1]
+                assert running["state"] == "in_flight"
+                assert running["upstreamTaskId"] == "original-job"
+                assert "_video_receipt" not in running
                 first = False
                 if failure == "malformed-history":
                     return b'{"original-job":{"outputs":null}}'
                 raise AppError("drama_generation_held", "lost connection", 502)
-            return json.dumps(
-                {
-                    "original-job": {
-                        "outputs": {
-                            "9": {"videos": [{"filename": "original.mp4", "type": "output"}]}
-                        }
-                    }
-                }
-            ).encode()
+            return json.dumps({"original-job": history()}).encode()
+        if path == "/queue":
+            return b'{"queue_running":[],"queue_pending":[]}'
+        if path == "/history?max_items=100":
+            return json.dumps({"original-job": history()}).encode()
         if path.startswith("/view?"):
             return bytes.fromhex("000000186674797069736f6d")
         raise AssertionError(path)
 
     monkeypatch.setattr(ComfyUIProvider, "_http", http)
+    monkeypatch.setattr(comfyui, "progress_socket", lambda *args: nullcontext(None))
     doc = await service.export_doc("local")
     proj = doc["projects"][0]
     shot = proj["shots"][0]
@@ -230,7 +711,7 @@ async def test_candidate_reconnect_uses_original_prompt_and_reserve(
         _env_file=None,
         data_dir=tmp_path,
         drama_provider="selfhosted",
-        drama_comfyui_url="http://comfy.test",
+        drama_comfyui_url="http://new-tunnel.test",
         drama_autopump=False,
     )
     reopened = _build_service(settings, frozenset())
@@ -238,15 +719,7 @@ async def test_candidate_reconnect_uses_original_prompt_and_reserve(
     try:
         with pytest.raises(AppError):
             await reopened.action("other", "retryTask", [tid], None, None)
-        if not known:
-            with pytest.raises(AppError, match="任务号"):
-                await run(reopened, "retryTask", tid)
-            assert calls.count("/prompt") == 1
-            assert (await reopened.state("local"))["ledger"]["frozen"] == held["state"]["ledger"][
-                "frozen"
-            ]
-            return
-        assert held["state"]["tasks"][-1]["upstreamTaskId"] == "original-job"
+        assert held["state"]["tasks"][-1]["upstreamTaskId"] == ("original-job" if known else None)
         await run(reopened, "retryTask", tid)
         with pytest.raises(AppError, match="已提交"):
             await run(reopened, "cancelTask", tid)
@@ -255,6 +728,7 @@ async def test_candidate_reconnect_uses_original_prompt_and_reserve(
         t = state["tasks"][-1]
         current = state["projects"][0]["shots"][0]
         assert t["settled"] and t["picked"] is None
+        assert t["upstreamTaskId"] == "original-job"
         assert current["videoUrl"] == old and calls.count("/prompt") == 1
         candidate = next(v for v in current["videoTakes"] if v["url"] != old)
         assert candidate["seed"] == options["seed"] and candidate["job"] == "original-job"

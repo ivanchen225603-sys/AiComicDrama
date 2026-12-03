@@ -1,0 +1,52 @@
+/* Production desks keep the working surface and its controls visible together. */
+.sound-desk, .cut-desk, .delivery-desk {
+  display: grid;
+  grid-template-columns: minmax(0, 1.7fr) minmax(280px, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+.sound-desk > *, .cut-desk > *, .delivery-desk > * { min-width: 0; }
+.music-candidates article { border-top: 1px solid var(--line); margin-top: 18px; padding-top: 14px; }
+.music-candidates article .card-head { margin-bottom: 8px; }
+.music-candidates article .aud { width: 100%; max-width: 380px; }
+.music-candidates details { margin: 8px 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.music-candidates summary { cursor: pointer; }
+.delivery-desk { grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr); }
+.continuity-summary, .production-note {
+  margin: 0 0 14px;
+  padding: 11px 15px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel);
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.65;
+}
+.continuity-summary summary { cursor: pointer; font-weight: 550; }
+.continuity-summary ul { padding-left: 20px; line-height: 1.8; }
+.production-note { border-inline-start: 3px solid var(--brand); background: rgba(255,179,68,.06); }
+.editing-tracks .track { min-width: 520px; gap: 0; }
+.editing-tracks .track-body { display: flex; flex: 1; min-width: 0; }
+.editing-tracks .track-body > * { min-width: 0; padding: 0; }
+.editing-tracks .clip { border: 0; border-radius: 5px; box-shadow: inset -1px 0 0 rgba(14,15,17,.85); }
+.editing-tracks .clip > span { display: block; padding-inline: 7px; overflow: hidden; text-overflow: ellipsis; }
+.editing-tracks .track-empty { color: var(--faint); font-size: 12px; }
+.editing-tracks .ruler { min-width: 520px; box-sizing: border-box; }
+.delivery-desk button.chk {
+  width: 100%; text-align: left; border: 0; border-bottom: 1px solid var(--line-2);
+  background: transparent; color: var(--ink);
+}
+.delivery-desk button.chk:hover { background: rgba(255,255,255,.02); }
+.delivery-desk .chk small { display: block; margin-top: 3px; color: var(--muted); }
+.delivery-desk .chk:focus-visible, .editing-tracks .clip:focus-visible {
+  outline: 2px solid var(--brand); outline-offset: 2px;
+}
+.sound-desk audio, .cut-desk audio { height: 34px; border-radius: 8px; }
+@media (max-width: 1090px) {
+  .sound-desk, .cut-desk, .delivery-desk { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 720px) {
+  .production { grid-template-columns: minmax(0, 1fr); }
+  .production .shot-queue { position: static; }
+  .production .queue-list { max-height: 190px; overflow: auto; }
+}

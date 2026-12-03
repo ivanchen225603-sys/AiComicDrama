@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import logging
@@ -14,12 +15,14 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from ..config import COMFYUI_VIDEO_TIMEOUTS
 from ..errors import AppError
 from ..generation_metrics import record_render
 from ..liblib.assets import media_extension
 from ..liblib.contracts import ASSET_LIMITS
 from ..media_store import DramaMediaStore
 from .base import result
+from .comfy_progress import PromptProgress, progress_socket
 from .remote import RemoteDramaConfig, RemoteDramaProvider
 
 log = logging.getLogger(__name__)
@@ -96,7 +99,7 @@ class ComfyUIProvider(RemoteDramaProvider):
         base_url: str,
         *,
         workflows: dict[str, str] | None = None,
-        video_timeout: float = 600,
+        video_timeout: float | None = None,
         video_profile: str = "wan22_5b",
         metrics_dir: Path | None = None,
     ) -> None:
@@ -112,7 +115,7 @@ class ComfyUIProvider(RemoteDramaProvider):
         ):
             raise ValueError("ComfyUI URL 需要 HTTP(S) 主机和可选子路径")
         self.workflows = {mode: str(WORKFLOWS / (mode + ".json")) for mode in ("t2i", "i2i", "i2v")}
-        if video_profile not in {"wan22_5b", "wan22_14b_fp8"}:
+        if video_profile not in COMFYUI_VIDEO_TIMEOUTS:
             raise ValueError(f"未知 ComfyUI 视频档位 {video_profile}")
         self.video_profile = video_profile
         self.metrics_dir = metrics_dir
@@ -121,7 +124,9 @@ class ComfyUIProvider(RemoteDramaProvider):
         )
         self.workflows["i2v"] = str(self.video_template)
         self.workflows.update({k: v for k, v in (workflows or {}).items() if v})
-        self.video_timeout = video_timeout
+        self.video_timeout = (
+            COMFYUI_VIDEO_TIMEOUTS[video_profile] if video_timeout is None else video_timeout
+        )
 
     @property
     def active_video_profile(self) -> str:
@@ -239,7 +244,14 @@ class ComfyUIProvider(RemoteDramaProvider):
         return "/".join(filter(None, (info.get("subfolder"), name)))
 
     def _render(
-        self, mode: str, item: dict[str, Any], owner: str, frame: bytes | None, *, stage: str
+        self,
+        mode: str,
+        item: dict[str, Any],
+        owner: str,
+        frame: bytes | None,
+        *,
+        stage: str,
+        submit_only: bool = False,
     ) -> dict[str, Any]:
         start = time.monotonic()
         graph, output_node = self._workflow(mode)
@@ -285,7 +297,15 @@ class ComfyUIProvider(RemoteDramaProvider):
             for key, value in node["inputs"].items():
                 if isinstance(value, str) and value in values:
                     node["inputs"][key] = values[value]
-        checkpoint = item.get("_video_checkpoint") if mode == "i2v" else None
+        checkpoint = item.get("_comfy_checkpoint")
+        marker = uuid.uuid4().hex if submit_only or checkpoint else ""
+        samplers = {}
+        if mode == "i2v" and bundled and self.video_profile == "wan22_14b_fp8":
+            for name, node in graph.items():
+                if node["class_type"] == "KSamplerAdvanced":
+                    inputs = node["inputs"]
+                    start_at, end_at = inputs["start_at_step"], inputs["end_at_step"]
+                    samplers[name] = [start_at, end_at - start_at, inputs["steps"]]
         receipt = {
             "node": output_node,
             "base": self.base_url,
@@ -293,19 +313,37 @@ class ComfyUIProvider(RemoteDramaProvider):
             "seed": seed,
             "input": item.get("_video_input", {}),
             "started": time.time(),
+            "marker": marker,
+            "mode": mode,
+            "samplers": samplers,
         }
         if checkpoint:
             receipt["input"] = {**item.get("_video_input", {}), "effectivePrompt": prompt}
             checkpoint(receipt)
-        reply = self._http(
-            "/prompt", data=json.dumps({"prompt": graph}).encode(), timeout=self.cfg.media_timeout
-        )
-        job_id = self._response(reply).get("prompt_id")
-        if not isinstance(job_id, str) or not job_id:
-            raise AppError("drama_generation_held", "ComfyUI 未返回任务编号", 502)
+        request: dict[str, Any] = {"prompt": graph}
+        if marker:
+            request["extra_data"] = {"comicdrama_attempt": marker}
         if checkpoint:
-            checkpoint({**receipt, "job": job_id})
-        asset = self._collect_job(job_id, output_node, mode, owner)
+            request["client_id"] = marker
+            with progress_socket(self.base_url, marker) as socket:
+                job_id = self._submit_prompt(request, self.cfg.media_timeout)
+                checkpoint({**receipt, "job": job_id})
+                tracker = PromptProgress(socket, job_id, samplers, item["_comfy_progress"])
+                asset = self._collect_job(job_id, output_node, mode, owner, tracker=tracker)
+        else:
+            job_id = self._submit_prompt(
+                request,
+                min(15, self.cfg.media_timeout) if submit_only else self.cfg.media_timeout,
+            )
+            if submit_only:
+                return {
+                    "job": job_id,
+                    "node": output_node,
+                    "seed": seed,
+                    "source": self.asset_job_source,
+                    "marker": marker,
+                }
+            asset = self._collect_job(job_id, output_node, mode, owner)
         info = {
             "seed": seed,
             "prompt_id": job_id,
@@ -326,6 +364,13 @@ class ComfyUIProvider(RemoteDramaProvider):
             )
         return {**asset, **info}
 
+    def _submit_prompt(self, request: dict[str, Any], timeout: float) -> str:
+        reply = self._http("/prompt", data=json.dumps(request).encode(), timeout=timeout)
+        job_id = self._response(reply).get("prompt_id")
+        if not isinstance(job_id, str) or not job_id:
+            raise AppError("drama_generation_held", "ComfyUI 未返回任务编号", 502)
+        return job_id
+
     @staticmethod
     def _add_reference(graph: dict[str, Any], index: int, filename: str) -> None:
         # Nodes 14..18 are the bundled LoadImage → scale → VAEEncode → ReferenceLatent pair.
@@ -342,9 +387,11 @@ class ComfyUIProvider(RemoteDramaProvider):
             graph[ids[n]]["inputs"]["conditioning"] = guider[key]
             guider[key] = [ids[n], 0]
 
-    def _collect_job(self, job: str, node: str, mode: str, owner: str) -> dict[str, Any]:
+    def _collect_job(
+        self, job: str, node: str, mode: str, owner: str, *, tracker: PromptProgress | None = None
+    ) -> dict[str, Any]:
         try:
-            return self._wait_for_output(job, node, mode, owner)
+            return self._wait_for_output(job, node, mode, owner, tracker=tracker)
         except AppError as exc:
             if exc.code == "drama_generation_failed" or exc.status >= 500:
                 raise
@@ -353,72 +400,126 @@ class ComfyUIProvider(RemoteDramaProvider):
             ) from exc
 
     def _wait_for_output(
-        self, job_id: str, output_node: str, mode: str, owner: str
+        self,
+        job_id: str,
+        output_node: str,
+        mode: str,
+        owner: str,
+        *,
+        tracker: PromptProgress | None = None,
     ) -> dict[str, Any]:
         deadline = time.monotonic() + (
             self.video_timeout if mode == "i2v" else self.cfg.media_timeout
         )
         kind = "video" if mode == "i2v" else "image"
+        failures = 0
         while (remaining := deadline - time.monotonic()) > 0:
             try:
-                raw = self._http(
-                    "/history/" + urllib.parse.quote(job_id, safe=""), timeout=min(30, remaining)
-                )
+                history = self._history(job_id, timeout=min(15, remaining))
             except AppError as exc:
                 if not exc.retryable:
                     raise
-                time.sleep(min(self.cfg.poll_seconds, max(0, deadline - time.monotonic())))
-                continue
-            history = self._response(raw).get(job_id)
-            if history:
-                if history.get("status", {}).get("status_str") == "error":
-                    detail = _node_error(history) or "未返回节点详情"
-                    log.error("ComfyUI prompt %s failed: %s", job_id, detail)
-                    raise AppError(
-                        "drama_generation_failed", f"ComfyUI 任务 {job_id} 执行失败：{detail}", 422
-                    )
-                outputs = history.get("outputs")
-                if not isinstance(outputs, dict):
-                    raise AppError(
-                        "drama_generation_held", f"任务 {job_id} 的结果暂时无法解析", 502
-                    )
-                output = outputs.get(output_node, {})
-                fields = ("videos", "gifs", "images") if kind == "video" else ("images",)
-                for field in fields:
-                    for file in output.get(field, []):
-                        if file.get("type") != "output" or not file.get("filename"):
-                            continue
-                        query = urllib.parse.urlencode(
-                            {k: file[k] for k in ("filename", "subfolder", "type") if k in file}
-                        )
-                        media = self._download_output(query, kind, job_id)
-                        asset = self._persist(owner, kind, media)
-                        events = {}
-                        for event in (history.get("status") or {}).get("messages", []):
-                            if (
-                                isinstance(event, list)
-                                and len(event) == 2
-                                and isinstance(event[1], dict)
-                            ):
-                                ts = event[1].get("timestamp")
-                                if (
-                                    event[0] in ("execution_start", "execution_success")
-                                    and isinstance(ts, (int, float))
-                                    and not isinstance(ts, bool)
-                                ):
-                                    events[event[0]] = ts
-                        if (
-                            "execution_start" in events
-                            and "execution_success" in events
-                            and events["execution_success"] >= events["execution_start"]
-                        ):
-                            asset["execution_seconds"] = round(
-                                (events["execution_success"] - events["execution_start"]) / 1000, 3
-                            )
-                        return asset
-                raise AppError("drama_generation_held", "ComfyUI 输出节点未返回预期的媒体", 502)
-            time.sleep(min(self.cfg.poll_seconds, max(0, deadline - time.monotonic())))
+                failures += 1
+                if tracker:
+                    tracker.report("reconnecting")
+                if tracker and failures >= 3:
+                    raise
+            else:
+                failures = 0
+                if history and tracker:
+                    tracker.report("collecting")
+                if asset := self._job_output(history, job_id, output_node, kind, owner):
+                    return asset
+                if tracker and (tracker.socket is None or not tracker.last):
+                    try:
+                        status, _ = self._queued_job(lambda row: self._row_id(row) == job_id)
+                    except AppError:
+                        pass
+                    else:
+                        if status and tracker.last.get("stage") != "collecting":
+                            tracker.report(status)
+            wake = min(deadline, time.monotonic() + self.cfg.poll_seconds)
+            while (wait := wake - time.monotonic()) > 0:
+                if not tracker or not tracker.read(wait):
+                    time.sleep(wait)
+                    break
         raise AppError("drama_generation_timeout", f"等待 ComfyUI 任务 {job_id} 超时", 504)
+
+    def _history(self, job_id: str, *, timeout: float = 10) -> Any:
+        try:
+            return self._response(
+                self._http("/history/" + urllib.parse.quote(job_id, safe=""), timeout=timeout)
+            ).get(job_id)
+        except AppError as exc:
+            if isinstance(exc.__cause__, urllib.error.HTTPError) and exc.__cause__.code == 404:
+                return None
+            raise
+
+    @staticmethod
+    def _row_id(row: Any) -> str:
+        return row[1] if isinstance(row, list) and len(row) > 1 and isinstance(row[1], str) else ""
+
+    def _queued_job(self, matches: Any) -> tuple[str, str]:
+        queue = self._response(self._http("/queue", timeout=5))
+        for field, stage in (("queue_running", "running"), ("queue_pending", "queued")):
+            for row in queue.get(field, []):
+                if self._row_id(row) and matches(row):
+                    return stage, self._row_id(row)
+        return "", ""
+
+    def _job_output(
+        self, history: Any, job_id: str, output_node: str, kind: str, owner: str
+    ) -> dict[str, Any] | None:
+        if history:
+            status = history.get("status") or {}
+            if status.get("status_str") == "error" or any(
+                isinstance(event, list) and event and event[0] == "execution_interrupted"
+                for event in status.get("messages", [])
+            ):
+                detail = _node_error(history) or "未返回节点详情"
+                log.error("ComfyUI prompt %s failed: %s", job_id, detail)
+                raise AppError(
+                    "drama_generation_failed", f"ComfyUI 任务 {job_id} 执行失败：{detail}", 422
+                )
+            outputs = history.get("outputs")
+            if not isinstance(outputs, dict):
+                raise AppError("drama_generation_held", f"任务 {job_id} 的结果暂时无法解析", 502)
+            output = outputs.get(output_node, {})
+            fields = ("videos", "gifs", "images") if kind == "video" else ("images",)
+            for field in fields:
+                for file in output.get(field, []):
+                    if file.get("type") != "output" or not file.get("filename"):
+                        continue
+                    query = urllib.parse.urlencode(
+                        {k: file[k] for k in ("filename", "subfolder", "type") if k in file}
+                    )
+                    media = self._download_output(query, kind, job_id)
+                    asset = self._persist(owner, kind, media)
+                    events = {}
+                    for event in (history.get("status") or {}).get("messages", []):
+                        if (
+                            isinstance(event, list)
+                            and len(event) == 2
+                            and isinstance(event[1], dict)
+                        ):
+                            ts = event[1].get("timestamp")
+                            if (
+                                event[0] in ("execution_start", "execution_success")
+                                and isinstance(ts, (int, float))
+                                and not isinstance(ts, bool)
+                            ):
+                                events[event[0]] = ts
+                    if (
+                        "execution_start" in events
+                        and "execution_success" in events
+                        and events["execution_success"] >= events["execution_start"]
+                    ):
+                        asset["execution_seconds"] = round(
+                            (events["execution_success"] - events["execution_start"]) / 1000, 3
+                        )
+                    return asset
+            raise AppError("drama_generation_held", "ComfyUI 输出节点未返回预期的媒体", 502)
+        return None
 
     def _download_output(self, query: str, kind: str, job_id: str) -> bytes:
         try:
@@ -446,6 +547,9 @@ class ComfyUIProvider(RemoteDramaProvider):
         image = self._render(
             "i2i" if first_frame else "t2i", shot, owner, first_frame, stage="keyframe"
         )
+        return self._keyframe_result(shot, image)
+
+    def _keyframe_result(self, shot: dict[str, Any], image: dict[str, Any]) -> dict[str, Any]:
         return result(
             self.name,
             "keyframe",
@@ -466,12 +570,71 @@ class ComfyUIProvider(RemoteDramaProvider):
 
     def asset_candidates(self, asset: dict[str, Any], *, owner: str) -> dict[str, Any]:
         image = self._render("t2i", asset, owner, None, stage="anchor")
+        return self._asset_result(asset.get("id"), image)
+
+    @property
+    def asset_job_source(self) -> str:
+        return hashlib.sha256(self.base_url.encode()).hexdigest()
+
+    def submit_asset_job(
+        self, asset: dict[str, Any], *, owner: str, first_frame: bytes | None = None
+    ) -> dict[str, Any]:
+        # Probe before POST so a known offline service can release the reservation immediately.
+        try:
+            self._response(self._http("/queue", timeout=5))
+        except AppError as exc:
+            raise AppError("asset_service_unavailable", "图片生成服务暂时连接不上", 503) from exc
+        return self._render(
+            "i2i" if first_frame else "t2i",
+            asset,
+            owner,
+            first_frame,
+            stage="anchor",
+            submit_only=True,
+        )
+
+    def check_asset_job(self, receipt: dict[str, Any], *, owner: str) -> dict[str, Any]:
+        same_endpoint = receipt["source"] == self.asset_job_source
+        job = receipt["job"]
+
+        def matches(row: Any) -> bool:
+            if not (isinstance(row, list) and len(row) > 1 and row[1] == job):
+                return False
+            if same_endpoint:
+                return True
+            # A new tunnel must actually expose the original submission.
+            marker = receipt.get("marker")
+            return bool(
+                marker
+                and len(row) > 3
+                and isinstance(row[3], dict)
+                and row[3].get("comicdrama_attempt") == marker
+            )
+
+        history = self._response(
+            self._http("/history/" + urllib.parse.quote(job, safe=""), timeout=10)
+        ).get(job)
+        if history and (same_endpoint or matches(history.get("prompt"))):
+            image = self._job_output(history, job, receipt["node"], "image", owner)
+            if image:
+                return {
+                    "result": self._asset_result(
+                        receipt["assetId"], {**image, "seed": receipt["seed"], "prompt_id": job}
+                    )
+                }
+        queue = self._response(self._http("/queue", timeout=5))
+        for key, status in (("queue_running", "running"), ("queue_pending", "queued")):
+            if any(matches(row) for row in queue.get(key, [])):
+                return {"status": status}
+        return {"status": "reconnecting"}
+
+    def _asset_result(self, asset_id: str | None, image: dict[str, Any]) -> dict[str, Any]:
         return result(
             self.name,
             "asset-candidates",
             "ComfyUI 锚点图",
             {
-                "asset_id": asset.get("id"),
+                "asset_id": asset_id,
                 "seed": image["seed"],
                 "prompt_id": image["prompt_id"],
                 "elapsed_seconds": image.get("elapsed_seconds"),
@@ -498,24 +661,77 @@ class ComfyUIProvider(RemoteDramaProvider):
         }
         return self._video_result(video, shot, size)
 
-    def recover_video(
+    def recover_render(
         self, receipt: dict[str, Any], shot: dict[str, Any], size: str, *, owner: str
     ) -> dict[str, Any]:
-        if receipt["base"] != self.base_url or not receipt.get("job"):
-            raise AppError("drama_generation_held", "无法确认原服务或任务编号，保留预占待复核", 502)
-        asset = self._collect_job(receipt["job"], receipt["node"], "i2v", owner)
-        return self._video_result(
-            {
-                **asset,
-                "seed": receipt["seed"],
-                "prompt_id": receipt["job"],
-                "video_profile": receipt["profile"],
-                "elapsed_seconds": None,
-                "videoInput": receipt["input"],
-            },
-            shot,
-            size,
-        )
+        job_id = receipt.get("job")
+        marker = receipt.get("marker")
+        node = receipt["node"]
+        mode = receipt.get("mode") or "i2v"
+        kind = "video" if mode == "i2v" else "image"
+        local = receipt.get("base") == self.base_url
+
+        def matches(row: Any) -> bool:
+            upstream_id = self._row_id(row)
+            if not upstream_id or (job_id and upstream_id != job_id):
+                return False
+            if marker:
+                return (
+                    len(row) > 3
+                    and isinstance(row[3], dict)
+                    and row[3].get("comicdrama_attempt") == marker
+                )
+            if len(row) <= 2 or not isinstance(row[2], dict) or node not in row[2]:
+                return False
+            return bool(job_id) and any(
+                receipt["seed"] in (entry["inputs"].get("seed"), entry["inputs"].get("noise_seed"))
+                for entry in row[2].values()
+                if isinstance(entry, dict) and isinstance(entry.get("inputs"), dict)
+            )
+
+        # A known UUID on its original server is enough for legacy receipts. A
+        # new tunnel must expose the original submission marker or legacy graph.
+        history = self._history(job_id) if job_id else None
+        verified = (not marker and local) or (history and matches(history.get("prompt")))
+        if job_id and history and verified:
+            asset = self._job_output(history, job_id, node, kind, owner)
+        else:
+            status, found = self._queued_job(
+                lambda row: (
+                    (local and not marker and job_id and self._row_id(row) == job_id)
+                    or matches(row)
+                )
+            )
+            if not found and marker and not job_id:
+                recent = self._response(self._http("/history?max_items=100", timeout=10))
+                for candidate, record in recent.items():
+                    if isinstance(record, dict) and matches(record.get("prompt")):
+                        history, found = record, candidate
+                        break
+            if not found:
+                raise AppError(
+                    "drama_generation_held",
+                    "当前 ComfyUI 的队列和历史未找到可确认的原任务，冻结积分继续保留",
+                    502,
+                )
+            job_id = found
+            shot["_comfy_checkpoint"]({**receipt, "job": job_id})
+            if status:
+                with progress_socket(self.base_url, marker or uuid.uuid4().hex) as socket:
+                    tracker = PromptProgress(
+                        socket, job_id, receipt.get("samplers", {}), shot["_comfy_progress"]
+                    )
+                    tracker.report(status)
+                    asset = self._collect_job(job_id, node, mode, owner, tracker=tracker)
+            else:
+                asset = self._job_output(history, job_id, node, kind, owner)
+        if not asset:
+            raise AppError("drama_generation_held", "原任务没有可领取的产物", 502)
+        output = {**asset, "seed": receipt["seed"], "prompt_id": job_id}
+        if mode == "i2v":
+            output.update(video_profile=receipt["profile"], videoInput=receipt["input"])
+            return self._video_result(output, shot, size)
+        return self._keyframe_result(shot, output)
 
     def _video_result(
         self, video: dict[str, Any], shot: dict[str, Any], size: str

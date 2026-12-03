@@ -115,9 +115,11 @@ class MockDramaProvider:
         self._maybe_fault("script-doctor")
         return mock_media.script_doctor(layers)
 
-    def creative_start(self, kind: str, text: str, *, owner: str) -> dict[str, Any]:
+    def creative_start(
+        self, kind: str, text: str, *, owner: str, context: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         self._maybe_fault("creative-start")
-        return mock_media.creative_start(kind, text)
+        return mock_media.creative_start(kind, text, context=context)
 
     def extract_assets(self, layers: dict[str, Any], *, owner: str) -> dict[str, Any]:
         self._maybe_fault("extract-assets")

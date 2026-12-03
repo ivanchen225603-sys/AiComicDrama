@@ -44,8 +44,10 @@ class HybridDramaProvider:
     def script_doctor(self, layers: dict[str, Any], *, owner: str) -> dict[str, Any]:
         return self._text().script_doctor(layers, owner=owner)
 
-    def creative_start(self, kind: str, text: str, *, owner: str) -> dict[str, Any]:
-        return self._text().creative_start(kind, text, owner=owner)
+    def creative_start(
+        self, kind: str, text: str, *, owner: str, context: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        return self._text().creative_start(kind, text, owner=owner, context=context)
 
     def extract_assets(self, layers: dict[str, Any], *, owner: str) -> dict[str, Any]:
         return self._text().extract_assets(layers, owner=owner)

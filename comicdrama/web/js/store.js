@@ -122,7 +122,7 @@
           {id:"x5", seed:true, time:"11-09 10:31", kind:"release", label:"生成失败释放预占", amount:60,   note:"上游明确拒绝，未执行"}
         ]
       },
-      ui:{page:"generate", step:5, assetTab:"characters", selectedShot:null, taskFilter:"all", navClosed:false}
+      ui:{page:"overview", step:1, assetTab:"characters", selectedShot:null, taskFilter:"all", navClosed:false}
     };
   };
 
@@ -407,7 +407,7 @@
     var p = A.project();
     var item = A.assetByType(p, type).filter(function(a){return a.id===id;})[0];
     if(!item) return;
-    if(!item.locked && !item.prompt.trim()) throw new Error("请先填写形象描述");
+    if(!item.locked && !item.prompt.trim() && !item.imageUrl) throw new Error("请填写外观要点或采用一张基础图后锁定素材");
     item.locked = !item.locked;
     item.sub = item.locked ? "已锁定锚点" : "草稿";
     A.save();
@@ -956,8 +956,26 @@
     p.audio.subtitles.forEach(function(s){ if(s.id===id) s.checked = !s.checked; });
     A.save();
   };
+  function clearSubtitleAudio(audio,sub){
+    if(!sub.audio_url) return;
+    audio.voices.forEach(function(v){if(v.audio_url === sub.audio_url) delete v.audio_url;});
+    delete sub.audio_url; delete sub.voiceId; delete sub.audioCharacter;
+  }
+  localActs.updateSubtitle = function(id,f){
+    var audio = A.project().audio;
+    var sub = audio.subtitles.find(function(x){return x.id === id;});
+    if(!sub) throw new Error("字幕不存在");
+    var text = String(f.text || "").trim();
+    if(!text) throw new Error("字幕文本不能为空");
+    if(text !== sub.text) clearSubtitleAudio(audio,sub);
+    if(text !== sub.text || f.in !== sub.in || f.out !== sub.out) sub.checked = false;
+    sub.text = text; sub.in = f.in; sub.out = f.out;
+    A.save();
+  };
   localActs.deleteSubtitle = function(id){
     var p = A.project();
+    var sub = p.audio.subtitles.find(function(x){return x.id === id;});
+    if(sub) clearSubtitleAudio(p.audio,sub);
     p.audio.subtitles = p.audio.subtitles.filter(function(s){return s.id!==id;});
     A.save();
   };
@@ -966,8 +984,12 @@
     var prev = p.audio.bgm || {};
     /* url / uploadId 是「已选中的 BGM 文件」，不在混音表单里。
        旧实现每次保存都把它们抹掉，点一次「保存混音」就丢了刚设好的 BGM。 */
-    p.audio.bgm = {name:f.name||"未设置", voiceLevel:Math.max(0,Math.min(100,Number(f.voiceLevel)||100)),
-                   bgmLevel:Math.max(0,Math.min(100,Number(f.bgmLevel)||25)), ambient:f.ambient||"无",
+    function level(value, fallback){
+      return value == null || value === "" || !Number.isFinite(Number(value))
+        ? fallback : Math.max(0,Math.min(100,Number(value)));
+    }
+    p.audio.bgm = {name:f.name||"未设置", voiceLevel:level(f.voiceLevel,100),
+                   bgmLevel:level(f.bgmLevel,25), ambient:f.ambient||"无",
                    url:f.url||prev.url||"", uploadId:f.uploadId||prev.uploadId||""};
     A.save();
   };
@@ -1058,6 +1080,7 @@
        （余额、任务进度、镜头产物都变了）。应用别人的广播时这个调用会被
        A._tabApplying 拦掉，不会形成来回推送。 */
     if(A.broadcastChange) A.broadcastChange();
+    if(A.watchAssetGenerations) A.watchAssetGenerations();
   };
   A.localTick = function(){ return localActs.tick(); };
 
@@ -1070,11 +1093,25 @@
       payload:payload || {}, provider:"mock", createdAt:A.now()});
     A.save();
   }
+  function sceneHeadings(text){
+    var count = 0;
+    var body = text.replace(/^[ \t]*(?:【场景\s*(\d+)\s*·[^】\r\n]+】|【?场景[ \t]*(\d*)[ \t]*[:：·][ \t]*([^】\r\n]+)】?)/gm,
+      function(original, existing, number, place){
+        count = Number(existing || number || count + 1);
+        return existing ? original : "【场景 " + count + " · " + place.trim() + "】";
+      });
+    if(count) return body;
+    var place = text.match(/(?:回到|走进|来到|站在|坐在|在)([\u3400-\u9fff]{0,10}?(?:礼堂|教室|操场|剧院|车站|站台|码头|商场|餐厅|办公室|病房|街口|广场))/);
+    return "【场景 1 · " + (place ? place[1] : "开场") + "】\n" + body;
+  }
   var MOCK_LOCAL = {
     "script-doctor": function(){
       var body = A.project().script.layers.body || "";
       var scenes = (body.match(/【场景/g) || []).length;
-      var lines = (body.match(/：/g) || []).length;
+      var lines = body.split(/\r?\n/).filter(function(line){
+        var speaker = line.trim().match(/^([^\s：（）【】]{1,12})(?:（[^）\n]*）)?[：:]\s*\S/);
+        return speaker && !/^(?:场景|声音|音效|配乐|字幕|画面|出镜角色|旁白|画外音)$|^镜头/.test(speaker[1]);
+      }).length;
       var findings = ["识别场景 " + scenes + " 个", "可识别对白 " + lines + " 条",
         "离线降级为简化规则；同源模式下由服务端执行完整检查"];
       pushMedia("script-doctor", "剧本结构检查（本地规则）", {findings:findings});
@@ -1082,32 +1119,64 @@
     },
     "creative-start": function(kind, text){
       var p = A.project();
-      var seed = (text || "").trim() || "一封迟到的信，在雨夜被重新送回";
-      p.script.layers.logline = seed + "。主人公必须在一个夜晚做出决定。";
-      p.script.layers.outline = "开场：线索出现；推进：人物回到旧地；对峙：两人对话；收束：留一盏灯。";
-      p.script.layers.body = "【场景 1 · 旧地 · 夜 · 雨】\n（旁白）" + seed
-        + "。\n【场景 2 · 门廊 · 夜 · 雨】\n甲：你还是来了。\n乙：我收到信了。";
+      var seed = String(text || "").trim();
+      if(!seed) throw new Error("请输入创意或原文");
+      var events = seed.split(/(?<=[。！？])|\r?\n/).map(function(s){return s.trim();})
+        .filter(function(s){return s && !/^(?:【场景|场景\s*\d*\s*[:：])/.test(s);});
+      var episode = p.episode ? "第 " + p.episode + " 集" : "";
+      if(episode && p.eps) episode += " / 共 " + p.eps + " 集";
+      if(p.duration) episode += "（" + p.duration + " 秒）";
+      episode = [p.genre,episode,p.episodeTitle === "未命名" ? "" : p.episodeTitle].filter(Boolean).join(" · ");
+      p.script.layers.logline = events[0] || seed;
+      p.script.layers.outline = [episode, Array.from(new Set(events)).join("\n") || seed].filter(Boolean).join("\n");
+      p.script.layers.body = sceneHeadings(kind === "script" ? text : seed);
+      if(kind === "idea") p.script.layers.body += "\n（取景）先交代人物所在的空间，再切近景呈现关键动作。";
       if(p.script.frozenVersionId) p.script.dirtySinceFreeze = true;
       pushMedia("creative-start", "创作起点骨架（本地模板）", {kind:kind || "idea"});
       A.save();
       return {};
     },
     "extract-assets": function(){
-      var p = A.project(), body = p.script.layers.body || "", added = 0;
-      var roles = [];
-      body.split("\n").forEach(function(line){
-        var m = line.match(/^([^\s：（）【】]{2,6})：/);
-        if(m && roles.indexOf(m[1]) < 0) roles.push(m[1]);
-      });
-      roles.forEach(function(name, i){
-        if(!p.assets.characters.some(function(x){return x.name === name;})){
-          p.assets.characters.push({id:A.uid("a"), name:name, sub:"剧本抽取 · 草稿",
-            voice:"—", note:"本地正则抽取，需人工确认", prompt:"",
-            seed:i * 3 + 5, locked:false});
-          added++;
+      var p = A.project(), layers = p.script.layers, body = layers.body || "", added = 0;
+      var roles = new Set();
+      var nonSpeakers = new Set(["场景","声音","音效","配乐","字幕","画面","出镜角色"]);
+      body.split(/\r?\n/).forEach(function(line){
+        line = line.trim();
+        var cast = line.match(/^[（(]?出镜角色\s*[:：]\s*(.+?)[）)]?$/);
+        if(cast){
+          cast[1].split(/[、，,]/).forEach(function(item){
+            var name = item.trim();
+            if(name && name.length <= 32) roles.add(name);
+          });
+          return;
         }
+        var speaker = line.match(/^([^\s：（）【】]{2,6})：/);
+        if(speaker && !nonSpeakers.has(speaker[1])) roles.add(speaker[1]);
       });
-      pushMedia("extract-assets", "剧本实体抽取（本地正则）", {added:added});
+      ["body","outline","logline"].forEach(function(field){
+        (layers[field] || "").split(/\r?\n/).forEach(function(line){
+          line = line.trim();
+          if(/^(【场景|[（(])/.test(line)) return;
+          if(field === "body" && /^(声音|音效|配乐|字幕|出镜角色)\s*[:：]/.test(line)) return;
+          var labels = line.match(/男生|女生|新娘|新郎|男主角|女主角|母亲|父亲|奶奶|爷爷|老师|医生|护士|店员|保安|司机/g) || [];
+          labels.forEach(function(name){ roles.add(name); });
+        });
+      });
+      var scenes = Array.from(body.matchAll(/【场景\s*\d+\s*·\s*([^·】]+)/g), function(match){
+        return match[1].trim();
+      });
+      var props = ["信","信封","伞","灯","钥匙","照片"].filter(function(name){ return body.includes(name); });
+      var candidates = {characters:roles, scenes:scenes, props:props};
+      Object.keys(candidates).forEach(function(type){
+        candidates[type].forEach(function(name){
+          if(p.assets[type].some(function(asset){ return asset.name === name; })) return;
+          p.assets[type].push({id:A.uid("a"), name:name, sub:"剧本抽取 · 草稿",
+            voice:"—", note:"本地规则抽取，需人工确认", prompt:"",
+            seed:added * 3 + 5, locked:false});
+          added++;
+        });
+      });
+      pushMedia("extract-assets", "剧本实体抽取（本地规则）", {added:added});
       A.save();
       return {added:added};
     },
@@ -1285,11 +1354,12 @@
         }
 
         // 普通动作：乐观本地执行（同步返回），随后串行同步到服务端。
+        var pid = A.DB.activeProjectId;
         var result = typeof target[name] === "function"
           ? target[name].apply(target, args) : undefined;
         enqueue(name, function(){
           pending[name] = true;
-          return A.remote.action(name, args, A.DB.activeProjectId, {timeout: A.timeoutFor(name)})
+          return A.remote.action(name, args, pid, {timeout: A.timeoutFor(name)})
             .then(function(res){
               if(res && res.state) A.applyState(res.state);
               A.render();

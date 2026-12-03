@@ -93,6 +93,16 @@
     request: request,
     config: function(){ return request("/api/v1/drama/config"); },
     state: function(){ return request("/api/v1/drama/state"); },
+    characterPromptPreview: function(projectId, prompt, purpose, assetName){
+      return request("/api/v1/drama/character-prompt-preview", {
+        method:"POST", body:{project_id:projectId, prompt:prompt, purpose:purpose || "portrait", asset_name:assetName || ""}
+      });
+    },
+    assetPromptPreview: function(projectId, type, id, options){
+      return request("/api/v1/drama/asset-prompt-preview", {
+        method:"POST", body:{project_id:projectId, asset_type:type, asset_id:id, options:options}
+      });
+    },
     animatic: function(pid){ return request("/api/v1/drama/projects/"+encodeURIComponent(pid)+"/animatic",{method:"POST",timeout:180000}); },
     /* opts.timeout 按动作分级；opts.requestId 是幂等键：
        服务端对同一 (owner, request_id) 只执行并扣费一次，重复提交回放上次结果。 */
@@ -139,6 +149,8 @@
         + "&name=" + encodeURIComponent(meta.name || "")
         + "&asset_type=" + encodeURIComponent(meta.asset_type || "")
         + "&asset_name=" + encodeURIComponent(meta.asset_name || "");
+      if(meta.project_id) q += "&project_id=" + encodeURIComponent(meta.project_id);
+      if(meta.expected_image_url) q += "&expected_image_url=" + encodeURIComponent(meta.expected_image_url);
       if(meta.view_asset_id) q += "&view_asset_id="+encodeURIComponent(meta.view_asset_id)+"&look="+encodeURIComponent(meta.look)+"&view="+encodeURIComponent(meta.view);
       return request("/api/v1/drama/uploads" + q,
         {method:"POST", raw:raw, timeout:120000});
@@ -154,7 +166,7 @@
      这里缓存最近一次探测结果，只用来决定页面渲染成登录表单还是账户信息。
      注意 401 是正常分支（还没登录），不是错误，不能弹提示。 */
   A.account = {loaded:false, loading:false, me:null,
-               orders:null, ordersLoaded:false, ordersLoading:false,
+               orders:null, ordersLoaded:false, ordersLoading:false, ordersError:false,
                draft:null, draftRequestId:"", creating:false};
 
   A.accountApi = {
@@ -227,14 +239,19 @@
     if(!A.remoteMode() || !acc.me) return null;
     if(acc.ordersLoading) return null;
     if(acc.ordersLoaded && !refresh) return null;
+    var session = acc.me;
     acc.ordersLoading = true;
+    acc.ordersError = false;
     return A.paymentApi.orders().then(function(r){
+      if(acc.me !== session) return null;
       acc.orders = (r && r.orders) || [];
       return acc.orders;
     }).catch(function(){
+      if(acc.me !== session) return null;
+      acc.ordersError = true;
       return acc.orders;
     }).then(function(list){
-      acc.ordersLoading = false; acc.ordersLoaded = true;
+      if(acc.me === session){ acc.ordersLoading = false; acc.ordersLoaded = true; }
       return list;
     });
   };

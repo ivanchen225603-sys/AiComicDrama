@@ -48,7 +48,7 @@ needs_probe = pytest.mark.skipif(FFPROBE is None, reason="需要 ffprobe 核验�
 
 # 有效容器头（media_store 按魔数判定格式，不信文件名后缀）。
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
-WAV = b"RIFF" + (36).to_bytes(4, "little") + b"WAVEfmt " + b"\x00" * 28
+WAV = sample_audio_bytes("upload", seconds=0.2)
 
 
 @pytest.fixture
@@ -207,6 +207,41 @@ async def test_uploaded_reference_is_used_as_first_frame(service: DramaService):
 
 
 @needs_ffmpeg
+async def test_subtitle_edit_preserves_timed_voice_and_clears_changed_words(service: DramaService):
+    project = project_of(await service.state("local"))
+    pid = project["id"]
+    await act(
+        service, "addSubtitle", {"in": "00:01", "out": "00:03", "text": "旧台词"}, project_id=pid
+    )
+    audio = project_of(await service.state("local"))["audio"]
+    sid = audio["subtitles"][-1]["id"]
+    voice = audio["voices"][0]["id"]
+    await act(service, "tts-preview", voice, sid, project_id=pid)
+    await act(service, "toggleSubtitle", sid, project_id=pid)
+    edit = {"in": "00:02", "out": "00:05", "text": "旧台词"}
+    await act(service, "updateSubtitle", sid, edit, project_id=pid)
+    sub = project_of(await service.state("local"))["audio"]["subtitles"][-1]
+    assert sub["audio_url"] and not sub["checked"]
+    with pytest.raises(AppError, match="晚于"):
+        await act(service, "updateSubtitle", sid, {**edit, "out": "00:01"}, project_id=pid)
+    await act(service, "updateSubtitle", sid, {**edit, "text": "新台词"}, project_id=pid)
+    audio = project_of(await service.state("local"))["audio"]
+    assert not audio["subtitles"][-1].get("audio_url")
+    assert not audio["voices"][0].get("audio_url")
+
+
+async def test_zero_mix_levels_persist_and_change_film_signature(service: DramaService):
+    from comicdrama.compose import build_plan
+
+    project = project_of(await service.state("local"))
+    before = service._film_signature(project)
+    await act(service, "saveBgm", {"voiceLevel": 0, "bgmLevel": "0"}, project_id=project["id"])
+    muted = project_of(await service.state("local"))
+    assert build_plan(muted, service.media_store, "local").levels == {"voice": 0, "bgm": 0}
+    assert service._film_signature(muted) != before
+
+
+@needs_ffmpeg
 async def test_uploaded_bgm_enters_the_mix_plan(service: DramaService):
     """BGM 上传 → saveBgm({uploadId}) → build_plan 拿到本地文件参与 amix。"""
     audio = sample_audio_bytes("bgm-upload", seconds=2.0)
@@ -227,6 +262,10 @@ async def test_uploaded_bgm_enters_the_mix_plan(service: DramaService):
 
     plan = build_plan(proj, service.media_store, "local")
     assert plan.bgm is not None and plan.bgm.is_file()
+    plan.bgm.unlink()
+    with pytest.raises(AppError) as missing:
+        build_plan(proj, service.media_store, "local")
+    assert missing.value.code == "bgm_missing"
     assert plan.levels == {"voice": 100, "bgm": 20}
 
     # 请求体里塞外链一律拒绝，只认本账号上传入口登记的本地音频。
@@ -304,6 +343,26 @@ def test_build_plan_skips_voices_past_the_end_and_keeps_unvoiced_silent(
 
 
 # ---------------------------------------------------------------- 第五项：示例素材
+@pytest.mark.parametrize(
+    ("prompt", "subject"),
+    [
+        ("男生站在礼堂。写实电影风格，左前方柔光。", "男生站在礼堂。左前方柔光。"),
+        ("画风：精致国漫；新娘穿象牙白缎面婚纱。", "新娘穿象牙白缎面婚纱。"),
+        (
+            "国漫风格。左侧摆着动漫海报，写着“请欣赏，写实电影风格”。",
+            "左侧摆着动漫海报，写着“请欣赏，写实电影风格”。",
+        ),
+        ("Style: cyberpunk. A groom in a dark suit, cinematic realism.", "A groom in a dark suit"),
+    ],
+)
+def test_project_style_replaces_prompt_style_and_preserves_subject(prompt, subject):
+    settings = {"style": "仿真人写实", "ratio": "9:16 竖屏"}
+    assert sample_media.prompt_with_settings(prompt, settings) == (
+        f"{subject}；画风：仿真人写实；画幅：9:16 竖屏"
+    )
+    assert sample_media.prompt_with_settings(prompt, {}) == prompt
+
+
 def test_sample_media_is_deterministic_and_flags_missing_tool(monkeypatch, tmp_path: Path):
     """同样输入得到同样 key；缺少合成工具时明确报错并给安装提示。"""
     assert sample_key("a", 1, None) == sample_key("a", 1, None)
@@ -322,6 +381,38 @@ def test_sample_image_bytes_are_byte_identical_for_the_same_input():
     second = sample_image_bytes("same", width=96, height=54, caption="示例，非模型生成")
     assert first == second and first[:8] == PNG[:8]
     assert sample_image_bytes("other", width=96, height=54, caption="示例，非模型生成") != first
+
+
+async def test_extract_assets_keeps_silent_roles_and_existing_cards(service: DramaService):
+    state = await service.state("local")
+    pid = state["activeProjectId"]
+    await act(
+        service,
+        "saveScript",
+        {
+            "logline": "婚礼办在大学老礼堂，男生回来参加仪式。",
+            "outline": "新娘挽着新郎走过红毯。",
+            "body": "【场景 1 · 大学老礼堂】\n"
+            "（出镜角色：周叙）\n"
+            "男生站在第三排，手机里是一张旧照片。\n"
+            "声音：远处蝉鸣。\n"
+            "（全片无对白。）",
+        },
+        project_id=pid,
+    )
+    await act(
+        service, "addAsset", "characters", {"name": "男生", "prompt": "深色衬衫"}, project_id=pid
+    )
+    extracted = await act(service, "extract-assets", project_id=pid)
+    assets = project_of(extracted["state"])["assets"]
+    roles = {role["name"]: role for role in assets["characters"]}
+    assert {"男生", "新娘", "新郎", "周叙"} <= roles.keys()
+    assert "声音" not in roles
+    assert roles["男生"]["prompt"] == "深色衬衫"
+    assert any(scene["name"] == "大学老礼堂" for scene in assets["scenes"])
+    assert any(prop["name"] == "照片" for prop in assets["props"])
+    repeated = await act(service, "extract-assets", project_id=pid)
+    assert repeated["result"]["payload"]["added"] == 0
 
 
 # ---------------------------------------------------------------- 第五项：完整演示脚本
@@ -584,7 +675,9 @@ async def test_export_is_refused_once_the_film_no_longer_matches_the_project(
             await act(service, "toggleQA", index, project_id=pid)
     record = (await act(service, "exportFilm", project_id=pid))["result"]
     assert record["filmUrl"] == project_of(state)["film"]["videoUrl"]
-    assert record["duration"] == sum(int(s["dur"]) for s in project_of(state)["shots"])
+    assert record["duration"] == pytest.approx(
+        sum(int(s["dur"]) for s in project_of(state)["shots"]), abs=1 / 24
+    )
 
 
 @pytest.mark.needs_ffmpeg

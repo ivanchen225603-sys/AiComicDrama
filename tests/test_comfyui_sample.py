@@ -3,11 +3,11 @@
 import http.client
 import io
 import json
-import os
 import subprocess
 import sys
 import threading
 import urllib.error
+from array import array
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock
@@ -20,12 +20,19 @@ from comicdrama.errors import AppError
 from comicdrama.media_store import DramaMediaStore
 from comicdrama.providers.comfyui import ComfyUIProvider, _ComfyHTTPSConnection
 from comicdrama.providers.remote import RemoteDramaConfig
-from comicdrama.sample_media import sample_image_bytes, sample_video_bytes
+from comicdrama.sample_media import sample_audio_bytes, sample_image_bytes, sample_video_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_dotenv_alias_and_packaged_defaults(tmp_path):
+def test_dotenv_alias_and_packaged_defaults(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(
+        "COMIC_DRAMA_PROVIDER=selfhosted\nCOMFYUI_BASE_URL=https://live.invalid\n"
+    )
+    defaults = Settings()
+    assert defaults.drama_provider == "mock"
+    assert defaults.drama_comfyui_url == ""
     env = tmp_path / "test.env"
     env.write_text("COMFYUI_BASE_URL=https://sample.test/comfyui/\n")
     settings = Settings(_env_file=env, drama_provider="selfhosted")
@@ -261,6 +268,12 @@ def test_sample_cli_health_stages_and_complete_film(tmp_path, profile):
 
     dst = tmp_path / "sample"
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        env_file = tmp_path / "sample.env"
+        env_file.write_text(
+            f"COMFYUI_BASE_URL=http://127.0.0.1:{server.server_port}/comfyui/\n"
+            f"COMFYUI_VIDEO_PROFILE={profile}\n",
+            encoding="utf-8",
+        )
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
@@ -272,17 +285,14 @@ def test_sample_cli_health_stages_and_complete_film(tmp_path, profile):
                         "-X",
                         "utf8",
                         str(ROOT / "scripts/smoke_comfyui_sample.py"),
+                        "--env-file",
+                        str(env_file),
                         "--stage",
                         stage,
                         "--out",
                         str(dst),
                         *args,
                     ],
-                    env={
-                        **os.environ,
-                        "COMFYUI_VIDEO_PROFILE": profile,
-                        "COMFYUI_BASE_URL": f"http://127.0.0.1:{server.server_port}/comfyui/",
-                    },
                     cwd=tmp_path,
                     capture_output=True,
                     encoding="utf-8",
@@ -341,8 +351,14 @@ def test_sample_cli_health_stages_and_complete_film(tmp_path, profile):
                 67890,
                 profile,
             )
-            again = cli("all")
+            music = tmp_path / "礼堂 配乐.wav"
+            music.write_bytes(sample_audio_bytes("score", seconds=1.25))
+            again = cli("all", *(["--bgm", str(music)] if profile == "wan22_14b_fp8" else []))
             assert again.returncode == 0 and len(graphs) == 24
+            if profile == "wan22_5b":
+                composed = cli("compose", "--bgm", str(music))
+                assert composed.returncode == 0, composed.stderr
+                assert len(graphs) == 24
         finally:
             server.shutdown()
             worker.join()
@@ -380,6 +396,60 @@ def test_sample_cli_health_stages_and_complete_film(tmp_path, profile):
         text=True,
     )
     assert float(duration) == pytest.approx(30, abs=0.08)
+    # The short score must still be audible near the end, after looping through the native mix.
+    audio = subprocess.check_output(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-ss",
+            "27",
+            "-i",
+            str(film),
+            "-map",
+            "0:a:0",
+            "-t",
+            "1",
+            "-ac",
+            "1",
+            "-ar",
+            "8000",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ]
+    )
+    assert max(abs(sample) for sample in array("h", audio)) > 100
+
+
+@pytest.mark.parametrize("file_exists", [pytest.param(True, marks=pytest.mark.needs_ffmpeg), False])
+def test_invalid_score_stops_all_before_contacting_provider(
+    tmp_path, monkeypatch, capsys, file_exists
+):
+    from scripts.smoke_comfyui_sample import main
+
+    path = tmp_path / "invalid.wav"
+    if file_exists:
+        path.write_bytes(b"not audio")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "smoke",
+            "--stage",
+            "all",
+            "--env-file",
+            str(tmp_path / "test.env"),
+            "--bgm",
+            str(path),
+            "--out",
+            str(tmp_path / "out"),
+        ],
+    )
+    assert main() == 1
+    message = capsys.readouterr().err
+    assert "背景音乐" in message and str(path) in message
+    assert not (tmp_path / "out").exists()
 
 
 def test_download_retries_same_view_after_truncated_body(provider, monkeypatch):

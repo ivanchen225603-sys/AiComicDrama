@@ -22,7 +22,15 @@ def reconcile_doc(
     """把某个账号的账本整理成一份只读概览。"""
     ledger = drama_state.get("ledger") or {}
     all_charges = list(drama_state.get("charges") or [])
-    charges = [c for c in all_charges if c.get("state") == "settled"]
+    tasks = drama_state.get("tasks") or []
+    settled = [c for c in all_charges if c.get("state") == "settled"]
+    settled.extend(t for t in tasks if t.get("settled"))
+    pending = [c for c in all_charges if c.get("state") == "pending_review"]
+    pending.extend(
+        {**t, "action": "image-to-video" if t.get("kind") == "video" else "keyframe"}
+        for t in tasks
+        if t.get("state") == "held"
+    )
 
     def points_of(charge: dict[str, Any]) -> int | None:
         """上游自报积分；None = 未知（老库 / mock / 上游没回传），绝不当 0。"""
@@ -31,10 +39,10 @@ def reconcile_doc(
             return None
         return value
 
-    known = [(c, points_of(c)) for c in charges]
+    known = [(c, points_of(c)) for c in settled]
     known = [(c, points) for c, points in known if points is not None]
-    settled_cost = sum(int(c.get("cost") or 0) for c in charges)
-    unknown_upstream = len(charges) - len(known)
+    settled_cost = sum(int(c.get("cost") or 0) for c in settled)
+    unknown_upstream = len(settled) - len(known)
     upstream_total = sum(points for _, points in known if points is not None)
     # 毛利 = cost - upstream_points（售价减上游成本，单位都是积分，100 积分 = 1 元）。
     # 不存字段、只在这里算：它是纯函数，存了会在改价后失真；两份真相必然漂移。
@@ -48,7 +56,7 @@ def reconcile_doc(
         "frozen": int(ledger.get("frozen") or 0),
         "retiredCost": int(ledger.get("retiredCost") or 0),
         "totalBalance": int(ledger.get("balance") or 0) + int(ledger.get("frozen") or 0),
-        "settledCharges": len(charges),
+        "settledCharges": len(settled),
         "settledCost": settled_cost,
         # 上游真实成本（与售价分开记）：只汇总上游明确回报过积分的那几笔。
         # 键名与同对象里的 settledCost / dailyCap / cnyHint 保持一致用 camelCase：
@@ -75,8 +83,7 @@ def reconcile_doc(
                 "cost": int(c.get("cost") or 0),
                 "upstreamPoints": points_of(c),
             }
-            for c in all_charges
-            if c.get("state") == "pending_review"
+            for c in pending
         ],
         "dailyCap": int(daily_cap),
         "dailyUsed": int(daily_used),

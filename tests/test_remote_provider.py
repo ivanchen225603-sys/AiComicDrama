@@ -11,13 +11,16 @@ import asyncio
 import json
 import shutil
 import threading
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from comicdrama import mock_media
 from comicdrama.errors import AppError
+from comicdrama.liblib.contracts import PollResult, ProviderError, SubmitResult
 from comicdrama.media_store import DramaMediaStore
 from comicdrama.providers.mock import MockDramaProvider
 from comicdrama.providers.remote import RemoteDramaConfig, RemoteDramaProvider
@@ -627,6 +630,40 @@ def test_rejected_submit_is_a_known_failure_not_unknown(tmp_path, monkeypatch):
         )
     assert caught2.value.code == "drama_upstream"
     assert caught2.value.status == 502
+
+
+@pytest.mark.parametrize(
+    ("timeout", "error"),
+    [(False, "drama_generation_held"), (True, "drama_generation_timeout")],
+)
+def test_poll_failure_preserves_the_receipt(tmp_path, timeout, error):
+    provider = _official(tmp_path)
+    provider.cfg = replace(provider.cfg, media_timeout=0 if timeout else 1)
+    usage = {}
+
+    async def submit(**kwargs):
+        return SubmitResult("original-task")
+
+    async def poll(job):
+        assert job == "original-task"
+        return PollResult("held")
+
+    with pytest.raises(AppError) as caught:
+        provider._generate(SimpleNamespace(submit=submit, poll=poll), "测试", usage=usage)
+    assert caught.value.code == error
+    assert caught.value.usage == {"upstream_task_id": "original-task"}
+
+
+@pytest.mark.parametrize("code", ["prompt_invalid", "size_invalid", "credentials_missing"])
+def test_local_rejected_submission_is_a_definite_failure(tmp_path, code):
+    provider = _official(tmp_path)
+
+    async def submit(**kwargs):
+        raise ProviderError(code, "请求在本地被拒绝", outcome="rejected")
+
+    with pytest.raises(AppError) as caught:
+        provider._generate(SimpleNamespace(submit=submit), "测试", usage={})
+    assert (caught.value.code, caught.value.status) == ("drama_upstream_rejected", 400)
 
 
 def test_official_i2v_prefers_the_upload_api_over_the_public_url(tmp_path, monkeypatch):

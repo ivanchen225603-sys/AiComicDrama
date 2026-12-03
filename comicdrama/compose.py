@@ -22,10 +22,13 @@ FFmpeg 逻辑埋在 RemoteDramaProvider 里、mock 另写一套占位。这里�
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
+from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -124,7 +127,7 @@ def srt_text(subtitles: list[dict[str, Any]]) -> str:
         start = srt_time(item.get("in") or "0:0")
         end = srt_time(item.get("out") or "0:0")
         if end <= start:
-            end = srt_time((parse_clock(item.get("in") or "0:0") + 3000) / 1000)
+            end = srt_time((parse_clock(item.get("in") or "0:0") + 3000) // 1000)
         blocks.append(f"{index}\n{start} --> {end}\n{str(item.get('text') or '').strip()}\n")
     return "\n".join(blocks)
 
@@ -156,6 +159,14 @@ class FilmPlan:
         return int(round(self.total_seconds * 1000))
 
 
+def mix_levels(bgm: dict[str, Any]) -> dict[str, int]:
+    def level(key: str, default: int) -> int:
+        value = bgm.get(key)
+        return default if value is None or value == "" else int(value)
+
+    return {"voice": level("voiceLevel", 100), "bgm": level("bgmLevel", 25)}
+
+
 def build_plan(project: dict[str, Any], media_store: Any, owner: str) -> FilmPlan:
     """把项目状态翻译成合成计划。只认本服务签发的本地素材 URL。"""
     shots = list(project.get("shots") or [])
@@ -179,11 +190,13 @@ def build_plan(project: dict[str, Any], media_store: Any, owner: str) -> FilmPla
     ]
     plan.subtitles = subtitles
     bgm_cfg = audio.get("bgm") or {}
-    plan.levels = {
-        "voice": int(bgm_cfg.get("voiceLevel", 100) or 100),
-        "bgm": int(bgm_cfg.get("bgmLevel", 25) or 25),
-    }
-    plan.bgm = media_store.path_for_url(owner, str(bgm_cfg.get("url") or ""))
+    plan.levels = mix_levels(bgm_cfg)
+    bgm_url = str(bgm_cfg.get("url") or "")
+    plan.bgm = media_store.path_for_url(owner, bgm_url)
+    if (bgm_url or bgm_cfg.get("uploadId")) and plan.bgm is None:
+        raise AppError(
+            "bgm_missing", "已选背景音乐的文件缺失，请重新上传，或移除配乐后再合成。", 409
+        )
 
     total_ms = plan.total_ms
     for sub in subtitles:
@@ -300,8 +313,11 @@ def mux_args(
             f"[{bgm_index}:a]volume={volume:.2f},atrim=end={total:.3f},asetpts=PTS-STARTPTS[bgml]"
         )
         labels.append("[bgml]")
+    # The silent timing bed must not attenuate the selected music or narration.
     filters.append(
-        "".join(labels) + f"amix=inputs={len(labels)}:duration=first:dropout_transition=0[aout]"
+        "".join(labels)
+        + f"amix=inputs={len(labels)}:duration=first:normalize=0,"
+        + "alimiter=limit=0.98:level=false:latency=true[aout]"
     )
     args += ["-filter_complex", ";".join(filters), "-map", "0:v", "-map", "[aout]"]
     if not reencode and srt_index is not None:
@@ -368,6 +384,214 @@ def _run(args: list[str]) -> None:
         )
 
 
+@dataclass
+class _ClipSpec:
+    streams: list[dict[str, Any]]
+    video: dict[str, Any]
+    seconds: float
+
+
+def video_file_spec(path: Path, ffmpeg: str) -> tuple[str, float]:
+    try:
+        stat = path.stat()
+        return _probe_video_spec(path, ffmpeg, stat.st_mtime_ns, stat.st_size)
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        ValueError,
+        TypeError,
+        KeyError,
+        ZeroDivisionError,
+        StopIteration,
+    ) as exc:
+        raise AppError(
+            "film_spec_unavailable", "无法读取实际成片规格，请检查视频文件和 ffprobe", 422
+        ) from exc
+
+
+@lru_cache(maxsize=128)
+def _probe_video_spec(path: Path, ffmpeg: str, mtime_ns: int, size: int) -> tuple[str, float]:
+    binary = _binary(ffmpeg)
+    sibling = Path(binary).with_name("ffprobe" + Path(binary).suffix)
+    probe = str(sibling) if sibling.is_file() else _binary("ffprobe")
+    raw = subprocess.run(
+        [
+            probe,
+            "-v",
+            "error",
+            "-select_streams",
+            "V:0",
+            "-show_entries",
+            "stream=width,height,avg_frame_rate,r_frame_rate:format=duration",
+            "-of",
+            "json",
+            str(path),
+        ],
+        capture_output=True,
+        check=True,
+        timeout=5,
+    )
+    info = json.loads(raw.stdout)
+    video = next(iter(info["streams"]))
+    width, height = int(video["width"]), int(video["height"])
+    duration = float(info["format"]["duration"])
+    rate = video.get("avg_frame_rate")
+    fps = Fraction(video["r_frame_rate"] if rate in (None, "0/0", "0/1") else rate)
+    if width <= 0 or height <= 0 or not (0 < duration < float("inf")) or fps <= 0:
+        raise ValueError("无有效视频规格")
+    rate_label = str(fps.numerator) if fps.denominator == 1 else f"{float(fps):.3f}".rstrip("0")
+    return f"{width} × {height} / {rate_label}fps", round(duration, 3)
+
+
+def _mixed_clip_specs(binary: str, clips: list[Path]) -> list[_ClipSpec]:
+    """Inspect headers only. The concat demuxer requires matching stream layouts and time bases."""
+    if len(set(clips)) < 2:
+        return []
+    sibling = Path(binary).with_name("ffprobe" + Path(binary).suffix)
+    probe = str(sibling) if sibling.is_file() else _binary("ffprobe")
+    specs = {}
+    for path in dict.fromkeys(clips):
+        fields = (
+            "format=duration:stream=codec_type,codec_name,profile,width,height,pix_fmt,"
+            "sample_aspect_ratio,r_frame_rate,avg_frame_rate,time_base,color_space,color_range,"
+            "color_transfer,color_primaries,sample_rate,channel_layout,channels,extradata_hash,"
+            "duration:stream_side_data=rotation"
+        )
+        try:
+            raw = subprocess.run(
+                [
+                    probe,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    fields,
+                    "-show_data_hash",
+                    "sha256",
+                    "-of",
+                    "json",
+                    str(path),
+                ],
+                capture_output=True,
+                check=True,
+                timeout=30,
+            )
+            info = json.loads(raw.stdout)
+            streams = info["streams"]
+            video = next(s for s in streams if s["codec_type"] == "video")
+            seconds = float(video.get("duration") or info["format"]["duration"])
+            for stream in streams:
+                stream.pop("duration", None)
+            specs[path] = _ClipSpec(streams, video, seconds)
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, StopIteration) as exc:
+            raise AppError("drama_ffmpeg", f"无法读取镜头 {path.name} 的媒体规格", 422) from exc
+    first = specs[clips[0]]
+    return (
+        [specs[path] for path in clips]
+        if any(s.streams != first.streams for s in specs.values())
+        else []
+    )
+
+
+def _normalize_clips(
+    binary: str,
+    plan: FilmPlan,
+    specs: list[_ClipSpec],
+    output: Path,
+    *,
+    resolution: str,
+    burn: Path | None,
+    soft_subs: Path | None,
+    keep_audio: bool,
+    comment: str,
+    label: str,
+) -> None:
+    """One video encode fits complete shots onto the first shot's square-pixel display canvas."""
+    first = specs[0].video
+    width, height = int(first["width"]), int(first["height"])
+    sar = first.get("sample_aspect_ratio", "1:1")
+    if sar not in ("N/A", "0:1"):
+        width = max(2, round(width * Fraction(sar.replace(":", "/"))))
+    angle = next((s["rotation"] for s in first.get("side_data_list", []) if "rotation" in s), 0)
+    if abs(angle) % 180 == 90:
+        width, height = height, width
+    factor = min(1.0, RESOLUTION_CAPS.get(resolution, min(width, height)) / min(width, height))
+    width, height = (max(2, 2 * round(edge * factor / 2)) for edge in (width, height))
+    fps = (
+        Fraction(first.get("r_frame_rate") or "0/1")
+        if first.get("r_frame_rate") != "0/0"
+        else Fraction(0)
+    )
+    if not 0 < fps <= 240:
+        fps = Fraction(24)
+    with_audio = keep_audio and (
+        bool(soft_subs or burn)
+        or any(s["codec_type"] == "audio" for spec in specs for s in spec.streams)
+    )
+    args = [binary, "-y", "-v", "error", "-filter_complex_threads", "1"]
+    filters = []
+    elapsed, previous_frame = Fraction(0), 0
+    for i, (clip, spec) in enumerate(zip(plan.clips, specs, strict=True)):
+        seconds = (
+            plan.clip_seconds[i]
+            if i < len(plan.clip_seconds) and plan.clip_seconds[i] > 0
+            else spec.seconds
+        )
+        length = f"{seconds:.6f}"
+        # Quantize absolute cuts rather than rounding every clip independently at a fractional FPS.
+        elapsed += Fraction(length)
+        end_frame = round(elapsed * fps)
+        frame_count = end_frame - previous_frame
+        previous_frame = end_frame
+        args += ["-threads", "1", "-t", length, "-i", str(clip)]
+        # dar includes the source sample aspect ratio. Use square output pixels and letterbox, never crop.
+        filters.append(
+            f"[{i}:v:0]setpts=PTS-STARTPTS,fps={fps},"
+            f"scale=w='max(2,trunc(min({width},{height}*dar)/2)*2)':"
+            f"h='max(2,trunc(min({height},{width}/dar)/2)*2)':flags=lanczos,"
+            f"setsar=1,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p,"
+            f"tpad=stop_mode=clone:stop_duration={length},trim=end_frame={frame_count},settb=AVTB[v{i}]"
+        )
+        if with_audio:
+            audio = (
+                f"[{i}:a:0]asetpts=PTS-STARTPTS,aresample=44100,aformat=channel_layouts=stereo,apad"
+                if any(s["codec_type"] == "audio" for s in spec.streams)
+                else "anullsrc=r=44100:cl=stereo"
+            )
+            filters.append(f"{audio},atrim=duration={length}[a{i}]")
+    video_segments = "".join(f"[v{i}]" for i in range(len(specs)))
+    filters.append(video_segments + f"concat=n={len(specs)}:v=1:a=0[picture]")
+    if with_audio:
+        audio_segments = "".join(f"[a{i}]" for i in range(len(specs)))
+        filters.append(audio_segments + f"concat=n={len(specs)}:v=0:a=1[sound]")
+    if burn:
+        filters.append("[picture]" + subtitle_filter(burn) + "[captioned]")
+    if soft_subs:
+        args += ["-i", str(soft_subs)]
+    args += [
+        "-filter_complex",
+        ";".join(filters),
+        "-map",
+        "[captioned]" if burn else "[picture]",
+        "-r",
+        str(fps),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "medium",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+    ]
+    if with_audio:
+        args += ["-map", "[sound]", "-c:a", "aac", "-b:a", "192k"]
+    if soft_subs:
+        args += ["-map", f"{len(specs)}:s:0", "-c:s", "mov_text", "-t", f"{float(elapsed):.6f}"]
+    if comment:
+        args += ["-metadata", f"comment={comment}", "-metadata", f"description={label}"]
+    _run([*args, "-movflags", "+faststart", str(output)])
+
+
 def render_film(
     plan: FilmPlan,
     *,
@@ -387,49 +611,37 @@ def render_film(
         raise AppError("film_no_clips", "没有可合成的视频轨：请先对每个镜头执行「图生视频」", 409)
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
-        listing = folder / "list.txt"
-        # **必须写绝对路径**：concat 解复用器按「列表文件所在目录」解析相对条目，
-        # 不是按进程 CWD。实测当数据目录是 `.runtime/...` 这种相对路径时，
-        # 列表里的 `.runtime/drama_media/local/x.mp4` 会被解析成
-        # `<临时目录>/.runtime/...`，ffmpeg 报 `Impossible to open`，
-        # 整集的成片在最后一步失败（前面 16 次生成全部白等）。测试里用 pytest 的
-        # 绝对 tmp_path，所以一直没暴露。
-        listing.write_text(
-            "".join(
-                f"file '{path.resolve().as_posix()}'\n"
-                + (
-                    f"outpoint {plan.clip_seconds[i]:.3f}\n"
-                    if i < len(plan.clip_seconds) and plan.clip_seconds[i] > 0
-                    else ""
-                )
-                for i, path in enumerate(plan.clips)
-            ),
-            encoding="utf-8",
-        )
+        srt = folder / "subs.srt" if plan.subtitles else None
+        if srt:
+            srt.write_text(srt_text(plan.subtitles), encoding="utf-8")
         base = folder / "base.mp4"
-        _run(
-            [
-                binary,
-                "-y",
-                "-loglevel",
-                "error",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                str(listing),
-                "-c",
-                "copy",
-                str(base),
-            ]
-        )
         needs_mux = bool(plan.voices or plan.bgm is not None or plan.subtitles)
         disclosure = str(ai_disclosure or AI_DISCLOSURE)
         comment = SAMPLE_HINT if sample else (f"{ai_label} · {disclosure}" if ai_label else "")
-        # 重编码（烧字幕 / 改分辨率）必须走 mux 那条路：这条捷径只是搬 bytes，
-        # 一旦在这里返回，用户选的烧字幕或分辨率就会被静默丢弃。
-        if not needs_mux and not reencode:
+        mixed = _mixed_clip_specs(binary, plan.clips)
+        if mixed:
+            mix_audio = bool(plan.voices or plan.bgm is not None)
+            _normalize_clips(
+                binary,
+                plan,
+                mixed,
+                base,
+                resolution=target,
+                burn=srt if mode == "burn" else None,
+                soft_subs=srt if mode == "soft" and not mix_audio else None,
+                keep_audio=not mix_audio,
+                comment=comment,
+                label=SAMPLE_LABEL if sample else ai_label,
+            )
+            if not mix_audio:
+                return base.read_bytes()
+            if mode == "burn":
+                srt = None
+            # The canvas and any burn-in were produced together. The final mux copies this video.
+            mode, target = "soft", "source"
+        else:
+            _copy_clips(binary, plan, folder, base)
+        if not mixed and not needs_mux and not reencode:
             if not comment:
                 return base.read_bytes()
             stamped = folder / "stamped.mp4"
@@ -451,9 +663,6 @@ def render_film(
                 ]
             )
             return stamped.read_bytes()
-        srt = folder / "subs.srt"
-        if plan.subtitles:
-            srt.write_text(srt_text(plan.subtitles), encoding="utf-8")
         output = folder / "out.mp4"
         _run(
             mux_args(
@@ -464,7 +673,7 @@ def render_film(
                 bgm=plan.bgm,
                 subtitles=plan.subtitles,
                 levels=plan.levels,
-                srt=srt if plan.subtitles else None,
+                srt=srt,
                 total_seconds=plan.total_seconds,
                 ai_label=ai_label,
                 ai_disclosure=ai_disclosure,
@@ -476,3 +685,42 @@ def render_film(
         if not output.exists() or output.stat().st_size == 0:
             raise AppError("drama_ffmpeg", "ffmpeg produced no output", 503)
         return output.read_bytes()
+
+
+def _copy_clips(binary: str, plan: FilmPlan, folder: Path, base: Path) -> None:
+    listing = folder / "list.txt"
+    # **必须写绝对路径**：concat 解复用器按「列表文件所在目录」解析相对条目，
+    # 不是按进程 CWD。实测当数据目录是 `.runtime/...` 这种相对路径时，
+    # 列表里的 `.runtime/drama_media/local/x.mp4` 会被解析成
+    # `<临时目录>/.runtime/...`，ffmpeg 报 `Impossible to open`，
+    # 整集的成片在最后一步失败（前面 16 次生成全部白等）。测试里用 pytest 的
+    # 绝对 tmp_path，所以一直没暴露。
+    listing.write_text(
+        "".join(
+            f"file '{path.resolve().as_posix()}'\n"
+            + (
+                f"outpoint {plan.clip_seconds[i]:.3f}\n"
+                if i < len(plan.clip_seconds) and plan.clip_seconds[i] > 0
+                else ""
+            )
+            for i, path in enumerate(plan.clips)
+        ),
+        encoding="utf-8",
+    )
+    _run(
+        [
+            binary,
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(listing),
+            "-c",
+            "copy",
+            str(base),
+        ]
+    )

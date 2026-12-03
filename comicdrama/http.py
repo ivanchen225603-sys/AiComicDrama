@@ -8,19 +8,21 @@ import asyncio
 import mimetypes
 import time
 from collections.abc import Callable
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import Field
 
 from .animatic import render_animatic
+from .asset_prompts import asset_subject, character_portrait_prompt
 from .compose import build_plan
 from .credentials import check_liblib, check_llm
 from .errors import AppError
 from .models import Principal, StrictModel
 from .reconcile import reconcile_doc
 from .reports import report_csv
+from .sample_media import character_sheet_prompt, prompt_with_settings
 from .service import DramaService
 
 
@@ -31,6 +33,29 @@ class ActionInput(StrictModel):
     # 幂等键。同一 (owner, request_id) 只会真正执行并扣费一次，
     # 重复提交回放上次结果——生成动作被连点或客户端超时重试时这是唯一安全路径。
     request_id: str | None = Field(default=None, max_length=64)
+
+
+class CharacterPromptInput(StrictModel):
+    project_id: str = Field(min_length=1, max_length=64)
+    prompt: str = Field(max_length=12000)
+    purpose: Literal["portrait", "brief", "sheet"] = "portrait"
+    asset_name: str = Field(default="", max_length=12000)
+
+
+class AssetPromptInput(StrictModel):
+    project_id: str = Field(min_length=1, max_length=64)
+    asset_type: Literal["characters", "scenes", "props"]
+    asset_id: str = Field(min_length=1, max_length=64)
+    options: dict[str, Any]
+
+
+class MusicRequest(StrictModel):
+    request_id: str = Field(min_length=1, max_length=64)
+    direction: str = Field(default="", max_length=240)
+
+
+class MusicAdoption(StrictModel):
+    expected_url: str = Field(max_length=512)
 
 
 class CredentialInput(StrictModel):
@@ -183,6 +208,59 @@ def mount_drama_routes(
     async def state(identity: identity_dep):
         return await service_getter().state(identity.owner)
 
+    @router.post("/projects/{project_id}/music")
+    async def queue_music(project_id: str, body: MusicRequest, identity: identity_dep):
+        return await service_getter().music_action(
+            identity.owner,
+            project_id,
+            "queue",
+            request_id=body.request_id,
+            direction=body.direction,
+        )
+
+    @router.post("/projects/{project_id}/music/{job_id}/adopt")
+    async def adopt_music(
+        project_id: str, job_id: str, body: MusicAdoption, identity: identity_dep
+    ):
+        return await service_getter().music_action(
+            identity.owner, project_id, "adopt", job_id=job_id, expected_url=body.expected_url
+        )
+
+    @router.post("/projects/{project_id}/music/{job_id}/dismiss")
+    async def dismiss_music(project_id: str, job_id: str, identity: identity_dep):
+        return await service_getter().music_action(
+            identity.owner, project_id, "dismiss", job_id=job_id
+        )
+
+    @router.post("/projects/{project_id}/music/{job_id}/resume")
+    async def resume_music(project_id: str, job_id: str, identity: identity_dep):
+        return await service_getter().music_action(
+            identity.owner, project_id, "resume", job_id=job_id
+        )
+
+    @router.post("/character-prompt-preview")
+    async def character_prompt_preview(body: CharacterPromptInput, identity: identity_dep):
+        state = await service_getter().state(identity.owner)
+        project = next((p for p in state["projects"] if p["id"] == body.project_id), None)
+        if project is None:
+            raise AppError("project_missing", "项目不存在", 404)
+        prompt, settings = body.prompt, project
+        if body.purpose == "sheet":
+            prompt, settings = character_sheet_prompt(prompt, settings)
+        elif body.purpose == "brief":
+            name = body.asset_name.strip()
+            if not name:
+                raise AppError("invalid_field", "请先填写角色名称", 400)
+            subject, _ = asset_subject({"name": name, "prompt": body.prompt}, project, "characters")
+            prompt = character_portrait_prompt(subject, project["ratio"], has_reference=False)
+        return {"prompt": prompt_with_settings(prompt, settings)}
+
+    @router.post("/asset-prompt-preview")
+    async def asset_prompt_preview(body: AssetPromptInput, identity: identity_dep):
+        return await service_getter().asset_template_preview(
+            identity.owner, body.project_id, body.asset_type, body.asset_id, body.options
+        )
+
     @router.post("/action")
     async def action(
         body: ActionInput,
@@ -226,9 +304,11 @@ def mount_drama_routes(
         name: str = "",
         asset_type: str = "",
         asset_name: str = "",
+        expected_image_url: str = "",
         view_asset_id: str = "",
         look: str = "默认",
         view: str = "",
+        project_id: str | None = None,
     ):
         """只开放 bgm / reference 两类。上传本身不扣积分、不触发生成动作。
 
@@ -247,9 +327,11 @@ def mount_drama_routes(
             data,
             asset_type=asset_type,
             asset_name=asset_name,
+            expected_image_url=expected_image_url,
             view_asset_id=view_asset_id,
             look=look,
             view=view,
+            project_id=project_id,
         )
 
     @router.delete("/uploads/{upload_id}")

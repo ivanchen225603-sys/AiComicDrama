@@ -38,11 +38,17 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="真实付费冒烟（默认 dry-run）")
     parser.add_argument("--shot", default="", help="镜头 id；留空则自动挑第一个有关键帧的")
     parser.add_argument("--yes", action="store_true", help="真的花积分执行")
-    parser.add_argument("--timeout", type=float, default=900.0, help="等待上限（秒）")
+    parser.add_argument("--timeout", type=float, help="覆盖默认 HTTP 等待上限（秒）")
     args = parser.parse_args()
 
     with httpx.Client(base_url=BASE, timeout=120) as client:
         config = client.get("/api/v1/drama/config").json()
+        video_timeout = config.get("comfyui_video_timeout_seconds")
+        timeout = (
+            args.timeout
+            if args.timeout is not None
+            else (video_timeout + 60 if video_timeout else 900.0)
+        )
         if config.get("offline") is not False:
             print("当前是示例模式，没有真实通道可测。先在「模型设置」里填 Liblib 密钥。")
             return 2
@@ -79,7 +85,7 @@ def main() -> int:
                 "args": [shot["id"], shot.get("imageUrl") or ""],
                 "project_id": project["id"],
             },
-            timeout=args.timeout,
+            timeout=timeout,
         )
         print(f"提交：HTTP {response.status_code}，耗时 {time.time() - started:.1f}s")
         if response.status_code != 200:

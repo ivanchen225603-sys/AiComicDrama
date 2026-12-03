@@ -99,15 +99,139 @@ def dimensions(settings: dict[str, Any]) -> tuple[int, int]:
     return 1024, 1024
 
 
+# Style fields and standalone style descriptors can come from saved prompts or a text model.
+_STYLE_NAMES = (
+    r"精致国漫|(?:3D\s*)?国漫|(?:2D\s*)?(?:日式|日系)动漫|日漫|动漫|漫画|"
+    r"仿真人写实|真人写实|写实电影|电影写实|真人电影|写实摄影|真人摄影|照片级写实|写实|"
+    r"复古武侠|水墨|油画|二次元|(?:2D\s+)?anime|manga|cartoon|"
+    r"live[- ]action|photoreal(?:istic|ism)?|cinematic realism"
+)
+_CLAUSE_PUNCTUATION = r"，,、；;。！？!?\n"
+_CLAUSE_END = rf"(?:[{_CLAUSE_PUNCTUATION}]|\.(?=[ \t]|$)|$)"
+_PROMPT_STYLE_CLAUSE = re.compile(
+    r'(?P<quoted>“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*")'
+    rf"|(?<![^{_CLAUSE_PUNCTUATION}.])[ \t]*"
+    rf"(?:[#*\-]+[ \t]*)?"
+    rf"(?:"
+    rf"(?:【风格】[ \t]*[:：]?|"
+    rf"(?:画风|视觉风格|美术风格|风格|(?:visual|art)\s+style|style)[ \t]*[:：])[^\n]*?(?={_CLAUSE_END})"
+    rf"|(?:采用|使用|改成|改为|换成|切换为|以|用)?[ \t]*(?:{_STYLE_NAMES})[ \t]*(?:风格|画风|质感|style)?"
+    rf"(?:呈现|绘制)?(?=[ \t]*{_CLAUSE_END})"
+    rf")[ \t]*(?:[{_CLAUSE_PUNCTUATION}]|\.(?=[ \t]|$))?",
+    re.IGNORECASE,
+)
+_PROMPT_STYLE_BLOCK = re.compile(
+    r"(?m)^[ \t]*【风格】[ \t]*[\s\S]*?(?=^[ \t]*【(?:人物|场景|道具)】)"
+)
+_CHARACTER_STYLE = {
+    "仿真人写实": "真人电影摄影质感。保留自然肤色、细微皮肤纹理、真实织纹与褶皱，色彩克制。",
+    "精致国漫": "中国动画角色造型。轮廓清楚，五官比例自然，服装色块与明暗层次分明。",
+    "3D 国漫": "中国三维动画造型。使用清晰的体块和发束，皮肤透光柔和，衣料有厚度和反光层次。",
+    "2D 日式动漫": "日式二维赛璐璐动画。轮廓线清楚，平涂配明确的阴影色块，发型用成组块面呈现。",
+    "复古武侠": "复古武侠影像质感。低饱和暖灰配色，层次柔和，服饰轮廓与织物细节清楚。",
+}
+_SCENE_STYLE = {
+    "仿真人写实": "实景电影摄影。墙面、地面与陈设按真实尺度呈现，保留材料纹理和自然的明暗过渡。",
+    "精致国漫": "中国动画场景美术。用收放清楚的线条勾出空间结构，前后景用层叠色块和细腻明暗分开。",
+    "3D 国漫": "中国三维动画布景。以有厚度的几何体组织空间，材质粗糙度、柔和反射与接触阴影清楚可辨。",
+    "2D 日式动漫": "日式二维动画背景美术。以手绘线条和分层平涂表现建筑与陈设，远景降低细节和对比。",
+    "复古武侠": "复古武侠电影布景质感。暖灰低饱和，前后景以空气透视分层，保留建筑和陈设原有的年代与材质。",
+}
+_PROP_STYLE = {
+    "仿真人写实": "实物电影摄影。按物件本身的材料表现纹理、粗糙度和反光，边缘与接触阴影自然。",
+    "精致国漫": "中国动画道具设计。用干净的轮廓线交代结构，以分层色块、局部纹饰和高光表现材料差异。",
+    "3D 国漫": "中国三维动画道具造型。保留厚度、倒角和拼接结构，用表面粗糙度和反射区分材料。",
+    "2D 日式动漫": "日式赛璐璐动画道具。轮廓线简洁，固有色平涂，明暗色块和局部高光清楚交代材质。",
+    "复古武侠": "复古武侠电影道具摄影。以低饱和暖灰和克制的高光呈现原有材质，保留设定中的新旧状态。",
+}
+
+
+def character_identity(prompt: str) -> str:
+    """Extract the reusable subject description from a character prompt."""
+    prompt = _PROMPT_STYLE_BLOCK.sub("", prompt).lstrip()
+    if prompt.startswith("【人物】"):
+        prompt = re.split(
+            r"(?m)^【(?:构图|技术|保证)】", prompt.removeprefix("【人物】"), maxsplit=1
+        )[0]
+    parts = re.split(r"(?<=[，,。！？!?])|\n+", prompt)
+    camera = re.compile(
+        r"^\s*(?:单人正面定妆照|正面半身|正面全身|单人正面全身|从头顶取景|"
+        r"相机与眼睛齐平|机位与视线齐平|平视镜头)"
+    )
+    identity = " ".join(part.strip() for part in parts if part.strip() and not camera.match(part))
+    return re.sub(r"平视镜头[，,、]?", "", identity).strip()
+
+
+def character_view_prompt(prompt: str, look: str, view: str) -> str:
+    directions = {
+        "正面": "人物脸部、胸口与脚尖正对相机，双肩等距，清楚呈现正面轮廓。",
+        "侧面": "人物相对相机转身 90 度。镜头看见耳侧、鼻尖侧影和服装侧线，双肩前后重叠。",
+        "背面": "相机在人物正后方，人物转身 180 度并直视远处。"
+        "画面呈现后脑、后颈、后背和服装背部，肩髋和脚尖朝远处，头部保持向前。",
+    }
+    direction = directions.get(view, f"相机对准指定视角「{view}」。")
+    return (
+        f"【人物】\n{character_identity(prompt)}\n\n"
+        f"【构图】\n单人单幅参考图，造型「{look}」。{direction}背景简洁。\n\n"
+        "【保证】\n参考图提供同一人物的身份、发型和服装。人物朝向与机位按本次要求重新安排。"
+    )
+
+
+def character_sheet_prompt(prompt: str, settings: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    subject = character_identity(prompt)
+    board = (
+        f"【人物】\n{subject}\n\n"
+        "【构图】\n制作一张横向角色设定板，画面为同一人的同一套造型。"
+        "左侧约三分之二并排放置正面、90 度侧面和正背面三张全身像，人物等高、头顶到鞋底完整、"
+        "脚底对齐。背面像显示后脑、后颈和服装背部，肩髋与脚尖均朝远处。"
+        "右侧分成 2 列 3 行细节格：正面头部、四分之三侧脸、后发型、领口及配饰、"
+        "衣料和裁片近景、鞋与下摆。各格有均匀留白，浅灰纯色背景。\n\n"
+        "【技术】\n平视、低透视变形，柔光均匀，轮廓与细节清晰。\n\n"
+        "【保证】\n九个画格共享同一脸型、发型、体型、衣料、色彩与配饰。"
+        "如有参考图，按图固定人物身份和服装，再按每格指定角度重新取景。版面以图像和留白呈现。"
+    )
+    return board, {**settings, "ratio": "16:9 横屏", "res": "1536 × 864"}
+
+
 def prompt_with_settings(prompt: str, settings: dict[str, Any]) -> str:
-    """画风 / 画幅拼进提示词；分辨率走 dimensions() 的宽高参数。"""
-    parts = [prompt]
+    """用项目画风生成唯一的画风指令，画幅随提示词传递。"""
     style = str(settings.get("style") or "").strip()
     ratio = str(settings.get("ratio") or "").strip()
     if style:
+        cleaned = _PROMPT_STYLE_BLOCK.sub("", prompt)
+        cleaned = _PROMPT_STYLE_CLAUSE.sub(lambda match: match.group("quoted") or "", cleaned)
+        if cleaned != prompt:
+            prompt = cleaned.strip(" \r\n\t，,、；;")
+            prompt = prompt.removesuffix("【本次调整】").rstrip()
+    is_scene = prompt.lstrip().startswith("【场景】")
+    is_prop = prompt.lstrip().startswith("【道具】")
+    if (is_scene or is_prop) and ratio and "\n【构图】" in prompt:
+        # Normalize both standalone lines and the suffix used by older previews.
+        prompt = re.sub(r"(?:\n|；)画幅[：:][^\n]*", "", prompt)
+        prompt = re.sub(
+            r"(?ms)(^【构图】.*?)(?=\n+【|\Z)",
+            lambda m: f"{m[1].rstrip()}\n画幅：{ratio}",
+            prompt,
+            count=1,
+        )
+    if prompt.lstrip().startswith("【人物】") and style:
+        person, marker, remainder = prompt.lstrip().partition("\n【构图】")
+        if marker:
+            prompt = f"【人物】\n{character_identity(person)}\n{marker}{remainder}"
+        profile = _CHARACTER_STYLE.get(style)
+        style_text = f"画风：{style}" + (f"。{profile}" if profile else "")
+        prompt = f"【风格】\n{style_text}\n\n{prompt.lstrip()}"
+        style = ""
+    elif style and (is_scene or is_prop):
+        profile = (_SCENE_STYLE if is_scene else _PROP_STYLE).get(style, "")
+        prompt = f"【风格】\n画风：{style}。{profile}\n\n{prompt.lstrip()}"
+        style = ""
+    parts = [prompt] if prompt else []
+    if style:
         parts.append(f"画风：{style}")
-    if ratio:
-        parts.append(f"画幅：{ratio}")
+    ratio_line = f"画幅：{ratio}"
+    if ratio and ratio_line not in prompt.splitlines():
+        parts.append(ratio_line)
     return "；".join(parts)
 
 

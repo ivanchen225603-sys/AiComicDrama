@@ -175,6 +175,9 @@ def test_compose_trims_each_clip_to_its_shot_duration(tmp_path: Path, monkeypatc
 
     monkeypatch.setattr(compose, "_run", fake_run)
     monkeypatch.setattr(compose, "_binary", lambda value: "ffmpeg")
+    monkeypatch.setattr(
+        compose, "_mixed_clip_specs", lambda *_: []
+    )  # Fake media, test the copy list.
     with pytest.raises(AppError):
         compose.render_film(plan, ffmpeg="ffmpeg")
     assert seen["listing"].count("outpoint") == 3

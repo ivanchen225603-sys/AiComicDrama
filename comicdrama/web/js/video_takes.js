@@ -157,7 +157,7 @@
     var notice=A.repeatedTakeIssue(s);
     var token=A.newRequestId();
     A.openModal({title:"镜头 "+(p.shots.indexOf(s)+1)+" · 生成一版",submitLabel:"提交一版",
-      body:'<p>本次提交 1 段视频，预计 '+escape(price)+' 积分。</p>'
+      body:'<p>本次提交 1 段视频。'+escape(price == null ? A.priceText(price) : "预计 "+A.priceText(price))+'。</p>'
         +(notice?'<p>已有两版出现「'+escape(notice)+'」问题，可先修改分镜或首帧。</p>':'')
         +(references.length>1?A.fSelect("首帧参考","assetId",references,""):"")
         +A.fTextarea("动作提示（留空使用分镜与审片意见）","motion",compatible?base.prompt||"":"",3)
