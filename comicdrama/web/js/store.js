@@ -837,13 +837,13 @@
     var v = layers[field];
     return typeof v === "string" ? v : "";
   }
-  localActs.diffScriptVersions = function(baseId, targetId){
+  A.diffScriptVersionsLocally = function(baseId, targetId, draft){
     var p = A.project();
     var versions = (p.script && p.script.versions) || [];
     function pick(raw){
       var key = String(raw || "").trim();
       /* 空 id = 当前草稿：最常用的一次对比，不该逼用户先存一版。 */
-      if(!key) return {label:"当前草稿", layers:(p.script && p.script.layers) || {}};
+      if(!key) return {label:"当前草稿", layers:Object.assign({}, p.script && p.script.layers, draft)};
       for(var i=0;i<versions.length;i++){
         if(versions[i].id === key) return {label:versions[i].label || "", layers:versions[i].layers || {}};
       }
@@ -871,6 +871,7 @@
       labels: {base:from.label, target:to.label}
     };
   };
+  localActs.diffScriptVersions = A.diffScriptVersionsLocally;
   localActs.tick = function(){
     var changed = 0;
     A.DB.tasks.forEach(function(t){
@@ -979,9 +980,16 @@
   /* 离线态不存在「上游结果未知」：离线本来就不出网、不扣费。
      所以本地没有待复核凭据可复核，这里如实返回 null，而不是造一条假流水。 */
   localActs.resolveCharge = function(){ return null; };
-  localActs.retryTask = function(taskId){    var t = A.DB.tasks.filter(function(x){ return x.id === taskId; })[0];
+  localActs.retryTask = function(taskId){
+    var t = A.DB.tasks.find(function(x){ return x.id === taskId; });
     if(!t) throw new Error("任务不存在");
-    if(t.state !== "failed") throw new Error("只有失败的任务可以重试");
+    if(t.state === "held"){
+      t.state = "queued"; t.percent = 0;
+      t.note = "已重新排队，沿用原预占积分";
+      A.save();
+      return;
+    }
+    if(t.state !== "failed") throw new Error("只有失败或待复核的任务可以重试");
     /* failed 时预占已自动退还；重试视为新一次执行，重新占用 cap（沿用同一 task_id）。 */
     var cap = A.DB.pricing.cap;
     if(A.DB.ledger.balance < cap) throw new Error("可用积分不足");
@@ -1525,10 +1533,12 @@
   });
 
   /* 只回拉 state，不重放任何动作。用于「服务端拒绝了本地乐观修改」与「超时后确认」。 */
-  A.refreshState = function(){
+  A.refreshState = function(render){
     if(A.DB.datasource !== "server" || !A.remote || !A.remote.ready) return null;
     return A.remote.state().then(function(state){
-      A.applyState(state); A.render(); return state;
+      A.applyState(state);
+      (render || A.render)();
+      return state;
     }).catch(function(){ return null; });
   };
 

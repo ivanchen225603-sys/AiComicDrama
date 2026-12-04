@@ -20,6 +20,7 @@ function element(id = '') {
   return {
     id, className: '', hidden: false, textContent: '', value: '', type: 'text', name: '',
     dataset: {}, style: {}, scrollTop: 0, innerHTML: '',
+    querySelectorAll: () => [],
   };
 }
 
@@ -198,6 +199,7 @@ function harness(nodes = new Map(), overrides = {}) {
     return nodes.get(id);
   };
   const memory = new Map();
+  const {document: documentOverrides, ...windowOverrides} = overrides;
   const sandbox = {
     innerWidth: 1440,
     addEventListener() {},
@@ -211,6 +213,7 @@ function harness(nodes = new Map(), overrides = {}) {
       body: element('body'),
       activeElement: null,
       documentElement: element('html'),
+      ...documentOverrides,
     },
     localStorage: {
       getItem: key => (memory.has(key) ? memory.get(key) : null),
@@ -220,7 +223,7 @@ function harness(nodes = new Map(), overrides = {}) {
     setTimeout, clearTimeout, setInterval, clearInterval,
     fetch: () => Promise.reject(new Error('offline test harness')),
     console, JSON, Math, Date, Promise, Number, String, Object, Array, RegExp, Error, isNaN,
-    ...overrides,
+    ...windowOverrides,
   };
   sandbox.window = sandbox;
   const context = vm.createContext(sandbox);
@@ -953,6 +956,40 @@ test('字幕接续上句、拒绝无效时间，剪辑以真实入出点分层�
   assert.equal(p.audio.bgm.bgmLevel, 0);
 });
 
+test('剪辑时间线的画面、配音和字幕在同一时间点对齐', () => {
+  const app = harness(), p = app.project();
+  const durations = [...Array(9).fill(2), 3, 3];
+  p.shots = durations.map((dur, i) => ({
+    id: 's' + i, dur, desc: '镜头', size: '近景', imageUrl: 'frame.webp', videoUrl: 'clip.mp4',
+  }));
+  p.timeline.order = p.shots.map(s => s.id);
+  p.audio.voices = [];
+  const cue = {id:'a', in:'00:18', out:'00:24', text:'对白', audio_url:'a.wav'};
+  p.audio.subtitles = [cue];
+  p.audio.bgm.url = 'bgm.mp3';
+
+  const weightsByTrack = () => Object.fromEntries(
+    [...app.pages.timeline(p).matchAll(/<div class="track"><div class="lbl">(.*?)<\/div>([\s\S]*?)<\/div><\/div>/g)]
+      .map(([, label, track]) => [label, [...track.matchAll(/data-span="(\d+)"/g)].map(([, n]) => Number(n))]),
+  );
+  let tracks = weightsByTrack();
+  assert.deepEqual(tracks['画面'], durations);
+  assert.deepEqual(tracks['配音'], [18, 6]);
+  assert.deepEqual(tracks['字幕'], tracks['配音']);
+  assert.deepEqual(tracks['音乐'], [24]);
+
+  p.shots.forEach(s => { s.dur *= 100; });
+  cue.in = '30:00';
+  cue.out = '40:00';
+  tracks = weightsByTrack();
+  const sum = weights => weights.reduce((total, width) => total + width, 0);
+  assert.equal(sum(tracks['画面'].slice(0, 9)), 750);
+  assert.equal(sum(tracks['画面']), 1000);
+  assert.deepEqual(tracks['配音'], [750, 250]);
+  assert.deepEqual(tracks['字幕'], tracks['配音']);
+  assert.deepEqual(tracks['音乐'], [1000]);
+});
+
 test('交付页在成片可导出时解锁，清单支持键盘操作', () => {
   const app = harness(), p = app.project();
   p.qa = [false,false,false,false];
@@ -1133,6 +1170,17 @@ test('静态 CSP 断言：HTML/CSS 无行内样式与 data: 图，箭头为同�
   }
   assert.ok(existsSync(new URL('assets/arrow.svg', web)), '同域箭头素材 assets/arrow.svg 必须存在');
   assert.match(css, /url\("arrow\.svg"\)/, '下拉箭头必须改为指向同域 arrow.svg');
+  for (const name of FILES) {
+    assert.doesNotMatch(readFileSync(new URL(name, DIR), 'utf8'),
+      /\.style\.|<[^>\r\n]*\sstyle\s*=|<style\b|data:image|javascript:/i, name);
+  }
+  const production = readFileSync(new URL('assets/production.css', web), 'utf8');
+  assert.doesNotMatch(css, /\battr\(/);
+  assert.doesNotMatch(production, /\battr\(/);
+  assert.match(css, /\.thumb\[data-h="40"\]/);
+  assert.match(css, /\.thumb\[data-h="44"\]/);
+  assert.match(production, /\.editing-tracks \[data-span\]/);
+  assert.match(production, /\.editing-tracks \[data-span="1000"\]/);
 });
 
 /* 账户与充值入口。三条底线一次锁死：
@@ -1651,10 +1699,16 @@ test('一键成片计划：步骤、跳过已完成、总额都算对', () => {
   assert.equal(keys.join(','), 'keyframes,videos,film');
 
   // 草稿镜头会被要求先锁定（不算钱）
-  p.shots[0].state = 'draft';
+  p.shots[2].state = 'draft';
   const withDraft = app.filmPlan(p);
   assert.equal(withDraft.steps[0].key, 'lock');
   assert.equal(withDraft.drafts, 1);
+  assert.equal(withDraft.total, plan.total);
+  p.shots.forEach(s => { s.state = 'draft'; s.imageUrl = ''; s.videoUrl = ''; });
+  const allDrafts = app.filmPlan(p);
+  assert.equal(allDrafts.needKeyframes, p.shots.length);
+  assert.equal(allDrafts.needVideos, p.shots.length);
+  assert.equal(allDrafts.total, p.shots.length * (30 + 300));
 });
 
 test('总览页有「一键成片」入口，运行中有横幅', () => {
@@ -1665,6 +1719,9 @@ test('总览页有「一键成片」入口，运行中有横幅', () => {
   assert.match(html, /一键成片/);
   app.oneClickBusy = true;
   assert.match(app.pages.overview(app.project()), /一键成片进行中/);
+  assert.match(app.pages.overview(app.project()), /data-act="one-click-film" disabled/);
+  app.openModal = () => assert.fail('运行中不得再打开确认框');
+  assert.equal(app.ACTIONS['one-click-film'](), false);
 });
 
 test('画面生成页：有失败任务时给出「重试全部失败」', () => {
@@ -1735,7 +1792,7 @@ test('普通动作排队后仍向点击时的项目提交', async () => {
 });
 
 test('一键成片只等待当前工程，刷新返回 null 也能继续', async () => {
-  const app = harness();
+  const app = harness(new Map(), {setTimeout: (fn, ms) => setTimeout(fn, ms === 4000 ? 20 : ms)});
   const p = app.project();
   // 两镜：一镜草稿、一镜已锁定但都没图 → 先锁定，再出关键帧，再出视频
   p.shots = p.shots.slice(0, 2);
@@ -1750,6 +1807,7 @@ test('一键成片只等待当前工程，刷新返回 null 也能继续', async
   app.applyState = () => {};
   app.render = () => {};
   app.toast = () => {};
+  app.ensureTicker = () => {};
   app.flattenResult = r => r;
   app.timeoutFor = () => 1000;
   app.refreshState = () => null;
@@ -1763,7 +1821,15 @@ test('一键成片只等待当前工程，刷新返回 null 也能继续', async
           {id: 'T2', projectId: p.id, shotId: p.shots[1].id, state: 'queued'},
           {id: 'other-job', projectId: 'other-project', state: 'queued'},
         ];
-        setTimeout(() => { app.DB.tasks = app.DB.tasks.filter(t => t.projectId !== p.id); }, 10);
+        assert.deepEqual([...args[0]], [...p.shots.map(s => s.id)]);
+        setTimeout(() => {
+          app.DB.tasks = app.DB.tasks.filter(t => t.projectId !== p.id);
+          p.shots.forEach(s => { s.imageUrl = 'frame'; });
+        }, 10);
+      }
+      if (name === 'submitVideoTasks') {
+        assert.deepEqual([...args[0]], [...p.shots.map(s => s.id)]);
+        p.shots.forEach(s => { s.videoUrl = 'video'; });
       }
       return Promise.resolve({state: {}, result: null});
     },
@@ -2307,4 +2373,427 @@ test('预览成片下载标明 preview、跨镜对白重排标出重对齐提示
   assert.doesNotMatch(a.pages.generate(p), /set-render-quality/);
   a.DB.ui.productionTab = 'video';
   assert.match(a.pages.generate(p), /set-render-quality/);
+});
+
+test('一键成片只提交缺失素材，并在失败、待复核或缺产物时中止', async () => {
+  for (const outcome of ['failed', 'held', 'missing']) {
+    const app = harness(), p = app.project();
+    p.shots = p.shots.slice(0, 2);
+    const [ready, missing] = p.shots;
+    ready.state = missing.state = 'locked';
+    ready.imageUrl = 'existing-frame';
+    missing.imageUrl = '';
+    app.DB.tasks = [];
+    app.remoteMode = () => true;
+    app.ensureTicker = () => {};
+    const calls = [];
+    app.remote.action = async (name, args) => {
+      calls.push(name);
+      assert.deepEqual([...args[0]], [missing.id]);
+      if (outcome !== 'missing') {
+        app.DB.tasks.push({id: 'new-failure', projectId: p.id, shotId: missing.id, state: outcome});
+      }
+      return {};
+    };
+    await assert.rejects(app.runOneClickFilm(), /关键帧.*「任务」页/);
+    assert.deepEqual(calls, ['submitTasks']);
+  }
+
+  const app = harness(), p = app.project();
+  p.shots.forEach(s => { s.state = 'locked'; s.imageUrl = 'frame'; s.videoUrl = ''; });
+  app.remoteMode = () => true;
+  app.ensureTicker = () => {};
+  const calls = [];
+  app.remote.action = async name => { calls.push(name); return {}; };
+  await assert.rejects(app.runOneClickFilm(), /视频尚未补齐.*「任务」页/);
+  assert.deepEqual(calls, ['submitVideoTasks']);
+});
+
+test('一键成片确认只启动一次，并提示保留浏览器标签页', async () => {
+  const app = harness();
+  let modal, finish, runs = 0;
+  app.openModal = cfg => { modal = cfg; };
+  app.runOneClickFilm = () => { runs++; return new Promise(resolve => { finish = resolve; }); };
+  app.ACTIONS['one-click-film']();
+  assert.match(modal.body, /请勿关闭或刷新浏览器标签页/);
+  const running = modal.onSubmit();
+  assert.equal(modal.onSubmit(), false);
+  assert.equal(runs, 1);
+  assert.equal(app.oneClickBusy, true);
+  finish();
+  await running;
+  assert.equal(app.oneClickBusy, false);
+});
+
+test('关闭弹窗会停止并卸载每个音视频元素', () => {
+  const nodes = new Map();
+  const app = harness(nodes);
+  const calls = [];
+  const media = ['video', 'audio'].map(tag => ({
+    pause: () => calls.push(`${tag}:pause`),
+    removeAttribute: attr => calls.push(`${tag}:${attr}`),
+    load: () => calls.push(`${tag}:load`),
+  }));
+  app.openModal({title: '试听', body: '<audio></audio><video></video>', submitLabel: null});
+  const modal = nodes.get('modal');
+  modal.querySelectorAll = selector => selector === 'video, audio' ? media : [];
+  app.closeModal();
+  assert.deepEqual(calls, ['video:pause', 'video:src', 'video:load', 'audio:pause', 'audio:src', 'audio:load']);
+  assert.equal(modal.innerHTML, '');
+  assert.equal(nodes.get('modal-mask').hidden, true);
+});
+
+test('灯箱闪切时模式按钮和闪切按钮都响应按住空格', () => {
+  const controls = new Map();
+  function control(id) {
+    const events = {};
+    return {...element(id), tagName: 'BUTTON', events, setAttribute() {},
+      addEventListener(name, handler) { events[name] = handler; }};
+  }
+  const viewer = {...control('dialog'), showModal() {}, querySelector(selector) {
+    if (!controls.has(selector)) controls.set(selector, control(selector));
+    return controls.get(selector);
+  }};
+  const app = harness(new Map(), {document: {
+    createElement: tag => tag === 'dialog' ? viewer : element(tag), body: {appendChild() {}},
+  }});
+  const first = {url: 'assets/harbor/01.webp', label: '主图'};
+  const second = {url: 'assets/harbor/02.webp', label: '第二张'};
+  const source = {closest: () => ({querySelectorAll: () => [first, second].map(dataset => ({dataset}))})};
+  app.ACTIONS['zoom-reference'](source, first);
+  const mode = {...control('flicker'), dataset: {mode: 'flicker'},
+    closest: selector => selector === '.viewer-modes' ? controls.get('.viewer-modes') : null};
+  controls.get('.viewer-modes').events.click({target: {closest: () => mode}});
+  const stage = controls.get('.viewer-stage');
+  for (const target of [mode, controls.get('.viewer-flicker-btn')]) {
+    let prevented = 0;
+    const event = {key: ' ', target, preventDefault: () => prevented++};
+    viewer.events.keydown(event);
+    assert.match(stage.innerHTML, /对比图 · 第二张/);
+    viewer.events.keyup(event);
+    assert.match(stage.innerHTML, /主图 · 主图/);
+    assert.equal(prevented, 2);
+  }
+  const closeBtn = {...control('close'), closest: () => null};
+  let closePrevented = 0;
+  viewer.events.keydown({key: ' ', target: closeBtn, preventDefault: () => closePrevented++});
+  assert.equal(closePrevented, 0);
+  assert.match(stage.innerHTML, /主图 · 主图/);
+});
+
+test('后台轮询与切回标签页更新状态，但播放和输入期间只刷新导航', async () => {
+  const listeners = {}, timeouts = new Map(), intervals = new Map(), nodes = new Map();
+  const media = {paused: false, ended: false};
+  const focused = {tagName: ''};
+  const app = harness(nodes, {
+    setTimeout(fn, ms) { timeouts.set(ms, fn); return {unref() {}}; },
+    setInterval(fn, ms) { intervals.set(ms, fn); return {unref() {}}; },
+    document: {activeElement: focused, addEventListener(name, fn) { listeners[name] = fn; }},
+  });
+  nodes.get('view').querySelectorAll = selector => selector === 'video, audio' ? [media] : [];
+  app.DB.datasource = 'server';
+  app.DB.server.config = {autopump: true};
+  app.remote.ready = true;
+  app.DB.tasks = [{id: 'running', state: 'running'}];
+  const snapshot = {tasks: [], charges: [], musicJobs: []};
+  app.remote.state = async () => snapshot;
+  app.applyState = state => { app.DB.tasks = state.tasks; app.DB.charges = state.charges; };
+  let renders = 0, navRenders = 0;
+  app.render = () => renders++;
+  app.renderNav = () => navRenders++;
+  app.watchAssetGenerations();
+  await timeouts.get(3000)();
+  assert.equal(app.DB.tasks.length, 0);
+  assert.equal(navRenders, 1);
+  assert.equal(renders, 0);
+
+  media.paused = true;
+  focused.tagName = 'TEXTAREA';
+  listeners.visibilitychange();
+  await new Promise(setImmediate);
+  assert.equal(navRenders, 2);
+  assert.equal(renders, 0);
+  focused.tagName = '';
+  intervals.get(1000)();
+  assert.equal(renders, 1);
+});
+
+test('音频页仅配乐任务变化时只刷新音乐面板，不触发延迟整页重绘', async () => {
+  const timeouts = new Map(), intervals = new Map(), nodes = new Map();
+  const media = {paused: false, ended: false};
+  const app = harness(nodes, {
+    setTimeout(fn, ms) { timeouts.set(ms, fn); return {unref() {}}; },
+    setInterval(fn, ms) { intervals.set(ms, fn); return {unref() {}}; },
+    document: {activeElement: {tagName: ''}, addEventListener() {}},
+  });
+  nodes.get('view').querySelectorAll = selector => selector === 'video, audio' ? [media] : [];
+  app.DB.datasource = 'server';
+  app.DB.server.config = {autopump: true};
+  app.remote.ready = true;
+  app.DB.ui.page = 'audio';
+  app.DB.musicJobs = [{id: 'bgm-1', status: 'queued'}];
+  const snapshot = {
+    tasks: app.DB.tasks,
+    charges: app.DB.charges,
+    projects: app.DB.projects,
+    uploads: app.DB.uploads,
+    musicJobs: [{id: 'bgm-1', status: 'done'}],
+  };
+  app.remote.state = async () => snapshot;
+  app.applyState = state => { app.DB.musicJobs = state.musicJobs || []; };
+  let renders = 0, musicRefreshes = 0;
+  app.render = () => renders++;
+  app.refreshMusicPanel = () => musicRefreshes++;
+  app.watchAssetGenerations();
+  await timeouts.get(3000)();
+  assert.equal(musicRefreshes, 1);
+  assert.equal(renders, 0);
+  media.paused = true;
+  intervals.get(1000)();
+  assert.equal(renders, 0);
+});
+
+test('同一页面重绘保留各滚动位置和下拉面板展开状态', () => {
+  const nodes = new Map(), outer = {...element(), scrollTop: 91, scrollLeft: 0};
+  const app = harness(nodes, {document: {querySelector: selector => selector === '.view' ? outer : null}});
+  const view = nodes.get('view');
+  const selectors = ['.queue-list', '.take-list', '.route-tasks .scroll-x'];
+  const summary = {textContent: '批量制作'};
+  const details = open => ({className: 'batch', open, querySelector: () => summary});
+  let groups, markup = 'first';
+  app.DB.ui.page = 'tasks';
+  app.pages.tasks = () => markup;
+  view.querySelectorAll = selector => groups?.[selector] || [];
+  app.render();
+  groups = Object.fromEntries(selectors.map((selector, i) => [selector, [{scrollTop: 12 + i, scrollLeft: 22 + i}]]));
+  groups.details = [details(true)];
+  Object.defineProperty(view, 'innerHTML', {set() {
+    groups = Object.fromEntries(selectors.map(selector => [selector, [{scrollTop: 0, scrollLeft: 0}]]));
+    groups.details = [details(false)];
+    outer.scrollTop = 0;
+  }});
+  markup = 'second';
+  app.render();
+  assert.equal(outer.scrollTop, 91);
+  selectors.forEach((selector, i) => assert.deepEqual(groups[selector][0], {scrollTop: 12 + i, scrollLeft: 22 + i}));
+  assert.equal(groups.details[0].open, true);
+});
+
+test('在线失败和待复核重试直达服务器，离线待复核复用原预占', async () => {
+  const app = harness(), p = app.project();
+  const task = {id: 'retry', projectId: p.id, state: 'held', sourceProvider: 'remote', reserve: 36};
+  app.DB.tasks = [task];
+  app.DB.datasource = 'server';
+  app.remote.ready = true;
+  app.ensureTicker = () => {};
+  const calls = [];
+  app.remote.action = async (name, args, pid) => { calls.push([name, ...args, pid]); return {}; };
+  let confirm;
+  app.confirmModal = (_title, text, onSubmit) => {
+    assert.match(text, /可能已经执行过/);
+    assert.doesNotMatch(text, /\*\*/);
+    confirm = onSubmit;
+  };
+  app.ACTIONS['retry-task'](null, {id: task.id});
+  assert.deepEqual(calls, []);
+  const request = confirm();
+  assert.equal(typeof request.then, 'function');
+  await request;
+  assert.equal(task.state, 'held');
+  task.state = 'failed';
+  await app.ACTIONS['retry-task'](null, {id: task.id});
+  assert.deepEqual(calls, [['retryTask', task.id, p.id], ['retryTask', task.id, p.id]]);
+
+  app.DB.datasource = 'offline';
+  task.state = 'held';
+  const {balance, frozen} = app.DB.ledger;
+  app.act.retryTask(task.id);
+  assert.equal(task.state, 'queued');
+  assert.equal(task.reserve, 36);
+  assert.equal(app.DB.ledger.balance, balance);
+  assert.equal(app.DB.ledger.frozen, frozen);
+});
+
+test('剧本对比使用未保存草稿，提取和重新分镜先保存', async () => {
+  const nodes = new Map(), listeners = {};
+  const app = harness(nodes, {
+    addEventListener(name, fn) { listeners[name] = fn; },
+    document: {querySelector: selector => ({value: selector.includes('diff-target') ? 'saved' : ''})},
+  });
+  const p = app.project();
+  nodes.set('diff-body', element('diff-body'));
+  p.script.versions = [{id: 'saved', label: '存档', layers: {...p.script.layers}}];
+  app.scriptDrafts[p.id] = {...p.script.layers, body: '只存在于未保存草稿中的对白'};
+  app.remoteMode = () => true;
+  const calls = [];
+  app.remote.action = async (name, args, pid) => { calls.push([name, args[0].body, pid]); return {}; };
+  app.act = {
+    diffScriptVersions() { assert.fail('未保存草稿比较不得发给服务端'); },
+    'extract-assets': async () => calls.push(['extract']),
+    'resplit-shots-v2': async () => calls.push(['resplit']),
+  };
+  await app.ACTIONS['diff-run']();
+  assert.match(nodes.get('diff-body').innerHTML, /只存在于未保存草稿中的对白/);
+  assert.deepEqual(calls, []);
+  assert.notEqual(p.script.layers.body, app.scriptDrafts[p.id].body);
+
+  let blocked = 0;
+  const unload = {preventDefault: () => blocked++};
+  listeners.beforeunload(unload);
+  await app.ACTIONS['extract-assets']();
+  assert.equal(app.scriptDrafts[p.id], undefined);
+  listeners.beforeunload(unload);
+  assert.equal(blocked, 1);
+  app.oneClickBusy = true;
+  listeners.beforeunload(unload);
+  assert.equal(blocked, 2);
+
+  p.shots.forEach(shot => { shot.imageUrl = ''; shot.videoUrl = ''; });
+  app.scriptDrafts[p.id] = {...p.script.layers, body: '重分镜前保存'};
+  await app.ACTIONS['resplit-shots-v2']();
+  assert.deepEqual(calls, [
+    ['saveScript', '只存在于未保存草稿中的对白', p.id], ['extract'],
+    ['saveScript', '重分镜前保存', p.id], ['resplit'],
+  ]);
+});
+
+test('任务表当前项目与全部项目都用语义列，长详情可折行', () => {
+  const app = harness(), p = app.project();
+  app.DB.tasks = [{id: 'column-test', shotId: p.shots[0].id, projectId: p.id,
+    kind: 'keyframe', state: 'failed', note: 'Task details go here'}];
+  for (const scope of ['current', 'all']) {
+    app.DB.ui.taskScope = scope;
+    const html = app.pages.tasks(p);
+    assert.match(html, /<td class="col-details">Task details go here/);
+    assert.match(html, /<td class="col-actions"><div class="row-actions">/);
+    assert.match(html, /<td class="col-nowrap">/);
+  }
+  const css = readFileSync(new URL('../comicdrama/web/assets/operations.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(css, /\.ops-task-results td:nth-/);
+  assert.match(css, /\.col-details\s*\{[^}]*white-space:\s*normal/);
+  assert.equal(app.actionLabel('reviewShotTake'), '保存审看结论');
+  assert.equal(app.actionLabel('decideVideoTake'), '更新视频候选');
+});
+
+test('删除镜头和已配音字幕需危险确认，未配音字幕可直接删除', async () => {
+  const nodes = new Map();
+  const app = harness(nodes, {document: {querySelector: () => null}}), p = app.project();
+  const shot = p.shots[0];
+  shot.imageUrl = 'frame'; shot.videoUrl = 'video';
+  p.audio.subtitles = [{id: 'voiced', audio_url: 'voice'}, {id: 'plain'}];
+  const removed = [];
+  app.act = {deleteShot: id => removed.push(id), deleteSubtitle: id => removed.push(id)};
+  app.ACTIONS['delete-shot'](null, {id: shot.id});
+  assert.match(nodes.get('modal').innerHTML, /关键帧和视频/);
+  assert.match(nodes.get('modal').innerHTML, /class="btn danger" data-act="modal-submit"/);
+  assert.deepEqual(removed, []);
+  await app.submitModal();
+  app.ACTIONS['delete-subtitle'](null, {id: 'voiced'});
+  assert.match(nodes.get('modal').innerHTML, /已有配音/);
+  assert.match(nodes.get('modal').innerHTML, /class="btn danger" data-act="modal-submit"/);
+  assert.deepEqual(removed, [shot.id]);
+  await app.submitModal();
+  app.ACTIONS['delete-subtitle'](null, {id: 'plain'});
+  assert.deepEqual(removed, [shot.id, 'voiced', 'plain']);
+});
+
+test('账户表单和弹窗单行输入可用 Enter，textarea 保留换行', async () => {
+  const listeners = {};
+  const submitButton = {disabled: false};
+  const app = harness(new Map(), {document: {
+    addEventListener(name, fn) { listeners[name] = fn; },
+    querySelector: selector => selector.includes('modal-submit') ? submitButton : null,
+  }});
+  const account = app.pages.account(app.project());
+  for (const action of ['login', 'register']) {
+    assert.match(account, new RegExp(`<form id="account-${action}-form">[\\s\\S]*?type="submit"[^>]*data-act="account-${action}"`));
+  }
+  app.account.me = {username: 'tester'};
+  assert.match(app.pages.account(app.project()), /<form id="account-password-form">[\s\S]*?type="submit"[^>]*data-act="account-password"/);
+  const calls = [];
+  for (const action of ['login', 'register', 'password']) {
+    const name = `account-${action}`;
+    app.ACTIONS[name] = () => calls.push(name);
+    const button = {dataset: {act: name}, disabled: false};
+    listeners.submit({target: {id: `${name}-form`, querySelector: () => button}, preventDefault() {}});
+  }
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, ['account-login', 'account-register', 'account-password']);
+
+  let submitted = 0, prevented = 0;
+  app.submitModal = () => submitted++;
+  function press(tagName, type, isComposing = false) {
+    listeners.keydown({key: 'Enter', isComposing, preventDefault: () => prevented++,
+      target: {tagName, type, closest: selector => selector === '#modal'}});
+  }
+  press('TEXTAREA', 'textarea');
+  press('INPUT', 'text', true);
+  press('INPUT', 'text');
+  assert.equal(submitted, 1);
+  assert.equal(prevented, 1);
+});
+
+test('无效 JSON 和在线导入失败保留弹窗与输入，成功后才关闭', async () => {
+  const nodes = new Map();
+  const input = {name: 'json', value: '{尚未完成'};
+  const app = harness(nodes, {document: {
+    querySelector: () => null,
+    querySelectorAll: selector => selector === '#modal [name]' ? [input] : [],
+  }});
+  const tips = [];
+  app.toast = text => tips.push(text);
+  app.remoteMode = () => true;
+  app.ACTIONS['import-data']();
+  await app.submitModal();
+  assert.equal(nodes.get('modal-mask').hidden, false);
+  assert.equal(input.value, '{尚未完成');
+  assert.match(tips.at(-1), /数据格式不正确/);
+  input.value = '{"version":1}';
+  app.importRemote = async () => { throw new Error('服务器拒绝了这份数据'); };
+  await app.submitModal();
+  assert.equal(nodes.get('modal-mask').hidden, false);
+  assert.equal(input.value, '{"version":1}');
+  assert.match(tips.at(-1), /服务器拒绝/);
+  app.importRemote = async doc => assert.equal(doc.version, 1);
+  await app.submitModal();
+  assert.equal(nodes.get('modal-mask').hidden, true);
+  assert.equal(tips.at(-1), '导入成功');
+});
+
+test('部署地址变更后重拉配置，清理素材后更新存储统计', async () => {
+  const nodes = new Map();
+  const address = {name: 'public_base_url', value: 'https://example.test/'};
+  const app = harness(nodes, {document: {
+    querySelectorAll: selector => selector === '#deploy-form [name]' ? [address] : [],
+  }});
+  app.remoteMode = () => true;
+  app.refreshState = () => null;
+  const saved = [];
+  app.remote.saveDeploy = async ({public_base_url}) => { saved.push(public_base_url); return {public_base_url}; };
+  app.remote.config = async () => ({deploy: {public_base_url: saved.at(-1)}, media: {files: 9, bytes: 900}});
+  await app.ACTIONS['save-deploy']();
+  assert.equal(app.DB.server.config.deploy.public_base_url, 'https://example.test');
+  address.value = '';
+  await app.ACTIONS['save-deploy']();
+  assert.equal(app.DB.server.config.deploy.public_base_url, '');
+  assert.match(nodes.get('toast').textContent, /首帧仍将直接上传到上游/);
+  assert.equal(app.applyDyn, undefined);
+  const p = app.project();
+  p.shots = [
+    {id: 's1', dur: 2, desc: 'a', size: '全景', videoUrl: 'a.mp4'},
+    {id: 's2', dur: 8, desc: 'b', size: '近景', videoUrl: 'b.mp4'},
+  ];
+  p.timeline.order = ['s1', 's2'];
+  const tlMarkup = app.pages.timeline(p);
+  assert.match(tlMarkup, /data-flex="2" data-span="002"/);
+  assert.match(tlMarkup, /data-flex="8" data-span="008"/);
+  let modal;
+  app.openModal = cfg => { modal = cfg; };
+  const storage = {files: 2, bytes: 200};
+  app.purgeMedia = async () => ({storage});
+  app.ACTIONS['purge-media']();
+  await modal.onSubmit({days: '7', mode: 'run'});
+  assert.equal(app.DB.server.config.media, storage);
+  app.ACTIONS['purge-media']();
+  assert.match(modal.note, /当前共 2 个文件/);
 });

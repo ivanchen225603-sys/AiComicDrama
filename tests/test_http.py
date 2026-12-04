@@ -20,7 +20,9 @@ import pytest
 from comicdrama.app import create_app
 from comicdrama.config import Settings
 from comicdrama.media_store import DramaMediaStore
+from comicdrama.providers.mock import MockDramaProvider
 from comicdrama.sample_media import prompt_with_settings, sample_audio_bytes
+from comicdrama.service import DramaService
 from tests.conftest import ROOT
 
 BASE = "/api/v1/drama"
@@ -754,6 +756,46 @@ async def test_unknown_action_owner_isolation_and_reset(client):
     reset = await session.post(f"{BASE}/reset")
     assert reset.status_code == 200
     assert reset.json()["ledger"]["balance"] == 980
+
+
+async def test_first_admin_import_restores_pricing_and_preview_keyframe(client, studio):
+    session, tmp_path = client
+    source = DramaService(tmp_path / "source.sqlite", MockDramaProvider(), autopump=False)
+    await source.start()
+    try:
+        p = project(await source.state("local"))
+        shot = p["shots"][0]
+        if shot["state"] != "locked":
+            await source.action("local", "toggleShotLock", [shot["id"]], p["id"])
+        await source.action("local", "submitTasks", [[shot["id"]], 1, "preview"], p["id"])
+        doc = await source.export_doc("local")
+    finally:
+        await source.close()
+
+    assert doc["tasks"][-1]["videoInput"] == {"quality": "preview"}
+    doc["pricing"]["qps"] = 2
+    assert studio.state.drama.store._fetchone("SELECT 1 FROM drama_pricing") is None
+    response = await session.post(f"{BASE}/import", json={"doc": doc})
+    assert response.status_code == 200, response.text
+    assert response.json()["pricing"]["qps"] == 2
+    exported = (await session.get(f"{BASE}/export")).json()
+    assert exported["tasks"][-1]["videoInput"] == {"quality": "preview"}
+
+
+@pytest.mark.parametrize("kind, quality", [("video", "preview"), ("keyframe", "draft")])
+async def test_import_rejects_invalid_quality_only_snapshot(client, kind, quality):
+    session, _ = client
+    p = project((await session.get(f"{BASE}/state")).json())
+    shot = p["shots"][0]
+    if shot["state"] != "locked":
+        await act(session, "toggleShotLock", shot["id"])
+    await act(session, "submitTasks", [shot["id"]], 1)
+    doc = (await session.get(f"{BASE}/export")).json()
+    task = doc["tasks"][0]
+    task.update(kind=kind, videoInput={"quality": quality})
+    response = await session.post(f"{BASE}/import", json={"doc": doc})
+    assert response.status_code == 400, response.text
+    assert "任务的视频输入快照无效" in response.json()["message"]
 
 
 async def test_reconcile_view_is_read_only(client):

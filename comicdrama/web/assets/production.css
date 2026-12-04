@@ -28,6 +28,39 @@
 .editing-tracks .track { min-width: 520px; gap: 0; }
 .editing-tracks .track-body { display: flex; flex: 1; min-width: 0; }
 .editing-tracks .track-body > * { min-width: 0; padding: 0; }
+.editing-tracks [data-flex] { flex: 1 1 0; }
+.editing-tracks [data-span] {
+  --h: 0; --t: 0; --u: 0;
+  flex-grow: calc(var(--h) * 100 + var(--t) * 10 + var(--u));
+}
+.editing-tracks [data-span^="1"] { --h: 1; }
+.editing-tracks [data-span^="2"] { --h: 2; }
+.editing-tracks [data-span^="3"] { --h: 3; }
+.editing-tracks [data-span^="4"] { --h: 4; }
+.editing-tracks [data-span^="5"] { --h: 5; }
+.editing-tracks [data-span^="6"] { --h: 6; }
+.editing-tracks [data-span^="7"] { --h: 7; }
+.editing-tracks [data-span^="8"] { --h: 8; }
+.editing-tracks [data-span^="9"] { --h: 9; }
+.editing-tracks [data-span-tens="1"] { --t: 1; }
+.editing-tracks [data-span-tens="2"] { --t: 2; }
+.editing-tracks [data-span-tens="3"] { --t: 3; }
+.editing-tracks [data-span-tens="4"] { --t: 4; }
+.editing-tracks [data-span-tens="5"] { --t: 5; }
+.editing-tracks [data-span-tens="6"] { --t: 6; }
+.editing-tracks [data-span-tens="7"] { --t: 7; }
+.editing-tracks [data-span-tens="8"] { --t: 8; }
+.editing-tracks [data-span-tens="9"] { --t: 9; }
+.editing-tracks [data-span$="1"] { --u: 1; }
+.editing-tracks [data-span$="2"] { --u: 2; }
+.editing-tracks [data-span$="3"] { --u: 3; }
+.editing-tracks [data-span$="4"] { --u: 4; }
+.editing-tracks [data-span$="5"] { --u: 5; }
+.editing-tracks [data-span$="6"] { --u: 6; }
+.editing-tracks [data-span$="7"] { --u: 7; }
+.editing-tracks [data-span$="8"] { --u: 8; }
+.editing-tracks [data-span$="9"] { --u: 9; }
+.editing-tracks [data-span="1000"] { flex-grow: 1000; }
 .editing-tracks .clip { border: 0; border-radius: 5px; box-shadow: inset -1px 0 0 rgba(14,15,17,.85); }
 .editing-tracks .clip > span { display: block; padding-inline: 7px; overflow: hidden; text-overflow: ellipsis; }
 .editing-tracks .clip.has-thumb {
@@ -38,9 +71,10 @@
   cursor: grab;
   overflow: hidden;
   background: #1a1b1f;
-  border: 1px solid rgba(255,179,68,.35);
+  outline: 1px solid var(--clip-outline, rgba(255,179,68,.35));
+  outline-offset: -1px;
 }
-.editing-tracks .clip.has-thumb.off { border-color: var(--line); }
+.editing-tracks .clip.has-thumb.off { --clip-outline: var(--line); }
 .editing-tracks .clip.has-thumb:active { cursor: grabbing; }
 .editing-tracks .clip-thumb {
   position: absolute;

@@ -244,6 +244,40 @@ async def test_rate_limiter_enforces_qps_and_concurrency():
     assert elapsed >= 0.05 * 5 * 0.7  # 6 个时隙，每个 0.05s，允许调度误差
 
 
+def test_rate_limiter_shares_slots_between_thread_event_loops():
+    import asyncio
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    limiter = RateLimiter(qps=100.0, concurrency=2)
+    start = threading.Barrier(6, timeout=5)
+    lock = threading.Lock()
+    active = peak = 0
+
+    async def enter():
+        nonlocal active, peak
+        async with limiter.slot():
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                await asyncio.sleep(0.08)
+            finally:
+                with lock:
+                    active -= 1
+
+    def worker():
+        start.wait()
+        asyncio.run(asyncio.wait_for(enter(), timeout=5))
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [pool.submit(worker) for _ in range(6)]
+        for future in futures:
+            future.result(timeout=7)
+    assert peak == 2
+    assert active == 0
+
+
 # ---------------------------------------------------------------- 官方视频通道（平铺提示词）
 
 

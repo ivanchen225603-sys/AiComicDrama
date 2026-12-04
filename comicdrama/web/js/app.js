@@ -20,6 +20,19 @@
 
   /* ---------------- 渲染 ---------------- */
   var lastNavMarkup;
+  var backgroundRenderPending = false;
+  var preservedScroll = [".queue-list", ".take-list", ".route-tasks .scroll-x"];
+
+  function scrollState(node){ return [node.scrollTop, node.scrollLeft]; }
+  function restoreScroll(node, state){
+    node.scrollTop = state[0];
+    node.scrollLeft = state[1];
+  }
+
+  function detailKey(node){
+    var summary = node.querySelector("summary");
+    return node.className + "|" + (summary ? summary.textContent : "");
+  }
   A.renderNav = function(){
     var mobile = "", html = "", count = inFlight().length;
     A.NAV_GROUPS.forEach(function(group){
@@ -54,6 +67,7 @@
     }).join("") || '<option>尚未选择项目</option>';
   };
   A.render = function(){
+    backgroundRenderPending = false;
     A.renderNav(); A.renderProjectSwitch();
     var p = A.pageById(A.DB.ui.page);
     var project = A.project();
@@ -82,14 +96,42 @@
     if(active && active.name && view.contains && view.contains(active)){
       keep = {name: active.name, start: active.selectionStart, end: active.selectionEnd};
     }
-    var outlineOpen = p.id === "script" && project && view.__project === project.id && view.querySelector && view.querySelector(".script-outline[open]");
-    view.__project = project && project.id;
+    var projectId = project && project.id;
+    var samePage = view.className === "wrap route-" + p.id && view.__project === projectId;
+    var sameShot = samePage && view.__shot === A.DB.ui.selectedShot;
+    var viewScroll = samePage && document.querySelector(".view");
+    var outerScroll = viewScroll && scrollState(viewScroll);
+    var details = new Map();
+    var scroll = [];
+    if(samePage && view.querySelectorAll){
+      scroll = preservedScroll.map(function(selector){
+        return Array.from(view.querySelectorAll(selector), scrollState);
+      });
+      view.querySelectorAll("details").forEach(function(node){
+        var key = detailKey(node);
+        if(!details.has(key)) details.set(key, []);
+        details.get(key).push(node.open);
+      });
+    }
+    view.__project = projectId;
+    view.__shot = A.DB.ui.selectedShot;
     view.className = "wrap route-" + p.id;
     view.innerHTML = html;
-    if(outlineOpen) view.querySelector(".script-outline").open = true;
     layoutSections(view,p.id);
-    A.applyDyn(view);
-    if((p.id === "storyboard" || p.id === "generate") && view.querySelector){
+    A.tickWaits(view);
+    if(samePage && view.querySelectorAll){
+      view.querySelectorAll("details").forEach(function(node){
+        var states = details.get(detailKey(node));
+        if(states && states.length) node.open = states.shift();
+      });
+      preservedScroll.forEach(function(selector, group){
+        view.querySelectorAll(selector).forEach(function(node, index){
+          if(scroll[group][index]) restoreScroll(node, scroll[group][index]);
+        });
+      });
+    }
+    if(viewScroll) restoreScroll(viewScroll, outerScroll);
+    if(!sameShot && (p.id === "storyboard" || p.id === "generate") && view.querySelector){
       var picked = view.querySelector('.take[aria-pressed="true"], .queue-shot[aria-pressed="true"]');
       if(picked){
         var strip = picked.parentElement;
@@ -105,7 +147,7 @@
       var again = view.querySelector('[name="' + keep.name + '"]');
       if(again && again.focus){
         try{
-          again.focus();
+          again.focus({preventScroll:true});
           if(typeof again.setSelectionRange === "function"
              && typeof keep.start === "number" && keep.start !== null){
             again.setSelectionRange(keep.start, keep.end);
@@ -197,7 +239,7 @@
           while(A.remoteMode() && (A.DB.server.config || {}).autopump === false && inFlight().length){
             // Another tab may already own the in-flight job; its worker will publish the result.
             if(A.DB.tasks.some(function(t){return t.state === "in_flight";})) break;
-            await serverAct("tick",[],A.DB.activeProjectId);
+            await serverAct("tick",[],A.DB.activeProjectId,true);
           }
         } catch(e){ A.toast((e && e.message) || "任务状态更新失败"); }
         finally { A._manualTick = false; }
@@ -212,12 +254,8 @@
       }
       var had = inFlight().length > 0;
       var still = A.act.tick();
-      A.renderNav();
-      var ae = document.activeElement;
-      var editing = ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName);
-      if(had && !editing) A.render();
-      if(!still && had){ clearInterval(A._ticker); A._ticker = null; A.render(); }
-      if(!still && !had){ clearInterval(A._ticker); A._ticker = null; }
+      if(had) renderBackground();
+      if(!still){ clearInterval(A._ticker); A._ticker = null; }
     }, 340);
   };
 
@@ -247,6 +285,20 @@
     var ae = document.activeElement;
     return !!(ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName || ""));
   }
+  function isMediaPlaying(){
+    var view = document.getElementById("view");
+    return view && view.querySelectorAll && Array.from(view.querySelectorAll("video, audio")).some(function(media){
+      return !media.paused && !media.ended;
+    });
+  }
+  function renderBackground(draw){
+    if(tabEditing() || isMediaPlaying()){
+      backgroundRenderPending = true;
+      A.renderNav();
+      return;
+    }
+    (draw || A.render)();
+  }
   function tabModalOpen(){
     var mask = document.getElementById("modal-mask");
     return !!(mask && mask.hidden === false);
@@ -275,7 +327,7 @@
       if(A.remoteMode()){
         A._tabApplying++;
         var done = function(){ A._tabApplying--; };
-        var pendingState = A.refreshState();
+        var pendingState = A.refreshState(renderBackground);
         if(pendingState && typeof pendingState.then === "function") pendingState.then(done, done);
         else done();
         return;
@@ -285,7 +337,7 @@
       var ui = A.DB.ui;
       A.load();
       if(ui && A.DB) A.DB.ui = ui;
-      A.render();
+      renderBackground();
     }
 
     if(typeof BroadcastChannel !== "undefined"){
@@ -303,8 +355,7 @@
     if(typeof document !== "undefined" && document.addEventListener){
       document.addEventListener("visibilitychange", function(){
         if(typeof document.visibilityState === "string" && document.visibilityState !== "visible") return;
-        if(!A.remoteMode() || tabEditing()) return;
-        A.refreshState();
+        if(A.remoteMode()) A.refreshState(renderBackground);
       });
     }
   };
@@ -401,7 +452,7 @@
     var list = inFlight().filter(function(t){return !t.settled;});
     if(!list.length) throw new Error("没有仍持有预占的在途任务；请先提交镜头生成");
     A.openModal({title:"注入提交故障",
-      note:"两种上游故障：响应丢失转 held（禁止自动重提，由**你自己**带原因释放）；"
+      note:"两种上游故障：响应丢失转 held（禁止自动重提，由你自己带原因释放）；"
         + "明确拒绝转 failed（任务未执行，预占自动退还，可用同一 task_id 重试）。",
       body:A.fSelect("选择任务", "taskId", list.map(function(t){
         return {value:t.id, label:t.id.slice(-10)+" · "+projectShotLabel(t)};
@@ -609,7 +660,9 @@
     var target = targetEl ? targetEl.value : "";
     box.innerHTML = '<div class="hint">正在对比…</div>';
     try {
-      var r = await A.act.diffScriptVersions(base, target);
+      var draft = A.scriptDrafts[A.project().id];
+      var r = draft && (!base || !target)
+        ? A.diffScriptVersionsLocally(base, target, draft) : await A.act.diffScriptVersions(base, target);
       box.innerHTML = diffHtml(r);
     } catch(e){
       box.innerHTML = '<div class="hint">对比失败，请稍后重试</div>';
@@ -806,7 +859,14 @@
     A.toast("已插入镜头 "+(A.project().shots.indexOf(s)+1));
   };
   A.ACTIONS["edit-shot"] = function(el,d){ modalShot(d.id); return false; };
-  A.ACTIONS["delete-shot"] = function(el,d){ A.act.deleteShot(d.id); A.toast("镜头已删除"); };
+  A.ACTIONS["delete-shot"] = function(el,d){
+    var shot = A.shotById(A.project(), d.id);
+    if(!shot) return false;
+    var media = [shot.imageUrl && "关键帧", shot.videoUrl && "视频"].filter(Boolean).join("和");
+    A.confirmModal("删除镜头", media ? "此镜头已生成" + media + "，删除后无法恢复。" : "删除后无法恢复此镜头。",
+      function(){ A.act.deleteShot(d.id); A.toast("镜头已删除"); }, {danger:true});
+    return false;
+  };
   A.ACTIONS["move-shot"] = function(el,d){
     A.act.moveShot(d.id, Number(d.dir));
     var w = A.subtitleAlignmentWarnings(A.project());
@@ -864,7 +924,7 @@
     if(!queued){
       if(noKey) A.toast("没有可提交的镜头：请先生成关键帧"
         + (busy ? "（另有 " + busy + " 个镜头已有在途任务）" : ""));
-      else if(pendingReview) A.toast("请在分镜页通过这 "+pendingReview+" 个镜头的首帧，再提交 14B");
+      else if(pendingReview) A.toast("请在分镜页通过这 "+pendingReview+" 个镜头的首帧，再生成视频");
       else if(busy) A.toast("这些镜头已有在途任务，请等完成后再提交");
       else A.toast("没有可提交的镜头");
       return;
@@ -889,12 +949,13 @@
 
      刻意用 A.remote.action（等服务端回包）而不是乐观本地执行：乐观路径会立刻返回，
      整条流水线会在服务端还没建任务时就冲进下一步。 */
-  function serverAct(name, args, projectId){
+  function serverAct(name, args, projectId, background){
     return A.remote.action(name, args, projectId || A.DB.activeProjectId, {
       timeout: A.timeoutFor(name)
     }).then(function(res){
       if(res && res.state) A.applyState(res.state);
-      A.render();
+      if(background) renderBackground();
+      else A.render();
       return res ? A.flattenResult(res.result) : null;
     });
   }
@@ -910,10 +971,39 @@
         });
         if(!active) return resolve(true);
         if(Date.now() - started > timeoutMs) return resolve(false);
-        setTimeout(function(){ Promise.resolve(A.refreshState()).then(tick, tick); }, 4000);
+        setTimeout(function(){ Promise.resolve(A.refreshState(renderBackground)).then(tick, tick); }, 4000);
       };
       tick();
     });
+  }
+
+  async function generateFilmMedia(pid, field, action, label, timeout){
+    var project = A.project(pid);
+    if(!project) throw new Error("项目已不存在");
+    var ids = project.shots.filter(function(shot){return !shot[field];}).map(function(shot){return shot.id;});
+    if(!ids.length) return;
+
+    var isVideo = field === "videoUrl";
+    function relevant(task){
+      return task.projectId === pid && ids.includes(task.shotId) && (task.kind === "video") === isVideo;
+    }
+    var previousFailures = new Set(A.DB.tasks.filter(function(task){
+      return relevant(task) && task.state === "failed";
+    }).map(function(task){return task.id;}));
+    A.toast("正在提交 " + ids.length + " 个镜头的" + label + "任务…");
+    await serverAct(action, isVideo ? [ids] : [ids, 1], pid, true);
+    A.ensureTicker();
+    if(!await waitForTasks(pid, timeout)) throw new Error(label + "等待超时，请到「任务」页查看");
+
+    project = A.project(pid);
+    if(!project) throw new Error("项目已不存在");
+    var failed = A.DB.tasks.some(function(task){
+      return relevant(task) && (task.state === "held" || (task.state === "failed" && !previousFailures.has(task.id)));
+    });
+    if(failed) throw new Error(label + "任务失败或待复核，请到「任务」页处理后再试");
+    if(project.shots.some(function(shot){return !shot[field];})){
+      throw new Error(label + "尚未补齐，请到「任务」页查看生成结果");
+    }
   }
 
   A.runOneClickFilm = async function(){
@@ -927,26 +1017,19 @@
     var drafts = project.shots.filter(function(s){ return s.state !== "locked"; });
     if(drafts.length) A.toast("正在锁定 " + drafts.length + " 个草稿镜头…");
     for(var i = 0; i < drafts.length; i++){
-      await serverAct("toggleShotLock", [drafts[i].id], pid);
+      await serverAct("toggleShotLock", [drafts[i].id], pid, true);
     }
 
-    if(plan.needKeyframes){
-      A.toast("正在提交 " + plan.needKeyframes + " 张关键帧…");
-      await serverAct("submitTasks", [null, 1], pid);
-      if(!await waitForTasks(pid, 20 * 60 * 1000)) throw new Error("关键帧等待超时，请到任务页查看");
-    }
-    if(plan.needVideos){
-      A.toast("正在提交 " + plan.needVideos + " 条视频…");
-      await serverAct("submitVideoTasks", [null], pid);
-      if(!await waitForTasks(pid, 40 * 60 * 1000)) throw new Error("视频等待超时，请到任务页查看");
-    }
+    await generateFilmMedia(pid, "imageUrl", "submitTasks", "关键帧", 20 * 60 * 1000);
+    await generateFilmMedia(pid, "videoUrl", "submitVideoTasks", "视频", 40 * 60 * 1000);
 
     A.toast("正在合成成片…");
-    await serverAct("preview-film", [], pid);
+    await serverAct("preview-film", [], pid, true);
     return true;
   };
 
   A.ACTIONS["one-click-film"] = function(){
+    if(A.oneClickBusy) return false;
     var project = A.project();
     var plan = A.filmPlan(project);
     if(!plan){ A.toast("没有可用的项目"); return false; }
@@ -960,20 +1043,24 @@
         + (step.cost ? step.cost + ' 积分' : '免费') + '</b></div>';
     }).join('');
     var note = plan.total > 0
-      ? '共约 <b>' + plan.total + ' 积分</b>。生成是异步的：跑完会自动合成，中途可以离开页面，进度在「任务」页。'
-      : '不需要额外积分（自带密钥 / 示例通道）。跑完会自动合成成片。';
+      ? '共约 <b>' + plan.total + ' 积分</b>。'
+      : '不需要额外积分（自带密钥 / 示例通道）。';
     A.openModal({
       title: '一键成片',
       note: '按顺序执行下列步骤；已经很新的步骤会自动跳过。',
       body: '<div class="plan-list">' + rows + '</div>'
-        + '<div class="hint mt8">' + note + '</div>',
+        + '<div class="hint mt8">' + note + '生成结束后会自动合成。中途可切换到工作台其他页面，'
+        + '但请勿关闭或刷新浏览器标签页。进度可在「任务」页查看。</div>',
       submitLabel: '开始',
       onSubmit: function(){
-        A.oneClickBusy = true; A.render();
-        A.runOneClickFilm()
+        if(A.oneClickBusy) return false;
+        A.oneClickBusy = true;
+        A.closeModal();
+        A.render();
+        return A.runOneClickFilm()
           .then(function(){ A.toast("成片已生成：到「审片与导出」下载"); })
           .catch(function(e){ A.toast("一键成片中断：" + ((e && e.message) || "未知错误")); })
-          .finally(function(){ A.oneClickBusy = false; A.render(); });
+          .finally(function(){ A.oneClickBusy = false; renderBackground(); });
       }
     });
     return false;
@@ -1046,20 +1133,29 @@
      held 是「上游可能已经执行过」，再提交一次就是**第二次花上游的钱**，
      所以 held 必须先确认，并把代价写在按钮与弹窗里。 */
   A.ACTIONS["retry-task"] = function(el, d){
-    var task = (A.DB.tasks || []).filter(function(t){ return t.id === d.id; })[0];
-    if(task && task.state==="held" && task.sourceProvider==="comfyui"){
-      if(!task.canRecover) throw new Error("没有可用于查询的远端回执，可核实后退回冻结积分");
-      return serverAct("retryTask",[d.id],task.projectId).then(function(){A.ensureTicker();A.toast("已排队查询原任务");});
-    }
-    if(!task || task.state !== "held"){
-      A.act.retryTask(d.id); A.ensureTicker(); A.toast("已重新提交");
+    var task = (A.DB.tasks || []).find(function(t){ return t.id === d.id; });
+    function retry(message){
+      function queued(){ A.ensureTicker(); A.toast(message); }
+      if(A.remoteMode()) return serverAct("retryTask", [d.id], task && task.projectId).then(queued);
+      A.act.retryTask(d.id);
+      queued();
       return false;
     }
+    if(A.remoteMode() && task && task.state === "held" && task.sourceProvider === "comfyui"){
+      if(!task.canRecover) throw new Error("没有可用于查询的远端回执，可核实后退回冻结积分");
+      return retry("已排队查询原任务");
+    }
+    if(!task || task.state !== "held"){
+      return retry("已重新提交");
+    }
     A.confirmModal("重试待复核任务",
-      "这条任务的结果未知：上游可能**已经执行过**。重试等于再提交一次，"
+      "这条任务的结果未知：上游可能已经执行过。重试等于再提交一次，"
         + "会产生第二次上游费用（自带密钥时由你的 Liblib 账户承担），而冻结的积分不变。"
         + "如果只是想把钱退回来，请改用「释放」。",
-      function(){ A.act.retryTask(d.id); A.ensureTicker(); A.toast("已重新排队"); });
+      function(){
+        var result = retry("已重新排队");
+        if(result !== false) return result;
+      });
     return false;
   };
   /* 批量重试失败项：只动 failed（上游明确拒绝、预占已退），不会碰 held。 */
@@ -1111,11 +1207,13 @@
       onSubmit:function(f){
         var days = Number(f.days);
         var dry = f.mode !== "run";
-        A.purgeMedia(days, dry).then(function(rep){
+        return A.purgeMedia(days, dry).then(function(rep){
+          var cfg = A.DB.server && A.DB.server.config;
+          if(rep && rep.storage && cfg){ cfg.media = rep.storage; A.save(); }
           A.toast((rep && rep.dry_run ? "可清理 " : "已清理 ")
             + (rep ? rep.files : 0) + " 个文件，" + (Math.round((rep ? rep.freed_bytes : 0)/1048576*10)/10) + " MB");
           A.render();
-        }).catch(function(e){ A.toast("清理失败：" + ((e && e.message) || "未知错误")); });
+        });
       }});
   }
   A.ACTIONS["purge-media"] = function(){ modalPurge(); return false; };
@@ -1195,7 +1293,14 @@
   A.ACTIONS["add-subtitle"] = function(){ return modalSubtitle(null); };
   A.ACTIONS["edit-subtitle"] = function(el,d){ return modalSubtitle(d.id); };
   A.ACTIONS["toggle-subtitle"] = function(el,d){ A.act.toggleSubtitle(d.id); };
-  A.ACTIONS["delete-subtitle"] = function(el,d){ A.act.deleteSubtitle(d.id); A.toast("字幕已删除"); };
+  A.ACTIONS["delete-subtitle"] = function(el,d){
+    var sub = A.project().audio.subtitles.find(function(item){ return item.id === d.id; });
+    if(!sub) return false;
+    function remove(){ A.act.deleteSubtitle(d.id); A.toast("字幕已删除"); }
+    if(!sub.audio_url) return remove();
+    A.confirmModal("删除字幕", "这条字幕已有配音，删除后将同时移除它在配音轨上的声音。", remove, {danger:true});
+    return false;
+  };
   async function saveProjectMix(el, upload){
     var project = A.project(), form = document.getElementById("bgm-form");
     if(!project || !form || (form.reportValidity && !form.reportValidity())) return;
@@ -1513,9 +1618,9 @@
     }
     return A.remote.saveDeploy({public_base_url:value}).then(function(r){
       return Promise.resolve(A.refreshState()).then(function(){
-        A.toast(r && r.public_base_url
+        return afterCredentials(r && r.public_base_url
           ? "已保存：" + r.public_base_url + "（立即生效）"
-          : "已清除对外地址，视频生成将不可用");
+          : "已清除对外地址（首帧仍将直接上传到上游）");
       });
     });
   };
@@ -1632,6 +1737,7 @@
   });
 
   A.ACTIONS["extract-assets"] = genGuard(async function(){
+    if(A.scriptDrafts[A.project().id]) await saveEditor();
     var r = await A.act["extract-assets"]();
     var count = (r && r.added) || 0;
     A.toast(count ? "已新增 " + count + " 项素材，请分别检查角色、场景和道具" : "本次没有新增素材");
@@ -1639,6 +1745,7 @@
 
   A.ACTIONS["resplit-shots-v2"] = genGuard(async function(){
     var run = async function(opts){
+      if(A.scriptDrafts[A.project().id]) await saveEditor();
       var r = opts ? await A.act["resplit-shots-v2"](opts) : await A.act["resplit-shots-v2"]();
       A.toast("分镜已更新，共 " + ((r && r.count) || 0) + " 个镜头");
     };
@@ -1687,7 +1794,7 @@
               && JSON.stringify(before.uploads) === JSON.stringify(state.uploads);
             A.applyState(state);
             if(audioOnly){ A.refreshMusicPanel(); if(tasksChanged) A.renderNav(); }
-            else if(tasksChanged || before.ui.page === "audio") A.render();
+            else if(tasksChanged || before.ui.page === "audio") renderBackground();
             if((A.DB.server.config || {}).autopump === false && inFlight().length) A.ensureTicker();
           }
         }
@@ -1974,12 +2081,15 @@
         if(A.remoteMode()){
           var doc;
           try { doc = JSON.parse(f.json); }
-          catch(e){ A.toast("数据格式不正确"); return; }
-          A.importRemote(doc).then(function(){ A.toast("导入成功"); })
-            .catch(function(e){ A.toast("导入失败：" + (e.message || "未知错误")); });
-        } else {
-          A.importJSON(f.json); A.toast("导入成功");
+          catch(e){ throw new Error("数据格式不正确，请检查 JSON"); }
+          return A.importRemote(doc).then(function(){ A.toast("导入成功"); });
         }
+        try { A.importJSON(f.json); }
+        catch(e){
+          if(e instanceof SyntaxError) throw new Error("数据格式不正确，请检查 JSON");
+          throw e;
+        }
+        A.toast("导入成功");
       }});
     return false;
   };
@@ -2010,6 +2120,12 @@
       window.addEventListener("hashchange", function(){
         var id = A.pageFromHash();
         if(id && id !== A.DB.ui.page){ A.DB.ui.page = id; A.save(); A.render(); }
+      });
+      window.addEventListener("beforeunload", function(e){
+        if(Object.keys(A.scriptDrafts).length || A.oneClickBusy){
+          e.preventDefault();
+          e.returnValue = "";
+        }
       });
     }
     document.addEventListener("click", function(e){
@@ -2042,7 +2158,13 @@
         voices[A.project().id] = e.target.value; A.save();
       }
     });
-    document.addEventListener("submit", function(e){ e.preventDefault(); });
+    document.addEventListener("submit", function(e){
+      e.preventDefault();
+      var form = e.target;
+      if(!/^account-(login|register|password)-form$/.test(form.id)) return;
+      var submit = e.submitter || form.querySelector('button[type="submit"][data-act]');
+      if(submit && !submit.disabled) dispatch(submit.dataset.act, submit, submit.dataset);
+    });
     var dragClip = null;
     function clearDragMarkers(){
       document.querySelectorAll(".editing-tracks .clip").forEach(function(n){
@@ -2105,7 +2227,14 @@
     document.addEventListener("dragend", function(){ clearDragMarkers(); dragClip = null; });
     document.addEventListener("keydown", function(e){
       if(e.key === "Escape"){ A.closeModal(); A.closeDrawer(); A.closeNav(); }
-      if(e.key !== "Tab" || !e.target.closest("#modal") || e.target.closest("dialog")) return;
+      var target = e.target;
+      if(!target || !target.closest || !target.closest("#modal") || target.closest("dialog")) return;
+      if(e.key === "Enter" && !e.isComposing && !e.repeat && target.tagName === "INPUT"
+         && /^(text|password|number|email|search|tel|url)$/.test(target.type)){
+        var submit = document.querySelector('#modal button[data-act="modal-submit"]');
+        if(submit && !submit.disabled){ e.preventDefault(); A.submitModal(); }
+      }
+      if(e.key !== "Tab") return;
       var stops = Array.from(document.querySelectorAll('#modal button,#modal a[href],#modal input,#modal select,#modal textarea,#modal summary'))
         .filter(function(node){return !node.disabled && node.tabIndex >= 0 && node.getClientRects().length;});
       var first = stops[0], last = stops[stops.length-1];
@@ -2118,6 +2247,7 @@
     /* 每秒更新「已等待」计时与顶部忙碌条；只改文字，不重绘页面。 */
     if(typeof setInterval === "function" && typeof document !== "undefined"){
       var waitTimer = setInterval(function(){
+        if(backgroundRenderPending && !tabEditing() && !isMediaPlaying()) A.render();
         A.tickWaits(document.getElementById("view"));
         var bar = document.getElementById("busybar");
         if(bar && A._busy && A._busy.length) bar.textContent = A.busyText();

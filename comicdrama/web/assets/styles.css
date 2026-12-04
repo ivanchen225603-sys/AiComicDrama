@@ -340,6 +340,11 @@ textarea{resize:vertical;min-height:88px;line-height:1.7;scrollbar-width:thin;sc
 td.amt{font-weight:600;color:var(--ink)} td.amt.pos{color:var(--ok)}
 p.confirm{margin:0;color:var(--ink-2)}
 .thumb{height:160px}
+.thumb[data-h="40"]{height:40px}
+.thumb[data-h="44"]{height:44px}
+.thumb[data-h="120"]{height:120px}
+.thumb[data-h="160"]{height:160px}
+.thumb[data-h="180"]{height:180px}
 .asset .thumb{flex:0 0 auto}
 
 /* ---------- 手感层：焦点、素材淡入、首屏骨架 ----------

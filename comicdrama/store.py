@@ -1406,8 +1406,15 @@ class DramaStore:
             if not isinstance(task, dict):
                 raise ValueError("tasks 每一项都必须是对象")
             source = task.get("videoInput", {})
+            keyframe_quality = (
+                task.get("kind") != "video"
+                and isinstance(source, dict)
+                and source.keys() == {"quality"}
+                and source["quality"] in ("preview", "final")
+            )
             if not isinstance(source, dict) or (
                 source
+                and not keyframe_quality
                 and (
                     not isinstance(source.get("frame"), str)
                     or (
@@ -1868,16 +1875,20 @@ class DramaStore:
         # 不跑迁移（迁移是 install() 的升级动作，不能在导入时替用户改价）。
         imported_video = normalize_video(pricing.get("video"))
         db.execute(
-            "UPDATE drama_pricing SET t2i=?,cap=?,qps=?,concurrency=?,video=?,pricing_stale=? "
-            "WHERE owner=?",
+            "INSERT INTO drama_pricing(owner,t2i,cap,qps,concurrency,video,migrated_from,"
+            "pricing_stale) VALUES(?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(owner) DO UPDATE SET t2i=excluded.t2i,cap=excluded.cap,"
+            "qps=excluded.qps,concurrency=excluded.concurrency,video=excluded.video,"
+            "pricing_stale=excluded.pricing_stale",
             (
+                owner,
                 int(pricing.get("t2i", PRICE_T2I)),
                 int(pricing.get("cap", cap_of(PRICE_T2I))),
                 float(pricing.get("qps", 1)),
                 int(pricing.get("concurrency", 5)),
                 imported_video,
+                str(pricing.get("migratedFrom") or MIGRATED_FROM_SEED),
                 1 if pricing_stale({"t2i": pricing.get("t2i"), "video": imported_video}) else 0,
-                owner,
             ),
         )
 

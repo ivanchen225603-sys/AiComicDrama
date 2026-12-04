@@ -281,7 +281,8 @@ function selfCheckCard(){
         : '<button class="btn primary" data-act="nav" data-page="qa">查看成片</button>') + '</div>'
       + coverArt(p,cover,"episode-art project-cover") + '</header>';
     var checklist = '<section class="episode-checklist"><header><h2>制作工作清单</h2>'
-      + '<button class="btn sm" data-act="one-click-film">' + A.icon("sparkle") + '一键成片</button></header><ol>'
+      + '<button class="btn sm" data-act="one-click-film"' + (A.oneClickBusy ? ' disabled' : '') + '>'
+      + A.icon("sparkle") + '一键成片</button></header><ol>'
       + A.STEPS.map(function(st,i){
         var current = i === next;
         return '<li><button class="episode-step' + (current ? ' current' : '') + (states[i] === "done" ? ' done' : '')
@@ -988,9 +989,19 @@ function selfCheckCard(){
   A.cueClock = function(sec){
     return String(Math.floor(sec / 60)).padStart(2,"0") + ":" + String(sec % 60).padStart(2,"0");
   };
+  function spanAttributes(start, end, total){
+    // 各轨道共用同一刻度。按边界取整后再相减，避免逐段取整让同一时刻错位。
+    var units = Math.min(total, 1000);
+    var width = Math.round(end / total * units) - Math.round(start / total * units);
+    var span = String(width).padStart(3, "0");
+    return ' data-span="' + span + '" data-span-tens="' + span[span.length - 2] + '"';
+  }
   function timedTracks(label, kind, cues, total){
     var lanes = [];
-    function gap(n){return n ? '<span aria-hidden="true" data-flex="' + n + '"></span>' : "";}
+    function gap(start, end){
+      return end > start ? '<span aria-hidden="true"' + spanAttributes(start, end, total)
+        + ' data-flex="' + (end - start) + '"></span>' : "";
+    }
     cues.map(function(c){
       return {start:A.cueSeconds(c.in),end:A.cueSeconds(c.out),text:c.text};
     }).filter(function(c){
@@ -999,15 +1010,15 @@ function selfCheckCard(){
       var lane = lanes.find(function(row){return row.end <= c.start;});
       if(!lane){lane = {end:0,html:""}; lanes.push(lane);}
       var end = Math.min(c.end,total);
-      lane.html += gap(c.start - lane.end) + '<span class="clip ' + kind + '" data-flex="' + (end - c.start)
-        + '" title="' + A.esc(A.cueClock(c.start) + "–" + A.cueClock(c.end) + " " + c.text)
+      lane.html += gap(lane.end, c.start) + '<span class="clip ' + kind + '" data-flex="' + (end - c.start) + '"'
+        + spanAttributes(c.start, end, total) + ' title="' + A.esc(A.cueClock(c.start) + "–" + A.cueClock(c.end) + " " + c.text)
         + '"><span>' + A.esc(c.text) + '</span></span>';
       lane.end = end;
     });
     if(!lanes.length) return '<div class="track"><div class="lbl">' + label + '</div><span class="track-empty">无' + label + '</span></div>';
     return lanes.map(function(row){
       return '<div class="track"><div class="lbl">' + label + '</div><div class="track-body">'
-        + row.html + gap(total - row.end) + '</div></div>';
+        + row.html + gap(row.end, total) + '</div></div>';
     }).join("");
   }
   function missingClipButton(p){
@@ -1070,16 +1081,19 @@ function selfCheckCard(){
       var sec = Math.round(total * r);
       return '<span>' + A.cueClock(sec) + '</span>';
     }).join("");
+    var pictureEnd = 0;
     h += card("时间线", '<div class="timeline editing-tracks">'
       + '<div class="track"><div class="lbl">画面</div><div class="track-body">'
       + order.map(function(id, i){
           var s = A.shotById(p, id);
+          var start = pictureEnd;
+          pictureEnd += Number(s.dur || 0);
           var thumb = s.imageUrl || (!s.videoUrl && sampleFrame(p, s));
           if(thumb === "assets/harbor/02.webp") thumb = "assets/harbor-letter.webp";
           return '<button class="clip' + (s.videoUrl ? '' : ' off') + (thumb ? ' has-thumb' : '')
             + '" draggable="true" data-clip-id="' + A.esc(id) + '" data-clip-index="' + i
-            + '" data-flex="' + A.esc(s.dur)
-            + '" data-act="goto-generate-shot" data-id="' + A.esc(id) + '" data-tab="video" title="' + A.esc(s.desc) + '">'
+            + '" data-flex="' + A.esc(s.dur) + '"' + spanAttributes(start, pictureEnd, total)
+            + ' data-act="goto-generate-shot" data-id="' + A.esc(id) + '" data-tab="video" title="' + A.esc(s.desc) + '">'
             + (thumb ? '<img class="clip-thumb" src="' + A.esc(thumb) + '" alt="" loading="lazy" draggable="false">' : '')
             + '<span class="clip-label">' + A.esc(shotLabel(p, id)) + ' · ' + A.esc(s.dur) + 's</span></button>';
         }).join("") + '</div></div>'
@@ -1087,7 +1101,7 @@ function selfCheckCard(){
         : '<div class="track"><div class="lbl">配音</div><span class="track-empty">从片头混入 · '
           + legacy.map(function(v){return A.esc(v.character);}).join("、") + '</span></div>')
       + timedTracks("字幕","s",p.audio.subtitles,total)
-      + '<div class="track"><div class="lbl">音乐</div>' + (p.audio.bgm.url ? '<div class="clip v" data-flex="1">'
+      + '<div class="track"><div class="lbl">音乐</div>' + (p.audio.bgm.url ? '<div class="clip v" data-flex="1"' + spanAttributes(0, total, total) + '>'
         + A.esc(p.audio.bgm.name || "背景音乐") + '</div>' : '<span class="track-empty">无音乐</span>') + '</div>'
       + '<div class="ruler">' + marks + '</div></div>',
       '<span class="hint">拖动画面片段可调整顺序</span>');
@@ -1326,11 +1340,13 @@ function selfCheckCard(){
           + A.esc(assetLabel ? assetLabel.name : "资产")+'</button>';
       }
       h += '<tr' + rowCls + '>'
-        + (showProject ? '<td>' + A.esc(proj ? proj.name : "—") + '</td>' : '')
-        + '<td>' + A.esc(target) + '</td><td>' + A.esc(type) + '</td><td>' + A.pill(state, status) + '</td>'
-        + '<td class="mw110">' + details
+        + (showProject ? '<td class="col-project">' + A.esc(proj ? proj.name : "—") + '</td>' : '')
+        + '<td>' + A.esc(target) + '</td><td class="col-nowrap">' + A.esc(type)
+        + '</td><td class="col-nowrap">' + A.pill(state, status) + '</td>'
+        + '<td class="col-details">' + details
         + (waiting && row.timestamp ? '<div class="wait" data-since="' + A.esc(row.timestamp) + '"></div>' : '')
-        + '</td><td>' + A.esc(timestamp) + '</td><td><div class="row-actions">' + actions + '</div></td></tr>';
+        + '</td><td class="col-nowrap">' + A.esc(timestamp) + '</td><td class="col-actions">'
+        + '<div class="row-actions">' + actions + '</div></td></tr>';
     });
     return h + '</tbody></table></div></div></div></div>';
   };
@@ -1557,9 +1573,8 @@ function selfCheckCard(){
         + A.fInput("原密码", "old", "", {type:"password", placeholder:"请输入当前密码"})
         + A.fInput("新密码", "next", "", {type:"password", placeholder:"至少 8 位字符"})
         + A.fInput("确认新密码", "confirm", "", {type:"password", placeholder:"再输入一次"})
-        + '</form>'
         + '<div class="hint">密码需为 8–128 位字符</div>'
-        + '<div class="btnbar"><button class="btn primary" data-act="account-password">保存新密码</button></div>';
+        + '<div class="btnbar"><button type="submit" class="btn primary" data-act="account-password">保存新密码</button></div></form>';
       h += '<div class="split ops-sections"><div>'
         + card("当前账号", A.kv([
             ["账号", name],
@@ -1577,15 +1592,13 @@ function selfCheckCard(){
     var loginForm = '<form id="account-login-form">'
       + A.fInput("账号", "username", "", {placeholder:"请输入账号"})
       + A.fInput("密码", "password", "", {type:"password", placeholder:"请输入密码"})
-      + '</form>'
-      + '<div class="btnbar"><button class="btn primary" data-act="account-login">登录</button></div>';
+      + '<div class="btnbar"><button type="submit" class="btn primary" data-act="account-login">登录</button></div></form>';
     var registerForm = '<form id="account-register-form">'
       + A.fInput("账号", "username", "", {placeholder:"3–64 位字母、数字或 _ . -"})
       + A.fInput("密码", "password", "", {type:"password", placeholder:"至少 8 位字符"})
       + A.fInput("确认密码", "confirm", "", {type:"password", placeholder:"再输入一次"})
-      + '</form>'
       + '<div class="hint">账号需为 3–64 位字母、数字或 _ . -；密码需为 8–128 位字符</div>'
-      + '<div class="btnbar"><button class="btn primary" data-act="account-register">注册</button></div>';
+      + '<div class="btnbar"><button type="submit" class="btn primary" data-act="account-register">注册</button></div></form>';
     h += '<div class="split ops-sections"><div>' + card("登录", loginForm)
       + '<details class="adv ops-register"><summary>注册新账号</summary>' + registerForm + '</details></div>'
       + card("当前访问", A.kv([

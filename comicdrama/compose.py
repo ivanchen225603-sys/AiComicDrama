@@ -320,11 +320,11 @@ def mux_args(
         + "alimiter=limit=0.98:level=false:latency=true[aout]"
     )
     args += ["-filter_complex", ";".join(filters), "-map", "0:v", "-map", "[aout]"]
-    if not reencode and srt_index is not None:
+    if mode == "soft" and srt_index is not None:
         args += ["-map", f"{srt_index}:s", "-c:s", "mov_text"]
     if reencode:
         # 顺序必须是「先缩放再烧字幕」：反过来字会跟着画面一起被缩小。
-        # 重编码时不能再 -map srt:s：字幕已经进画面，再封一条轨就是重复字幕。
+        # 只有烧录模式把字幕写进画面。软字幕随缩放后的视频一起封装。
         video_filters: list[str] = []
         scale = scale_filter(target)
         if scale:

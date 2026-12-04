@@ -260,6 +260,23 @@ def test_default_mode_keeps_stream_copy_and_soft_subtitle_mapping(tmp_path: Path
     assert args[-3:] == ["-t", "2.000", str(tmp_path / "out.mp4")]
 
 
+@pytest.mark.needs_ffmpeg
+@needs_ffmpeg
+@needs_probe
+@pytest.mark.parametrize("resolution", ["720p", "1080p"])
+def test_scaled_soft_export_keeps_mov_text_subtitle_track(tmp_path: Path, resolution: str):
+    base = _make_clip(tmp_path / "base.mp4", 1152, 1296)
+    output = tmp_path / "soft.mp4"
+    args = _mux(base, output, _write_srt(tmp_path / "subs.srt"), resolution=resolution)
+    assert ("-map", "1:s") in _pairs(args)
+    assert ("-c:s", "mov_text") in _pairs(args)
+    assert "-vf" in args
+    assert _video_size(output)[0] == int(resolution[:-1])
+    assert [
+        stream["codec_name"] for stream in _streams(output) if stream["codec_type"] == "subtitle"
+    ] == ["mov_text"]
+
+
 # ---------------------------------------------------------------- 烧录
 @needs_ffmpeg
 @needs_probe

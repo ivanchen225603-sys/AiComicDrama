@@ -81,7 +81,8 @@
       + (cfg.body || "")
       + '<div class="btnbar">'
       + '<button class="btn" data-act="close-modal">'+(cfg.submitLabel===null ? "关闭" : "取消")+'</button>'
-      + (cfg.submitLabel === null ? "" : '<button class="btn primary" data-act="modal-submit">'+A.esc(cfg.submitLabel||"保存")+'</button>')
+      + (cfg.submitLabel === null ? "" : '<button class="btn '+(cfg.danger ? 'danger' : 'primary')
+        +'" data-act="modal-submit">'+A.esc(cfg.submitLabel||"保存")+'</button>')
       + '</div>';
     A._modalSubmit = cfg.onSubmit || null;
     mask.hidden = false;
@@ -90,14 +91,21 @@
   };
   A.closeModal = function(){
     if(A.stopTakePreview) A.stopTakePreview();
+    var box = document.getElementById("modal");
+    box.querySelectorAll("video, audio").forEach(function(media){
+      media.pause();
+      media.removeAttribute("src");
+      media.load();
+    });
+    box.innerHTML = "";
     document.getElementById("modal-mask").hidden = true;
     A._modalSubmit = null;
     if(modalOpener && modalOpener.isConnected) modalOpener.focus({preventScroll:true});
     modalOpener = null;
   };
-  A.confirmModal = function(title, message, onYes){
+  A.confirmModal = function(title, message, onYes, options){
     A.openModal({title:title, body:'<p class="confirm">'+A.esc(message)+'</p>',
-                 submitLabel:"确认", onSubmit:function(){ return onYes(); }});
+                 danger:options && options.danger, submitLabel:"确认", onSubmit:function(){ return onYes(); }});
   };
   A.submitModal = async function(){
     if(!A._modalSubmit) { A.closeModal(); return; }

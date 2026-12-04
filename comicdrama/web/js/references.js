@@ -279,15 +279,17 @@
       if(event.key === "Escape"){ event.stopPropagation(); return; }
       var tag = event.target && event.target.tagName;
       if(tag === "SELECT" || tag === "INPUT") return;
+      var allowFlickerSpace = tag !== "BUTTON" || event.target === flickerBtn || (event.target.closest && event.target.closest(".viewer-modes"));
       if(event.key === "ArrowLeft"){ event.preventDefault(); step(-1); }
       else if(event.key === "ArrowRight"){ event.preventDefault(); step(1); }
-      else if(event.key === " " && mode === "flicker" && tag !== "BUTTON"){
+      else if(event.key === " " && mode === "flicker" && allowFlickerSpace){
         event.preventDefault();
         if(!flickerHold){ flickerHold = true; renderViewer(); }
       }
     });
     viewer.addEventListener("keyup", function(event){
       if(event.key === " " && mode === "flicker" && flickerHold){
+        event.preventDefault();
         flickerHold = false;
         renderViewer();
       }

@@ -52,8 +52,6 @@ App.ICONS = {
   image:'<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-8 8"/>',
   inbox:'<path d="M3 13h5l2 3h4l2-3h5"/><path d="M5 5h14l2 8v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-6z"/>'
 };
-/* 页面受 CSP style-src 'self' 约束，HTML 里的 style 属性会被浏览器丢弃。
-   动态尺寸一律写成 data-h / data-w / data-flex，渲染后由这里用 CSSOM 设置。 */
 /* 生成通常要多久（秒，下限 / 上限）。只用于给等待中的用户一个预期，不参与任何判定。 */
 App.TYPICAL_SECONDS = {
   "image-to-video":[120, 300], "generateAssetCandidates":[15, 60], "keyframe":[15, 60],
@@ -93,13 +91,6 @@ App.tickWaits = function(root){
     e.textContent = App.waitText(e.getAttribute("data-since"), e.getAttribute("data-action"));
   });
 };
-App.applyDyn = function(root){
-  if(!root || typeof root.querySelectorAll !== "function") return;
-  App.tickWaits(root);
-  root.querySelectorAll("[data-h]").forEach(function(e){ e.style.height = e.getAttribute("data-h") + "px"; });
-  root.querySelectorAll("[data-w]").forEach(function(e){ e.style.width = Math.max(0, Math.min(100, Number(e.getAttribute("data-w")) || 0)) + "%"; });
-  root.querySelectorAll("[data-flex]").forEach(function(e){ e.style.flex = (Number(e.getAttribute("data-flex")) || 1) + " 1 0"; });
-};
 App.icon = function(name){
   return '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true">' + (App.ICONS[name] || "") + '</svg>';
 };
@@ -115,7 +106,7 @@ App.ACTION_LABELS = {
   /* 批量视频提交、产物回退、版本对比同样会点亮顶部的忙碌条，
      漏了这三条就会把 diffScriptVersions 这种内部动作名印在页面上。 */
   "submitVideoTasks":"批量生成视频", "restoreShotMedia":"切换产物版本",
-  "diffScriptVersions":"版本对比"
+  "diffScriptVersions":"版本对比", "reviewShotTake":"保存审看结论", "decideVideoTake":"更新视频候选"
 };
 App.actionLabel = function(name){ return App.ACTION_LABELS[name] || name; };
 /* 关键帧单价：以服务端下发为准（自带 Liblib 密钥时为 0），离线态回落本地定价。 */
@@ -138,15 +129,13 @@ App.filmPlan = function(p){
   var cfg = (App.DB && App.DB.server && App.DB.server.config) || {};
   var keyPrice = App.keyframePrice() || 0;
   var videoPrice = App.priceOf("image-to-video") || 0;
-  var drafts = (p.shots || []).filter(function(s){ return s.state !== "locked"; });
-  var ready = (p.shots || []).filter(function(s){
+  var shots = p.shots || [];
+  var drafts = shots.filter(function(s){ return s.state !== "locked"; });
+  var ready = shots.filter(function(s){
     return s.state === "locked" || s.state === "dirty";
   });
-  var needKey = ready.filter(function(s){ return !s.imageUrl; }).length;
-  /* 视频数按「已锁定但还没有视频」算，**不看当前有没有关键帧**：
-     这一趟会先补关键帧，所以「还没图但也没视频」的镜头迟早也会出视频，
-     漏算它会让确认框里的总额比实际少一大截。 */
-  var needVideo = ready.filter(function(s){ return !s.videoUrl; }).length;
+  var needKey = shots.filter(function(s){ return !s.imageUrl; }).length;
+  var needVideo = shots.filter(function(s){ return !s.videoUrl; }).length;
   var steps = [];
   if(drafts.length) steps.push({
     key:"lock", label:"锁定 " + drafts.length + " 个草稿镜头", cost:0, detail:"锁定后才能生成"
@@ -164,7 +153,7 @@ App.filmPlan = function(p){
   var done = p.film && p.film.videoUrl && !p.film.stale;
   return {
     steps: steps, total: total, done: !!done,
-    shots: (p.shots || []).length, ready: ready.length, drafts: drafts.length,
+    shots: shots.length, ready: ready.length, drafts: drafts.length,
     needKeyframes: needKey, needVideos: needVideo, simulated: cfg.offline !== false
   };
 };

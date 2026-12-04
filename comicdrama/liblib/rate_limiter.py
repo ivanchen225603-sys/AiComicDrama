@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import random
+import threading
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -20,23 +22,49 @@ def bounded_backoff(attempt: int, *, base: float = 0.2, cap: float = 2.0) -> flo
 
 class RateLimiter:
     def __init__(self, *, qps: float = 1.0, concurrency: int = 5):
-        if qps <= 0 or type(concurrency) is not int or concurrency < 1:
+        if not math.isfinite(qps) or qps <= 0 or type(concurrency) is not int or concurrency < 1:
             raise ValueError("qps must be positive and concurrency a positive integer")
         self.qps = qps
         self.concurrency = concurrency
         self._interval = 1.0 / qps
-        self._semaphore = asyncio.Semaphore(concurrency)
-        self._gate = asyncio.Lock()
+        self._gate = threading.Lock()
+        self._active = 0
+        self._waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
         self._next_at = 0.0
 
     @asynccontextmanager
     async def slot(self) -> AsyncIterator[None]:
-        async with self._semaphore:
-            async with self._gate:
-                now = time.monotonic()
-                delay = max(0.0, self._next_at - now)
-                # 先预约时隙再 sleep，保证并发下仍严格满足 QPS。
-                self._next_at = max(now, self._next_at) + self._interval
-            if delay > 0:
+        loop = asyncio.get_running_loop()
+        while True:
+            with self._gate:
+                if self._active < self.concurrency:
+                    self._active += 1
+                    break
+                available = asyncio.Event()
+                waiter = (loop, available)
+                self._waiters.add(waiter)
+            try:
+                await available.wait()
+            finally:
+                with self._gate:
+                    self._waiters.remove(waiter)
+        try:
+            while True:
+                with self._gate:
+                    now = time.monotonic()
+                    delay = self._next_at - now
+                    if delay <= 0:
+                        self._next_at = now + self._interval
+                        break
                 await asyncio.sleep(delay)
             yield
+        finally:
+            with self._gate:
+                self._active -= 1
+                waiters = tuple(self._waiters)
+            for waiting_loop, available in waiters:
+                try:
+                    waiting_loop.call_soon_threadsafe(available.set)
+                except RuntimeError:
+                    # 等待者可能已取消，并在释放锁后关闭了它的事件循环。
+                    continue
