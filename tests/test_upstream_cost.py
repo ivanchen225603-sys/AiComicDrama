@@ -90,11 +90,13 @@ async def test_mock_records_no_upstream_cost_anywhere(tmp_path: Path) -> None:
     assert all(t["upstreamPoints"] is None for t in settled_tasks)
 
     drama = _drama(state)
-    assert drama["unknownUpstreamCount"] == len(charges), "NULL 一律计入「未知」"
+    count = len(charges) + len(settled_tasks)
+    assert drama["settledCharges"] == count
+    assert drama["unknownUpstreamCount"] == count, "NULL 一律计入「未知」"
     assert drama["upstreamPointsTotal"] == 0
     assert drama["marginPointsTotal"] == 0
-    assert f"已排除 {len(charges)} 笔" in drama["marginNote"]
-    assert drama["settledCost"] > 0, "售价照旧记账，不能因为上游未知就归零"
+    assert f"已排除 {count} 笔" in drama["marginNote"]
+    assert drama["settledCost"] == sum(row["cost"] for row in charges + settled_tasks)
 
 
 # ---------------------------------------------------------------- 2. 真值落库

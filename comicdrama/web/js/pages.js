@@ -45,19 +45,19 @@
   A.stepStates = function(p){
     var pts = projectTasks(p.id);
     var assets = ["characters","scenes","props"].reduce(function(n,k){ return n + p.assets[k].length; },0);
-    var lockedAssets = ["characters","scenes","props"].some(function(k){
-      return p.assets[k].some(function(a){ return a.locked || a.imageUrl; });
+    var readyAssets = assets > 0 && ["characters","scenes","props"].every(function(k){
+      return p.assets[k].every(function(a){ return !!a.imageUrl; });
     });
     var lockedShots = p.shots.filter(function(s){ return s.state === "locked"; }).length;
     var videos = p.shots.filter(function(s){ return s.videoUrl; }).length;
     var succeeded = pts.filter(function(t){ return t.state === "succeeded"; }).length;
     return [
       p.script.layers.body.trim() ? "done" : "todo",
-      p.script.frozenVersionId ? "done" : (p.script.versions.length ? "doing" : "todo"),
-      lockedAssets ? "done" : (assets ? "doing" : "todo"),
+      p.script.frozenVersionId && !p.script.dirtySinceFreeze ? "done" : (p.script.versions.length ? "doing" : "todo"),
+      readyAssets ? "done" : (assets ? "doing" : "todo"),
       (p.shots.length && lockedShots === p.shots.length) ? "done" : (p.shots.length ? "doing" : "todo"),
       (p.shots.length && videos === p.shots.length) ? "done" : ((succeeded || videos) ? "doing" : "todo"),
-      p.exports.length ? "done" : (filmUrlOf(p) ? "doing" : "todo")
+      p.exports.length && !(p.film && p.film.stale) ? "done" : (filmUrlOf(p) ? "doing" : "todo")
     ];
   };
   function stepBadge(st){
@@ -66,28 +66,32 @@
          : '<span class="badge b-p2">未开始</span>';
   }
 
-  /* BGM / 参考图上传面板。 */
-  A.uploadPanel = function(kind){
+  A.uploadForm = function(kind, assetType){
     var bgm = kind === "bgm";
-    var rows = A.uploads(kind);
     var accept = bgm
       ? "audio/mpeg,audio/wav,audio/ogg,audio/mp4,.mp3,.wav,.ogg,.m4a"
       : "image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp";
-    var h = '<div class="field"><label>' + (bgm ? "音频文件" : "图片文件") + '</label>'
+    var h = '<div class="field"><label for="upload-file-' + kind + '">' + (bgm ? "音频文件" : "图片文件") + '</label>'
       + '<input id="upload-file-' + kind + '" type="file" accept="' + accept + '"></div>';
     if(!bgm){
-      h += '<div class="grid g2"><div class="field"><label>类型</label><select id="upload-asset-type">'
-        + '<option value="characters">角色</option><option value="scenes">场景</option>'
-        + '<option value="props">道具</option></select></div>'
-        + '<div class="field"><label>名称</label>'
-        + '<input id="upload-asset-name" type="text" placeholder="默认使用文件名"></div></div>';
+      h += '<div class="grid g2"><div class="field"><label for="upload-asset-type">素材类型</label><select id="upload-asset-type">'
+        + A.ASSET_TYPES.map(function(t){return '<option value="'+t.key+'"'+(t.key===assetType?' selected':'')+'>'+A.esc(t.name)+'</option>';}).join("")
+        + '</select></div><div class="field"><label for="upload-asset-name">卡片名称</label>'
+        + '<input id="upload-asset-name" type="text" placeholder="留空使用文件名"></div></div>'
+        + '<p class="hint">可填写已有卡片的名称进行绑定。</p>'
+        + '<label class="asset-upload-confirm" id="asset-upload-confirm" hidden><input type="checkbox" id="asset-upload-replace">'
+        + '<span id="asset-upload-message"></span></label>';
     }
-    h += '<div class="btnbar tight"><button class="btn primary sm" data-act="upload-media" data-kind="'
+    return h + '<div class="btnbar tight"><button class="btn primary sm" data-act="upload-media" data-kind="'
       + kind + '">' + A.icon("upload") + (bgm ? "上传音乐" : "上传参考图") + '</button>'
       + '<span class="hint">' + A.esc(A.uploadLimitText(kind)) + '</span></div>';
-    if(rows.length){
-      h += '<div class="mt14">' + table('<th>文件</th><th class="num">大小</th><th>预览</th><th></th>',
-        rows.map(function(x){
+  };
+  function uploadRows(kind){
+    var rows = A.uploads(kind), bgm = kind === "bgm";
+    var currentUrl = bgm && A.project() && A.project().audio.bgm.url;
+    if(!rows.length) return "";
+    return table('<th>文件</th><th class="num">大小</th><th>预览</th><th><span class="sr-only">操作</span></th>',
+      rows.map(function(x){
           var preview = bgm
             ? A.audioTile(x.url)
             : '<div class="w72">' + A.mediaTile(x.url, "image", 1, 72, 44, "", "") + '</div>';
@@ -95,12 +99,14 @@
             + '<td class="num">' + Math.round(Number(x.bytes || 0) / 1024) + ' KB</td>'
             + '<td>' + preview + '</td>'
             + '<td><div class="row-actions">'
-            + (bgm ? '<button class="btn sm" data-act="use-upload-bgm" data-id="' + A.esc(x.id) + '">设为背景音乐</button>' : '')
+            + (bgm && currentUrl === x.url ? '<span class="badge b-ok">本项目正在使用</span>'
+              : bgm ? '<button class="btn sm" data-act="use-upload-bgm" data-id="' + A.esc(x.id) + '">设为背景音乐</button>' : '')
             + '<button class="btn sm danger" data-act="delete-upload" data-id="' + A.esc(x.id) + '">删除</button>'
             + '</div></td></tr>';
-        }).join("")) + '</div>';
-    }
-    return card(bgm ? "上传音乐" : "上传参考图", h);
+      }).join(""));
+  }
+  A.uploadPanel = function(kind){
+    return card("上传音乐", A.uploadForm(kind) + '<div class="mt14">' + uploadRows(kind) + '</div>');
   };
 
   /* ---------- 1 项目总览 ---------- */
@@ -153,13 +159,101 @@ function selfCheckCard(){
   return h;
 }
 
-A.pages.overview = function(p){
+  var failedCovers = new Map();
+
+  function demoArtwork(p){
+    return /^p-demo(?:-|$)/.test(p.id) && p.name === "雾港来信";
+  }
+
+  function episodeLabel(p){
+    var name = String(p.episodeTitle || "").trim();
+    var generic = /^(未命名(分集|剧集)?|第\s*[0-9０-９零〇一二三四五六七八九十百千万两]+\s*集)$/;
+    var label = "第 " + (p.season || 1) + " 季 · 第 " + (p.episode || 1) + " 集";
+    return name && name !== p.name && !generic.test(name) ? label + " · " + name : label;
+  }
+
+  // Older servers have no on-disk sample index in /config. Recover image provenance
+  // from their generation receipts, uploads and task history, never from badge text.
+  A.projectCoverImages = function(p){
+    var facts = (A.DB.server && A.DB.server.config && A.DB.server.config.cover_media) || {};
+    var images = new Set(), samples = new Set(), selected = new Set(), local = new Set();
+    function record(provider, payload){
+      if(!payload || (!provider && payload.sample !== true)) return;
+      var urls = [payload.image_url].concat(payload.image_urls || []);
+      if(payload.assetGeneration) urls.push(payload.assetGeneration.url);
+      if(Array.isArray(payload.assets)) payload.assets.forEach(function(asset){
+        if(asset && asset.sample === true && asset.url) samples.add(asset.url);
+        if(asset) urls.push(asset.url || asset.image_url);
+      });
+      var source = provider === "mock" || payload.sample === true ? samples : images;
+      urls.forEach(function(url){ if(url) source.add(url); });
+    }
+    (A.DB.media || []).forEach(function(m){
+      if(m.projectId === p.id) record(m.provider, m.payload);
+    });
+    (A.DB.charges || []).forEach(function(c){
+      if(c.projectId !== p.id || !c.result) return;
+      var provider = c.result.provider === "mock" ? "mock" : c.sourceProvider || c.result.provider;
+      record(provider, c.result.payload || c.result);
+    });
+    (A.DB.tasks || []).forEach(function(t){
+      if(t.projectId === p.id && t.kind !== "video") record(t.sourceProvider, {image_urls:t.frames});
+    });
+    (A.DB.uploads || []).forEach(function(u){ if(u.kind === "reference") images.add(u.url); });
+    function include(url){
+      if(!/^\/api\/v1\/drama\/assets\/[a-f0-9]{16}$/.test(url || "")) return;
+      if(facts[url] === "sample" || facts[url] === "missing" || samples.has(url)) return;
+      if(images.has(url)) selected.add(url);
+      else if(facts[url] === "image") local.add(url);
+    }
+    var shots = (p.shots || []).filter(function(s){ return !s.auditRejected; });
+    var byId = new Map(shots.map(function(s){ return [s.id,s]; }));
+    ((p.timeline && p.timeline.order) || []).forEach(function(id){
+      if(byId.has(id)) include(byId.get(id).imageUrl);
+    });
+    shots.forEach(function(s){ include(s.imageUrl); });
+    ["scenes","characters"].forEach(function(kind){
+      var items = ((p.assets && p.assets[kind]) || []).filter(function(a){ return !a.auditRejected; });
+      items.filter(function(a){ return a.locked; }).concat(items.filter(function(a){ return !a.locked; }))
+        .forEach(function(a){
+          include(a.imageUrl);
+          (a.referenceViews || []).forEach(function(v){ include(v.approved); });
+        });
+    });
+    local.forEach(function(url){ selected.add(url); });
+    if(demoArtwork(p)) selected.add("assets/harbor-letter.webp");
+    return Array.from(selected).filter(function(url){
+      var key = p.id + "|" + url, until = failedCovers.get(key);
+      if(until && until > Date.now()) return false;
+      if(until) failedCovers.delete(key);
+      return true;
+    });
+  };
+
+  function coverArt(p, url, classes){
+    return '<div class="' + classes + (url ? ' has-cover' : '') + '" aria-hidden="true">'
+      + A.icon("film") + (url ? '<img src="' + A.esc(url) + '" alt="" data-project-cover="'
+      + A.esc(p.id) + '">' : '') + '</div>';
+  }
+
+  A.projectCoverError = function(img){
+    if(!img || !img.dataset || !img.dataset.projectCover) return;
+    var p = A.DB.projects.find(function(project){ return project.id === img.dataset.projectCover; });
+    var frame = img.parentElement;
+    if(!p || !frame) return;
+    failedCovers.set(p.id + "|" + img.getAttribute("src"), Date.now() + 60000);
+    var next = A.projectCoverImages(p)[0];
+    if(next){ img.setAttribute("src",next); return; }
+    frame.classList.remove("has-cover");
+    var hero = frame.closest(".episode-cover");
+    if(hero) hero.classList.remove("has-cover");
+    img.remove();
+  };
+
+  A.pages.overview = function(p){
     var states = A.stepStates(p);
     var next = states.findIndex(function(s){ return s !== "done"; });
-    if(next < 0) next = 5;
     var locked = p.shots.filter(function(s){ return s.state === "locked"; }).length;
-    var videos = p.shots.filter(function(s){ return s.videoUrl; }).length;
-    var doneSteps = states.filter(function(s){ return s === "done"; }).length;
     var notes = ["一句话、小说或已有剧本","打磨三层剧本并定稿","角色、场景与道具形象","逐镜拆分并锁定",
                  "生成关键帧与视频","配音、剪辑与导出"];
     var h = "";
@@ -172,63 +266,47 @@ A.pages.overview = function(p){
       || !!(p.film && p.film.videoUrl);
     var freshProject = !p.exports.length && !hasMedia;
     if(A.DB.ui && !A.DB.ui.onboardDismissed && freshProject){
-      var guide = [
-        {t:"写剧本", sub:A.STEPS[0].name + " · " + A.STEPS[1].name,
-         d:"一句话、一段小说或已有剧本都能起稿，定稿后进入下一步。"},
-        {t:"提取角色", sub:A.STEPS[2].name,
-         d:"从剧本里抽出角色、场景与道具，逐个确认形象。"},
-        {t:"拆分分镜", sub:A.STEPS[3].name,
-         d:"逐镜拆分并锁定，锁定后就能生成关键帧与视频。"},
-        {t:"生成画面与成片", sub:A.STEPS[4].name + " · " + A.STEPS[5].name,
-         d:"关键帧、视频、配音、剪辑，最后合成并导出。"}
-      ];
-      h += card("第一次使用？按这四步走",
-        '<div class="guide">' + guide.map(function(g, i){
-          return '<div class="guide-step"><span class="n">' + (i + 1) + '</span>'
-            + '<div><b>' + A.esc(g.t) + '</b><small>' + A.esc(g.sub) + '</small>'
-            + '<p>' + A.esc(g.d) + '</p></div></div>';
-        }).join("") + '</div>'
-        + '<div class="hint mt8">每步右侧都有说明；完成一步会自动推进。</div>',
-        '<button class="btn primary sm" data-act="onboard-dismiss">知道了，开始创作</button>');
+      h += '<div class="banner overview-tip"><span>第一次制作短片？在「剧本」里写一句故事想法，就能开始起稿。</span>'
+        + '<button class="btn ghost sm" data-act="onboard-dismiss">知道了</button></div>';
     }
-    h += '<div class="hero' + (/^p-demo(?:-|$)/.test(p.id) ? ' demo-hero' : '') + '"><div><h1>' + A.esc(p.name) + '</h1>'
-      + '<p>第 ' + p.season + ' 季 · 第 ' + p.episode + ' 集 · ' + A.esc(p.episodeTitle) + ' · '
-      + A.esc(p.style) + ' · ' + A.esc(p.ratio) + '</p>'
-      + '<div class="meta"><div><b>' + doneSteps + ' / 6</b>完成步骤</div>'
-      + '<div><b>' + p.shots.length + '</b>分镜</div>'
-      + '<div><b>' + totalDur(p) + 's</b>时长</div>'
-      /* 「成片」的口径：合成过一部就算 1 部。exports 是**导出记录**，两者不是一回事——
-         之前直接显示 exports.length，于是「成片已经合好」还写着 0 成片。 */
-      + '<div><b>' + ((p.film && p.film.videoUrl) ? 1 : 0) + '</b>成片'
-      + (p.exports.length ? ' <span class="hint">已导出 ' + p.exports.length + '</span>' : '')
-      + '</div></div></div>'
-      + '<button class="btn hero-ghost" data-act="go-step" data-n="' + (next + 1) + '">继续创作：'
-      + A.esc(A.STEPS[next].name)
-      + '</button>'
-      + '<button class="btn primary" data-act="one-click-film">' + A.icon("sparkle")
-      + '一键成片</button></div>';
-    /* 一键成片是异步长任务：横幅让用户知道它还在跑（离开页面也不会中断）。 */
-    if(A.oneClickBusy){
-      h += A.banner("一键成片进行中：正在按顺序执行「锁定 → 关键帧 → 视频 → 合成」。"
-        + "可以离开这一页，进度与结果都在「任务」页。", "ok");
-    }
-    h += selfCheckCard();
-    h += '<div class="grid g4">'
-      + '<div class="stat"><div class="l">' + A.icon("grid") + '分镜锁定</div><div class="v">' + locked + ' / ' + p.shots.length + '</div>'
-      + '<div class="prog mt8"><i data-w="' + (p.shots.length ? locked / p.shots.length * 100 : 0) + '"></i></div></div>'
-      + '<div class="stat"><div class="l">' + A.icon("film") + '视频镜头</div><div class="v">' + videos + ' / ' + p.shots.length + '</div>'
-      + '<div class="prog mt8"><i data-w="' + (p.shots.length ? videos / p.shots.length * 100 : 0) + '"></i></div></div>'
-      + '<div class="stat"><div class="l">' + A.icon("users") + '角色与场景</div><div class="v">'
-      + (p.assets.characters.length + p.assets.scenes.length + p.assets.props.length) + '</div>'
-      + '<div class="hint">角色 ' + p.assets.characters.length + ' · 场景 ' + p.assets.scenes.length + ' · 道具 ' + p.assets.props.length + '</div></div>'
-      + '<div class="stat"><div class="l">' + A.icon("wallet") + '可用积分</div><div class="v">' + A.DB.ledger.balance + '</div>'
-      + '<div class="hint">冻结 ' + A.DB.ledger.frozen + '</div></div>'
-      + '</div><div class="gap16"></div>';
-    h += card("创作流程", '<div class="grid g6">' + A.STEPS.map(function(st, i){
-      return '<div class="flowstep' + (states[i] === "done" ? " done" : "") + '" data-act="go-step" data-n="' + st.n + '">'
-        + '<span class="n">' + (states[i] === "done" ? "✓" : st.n) + '</span>' + stepBadge(states[i])
-        + '<b>' + A.esc(st.name) + '</b><p>' + A.esc(notes[i]) + '</p></div>';
-    }).join("") + '</div>');
+    var demo = demoArtwork(p);
+    var characters = p.assets.characters;
+    var cover = A.projectCoverImages(p)[0];
+    var logline = (p.script.layers || {}).logline;
+    var hero = '<header class="episode-cover' + (cover ? ' has-cover' : '') + '">'
+      + '<div class="episode-intro"><span>' + A.esc(episodeLabel(p)) + '</span><h1>' + A.esc(p.name || "未命名项目") + '</h1>'
+      + (logline ? '<p>' + A.esc(logline) + '</p>' : '')
+      + (next >= 0 ? '<button class="btn primary" data-act="go-step" data-n="' + (next + 1) + '">继续' + A.esc(A.STEPS[next].name) + '</button>'
+        : '<button class="btn primary" data-act="nav" data-page="qa">查看成片</button>') + '</div>'
+      + coverArt(p,cover,"episode-art project-cover") + '</header>';
+    var checklist = '<section class="episode-checklist"><header><h2>制作工作清单</h2>'
+      + '<button class="btn sm" data-act="one-click-film">' + A.icon("sparkle") + '一键成片</button></header><ol>'
+      + A.STEPS.map(function(st,i){
+        var current = i === next;
+        return '<li><button class="episode-step' + (current ? ' current' : '') + (states[i] === "done" ? ' done' : '')
+          + '" data-act="go-step" data-n="' + st.n + '"' + (current ? ' aria-current="step"' : '') + '>'
+          + '<span class="step-number">' + (states[i] === "done" ? A.icon("check") : st.n) + '</span>'
+          + '<strong>' + A.esc(st.name) + '</strong><span class="step-note">' + A.esc(notes[i]) + '</span>'
+          + (current ? '<span class="step-continue">继续' + A.esc(st.name) + '</span>' : stepBadge(states[i]))
+          + '</button></li>';
+      }).join("") + '</ol></section>';
+    var details = '<aside class="episode-details" aria-label="本集资料"><section><h2>本集信息</h2><div class="episode-facts">'
+      + '<div>' + A.kv([["项目画风",p.style || "—"],["画幅",p.ratio || "—"],["分镜时长",p.shots.length ? totalDur(p) + " 秒" : "尚未分镜"],["分镜锁定", locked + " / " + p.shots.length]]) + '</div></div></section>'
+      + '<section><h2>主要角色</h2>'
+      + (characters.length ? characters.slice(0, 2).map(function(person){
+        var portrait = person.imageUrl || (demo && person.name === "林砚" ? "assets/harbor-letter.webp" : "");
+        return '<button class="episode-character" data-act="edit-asset" data-type="characters" data-id="' + A.esc(person.id) + '">'
+          + (portrait ? '<img src="' + A.esc(portrait) + '" alt="">' : A.icon("users"))
+          + '<span><b>' + A.esc(person.name) + '</b><small>' + A.esc(person.sub || "") + '</small></span></button>';
+      }).join("") : '<p class="hint">本集还没有角色。</p>')
+      + '<button class="btn sm" data-act="nav" data-page="assets">查看角色与场景</button></section>'
+      + '<section><h2>项目设置</h2>'
+      + '<button class="episode-shortcut" data-act="nav" data-page="credits">' + A.icon("wallet") + '积分与账单</button>'
+      + '<button class="episode-shortcut" data-act="nav" data-page="settings">' + A.icon("gear") + '项目设置</button>'
+      + '</section></aside>';
+    h = hero + checklist
+      + (A.oneClickBusy ? A.banner("一键成片进行中，可以前往任务页查看进度。","ok") : "")
+      + h + selfCheckCard();
     var film = filmUrlOf(p);
     if(film){
       /* 左侧播放器 + 右侧元信息：竖屏成片在宽卡片里两侧会空掉一大片，
@@ -250,7 +328,7 @@ A.pages.overview = function(p){
         + '</div></div>',
         '<button class="btn sm primary" data-act="nav" data-page="qa">审片与导出</button>');
     }
-    return h;
+    return '<div class="episode-overview"><div class="episode-main">' + h + '</div>' + details + '</div>';
   };
 
   /* ---------- 2 我的项目 ---------- */
@@ -259,35 +337,31 @@ A.pages.overview = function(p){
     var h = A.pageHead("我的项目", "共 " + live.length + " 个项目",
       '<button class="btn primary" data-act="new-project">' + A.icon("plus") + '新建项目</button>');
     if(!live.length){
-      h += A.empty('还没有项目。从一个想法开始，或者先看看示例项目。', "folder",
-        '<button class="btn primary" data-act="new-project">新建项目</button>');
+      h += A.empty('这里会显示制作中的项目。', "folder");
     }
     else {
-      h += '<div class="grid g3">';
-      live.forEach(function(x, i){
+      h += '<div class="project-library">';
+      live.forEach(function(x){
         var ts = projectTasks(x.id);
-        var cover = x.shots.filter(function(s){ return s.imageUrl; })[0];
+        var url = A.projectCoverImages(x)[0];
         var lockedN = x.shots.filter(function(s){ return s.state === "locked"; }).length;
-        h += '<div class="asset">'
-          + A.mediaTile(cover ? cover.imageUrl : /^p-demo(?:-|$)/.test(x.id) ? "assets/harbor-letter.webp" : "", "image", (i + 3) * 11, 300, 132, "", "")
-          + '<div class="meta"><div class="title"><b>' + A.esc(x.name) + '</b>'
-          + (x.id === p.id ? '<span class="badge b-brand">当前</span>' : '') + '</div>'
-          + '<small>第 ' + x.season + ' 季 · 第 ' + x.episode + ' 集 · ' + A.esc(x.episodeTitle) + '</small>'
+        h += '<article class="asset project-entry">'
+          + coverArt(x,url,"project-cover")
+          + '<div class="meta"><div class="title"><b>' + A.esc(x.name || "未命名项目") + '</b>'
+          + (p && x.id === p.id ? '<span class="badge b-brand">当前项目</span>' : '') + '</div>'
+          + '<small>' + A.esc(episodeLabel(x)) + '</small>'
           + '<div class="kv"><span>画风</span><b>' + A.esc(x.style) + ' · ' + A.esc(x.ratio) + '</b></div>'
           + '<div class="kv"><span>分镜</span><b>' + lockedN + ' / ' + x.shots.length + ' 已锁定</b></div>'
           + '<div class="kv"><span>任务</span><b>' + ts.length + '</b></div>'
           + '<div class="kv"><span>创建于</span><b>' + A.esc(x.createdAt) + '</b></div>'
           + '<div class="btnbar">'
-          + (x.id === p.id ? '<button class="btn sm primary" data-act="go-step" data-n="1">打开</button>'
-                           : '<button class="btn sm primary" data-act="switch-project" data-id="' + A.esc(x.id) + '">切换</button>')
+          + '<button class="btn sm primary" data-act="open-project" data-id="' + A.esc(x.id) + '">打开项目</button>'
+          + '<details class="project-options"><summary>管理项目</summary><div>'
           + '<button class="btn sm" data-act="copy-project" data-id="' + A.esc(x.id) + '">复制</button>'
           + '<button class="btn sm" data-act="archive-project" data-id="' + A.esc(x.id) + '">归档</button>'
           + '<button class="btn sm danger" data-act="delete-project" data-id="' + A.esc(x.id) + '">删除</button>'
-          + '</div></div></div>';
+          + '</div></details></div></div></article>';
       });
-      /* 只有一两个项目时右侧会空出一大片。放一张虚线「新建」卡：补白，也是入口。 */
-      h += '<button class="new-tile" data-act="new-project">' + A.icon("plus")
-        + '<b>新建项目</b><span class="hint">从一个想法、一篇小说开始</span></button>';
       h += '</div><div class="gap16"></div>';
     }
     var archived = A.DB.projects.filter(function(x){ return x.archived; });
@@ -303,17 +377,36 @@ A.pages.overview = function(p){
   };
 
   /* ---------- 3 项目设定 ---------- */
+  var outputSizes = [[1080,1920], [720,1280], [480,854]];
+  A.outputSpec = function(size, ratio){
+    var pair = outputSizes.find(function(s){ return String(s[0]) === String(size); });
+    if(!pair) return size;
+    var landscape = String(ratio).startsWith("16:9");
+    return (landscape ? pair[1] + " × " + pair[0] : pair[0] + " × " + pair[1]) + " / 24fps";
+  };
   A.pages.settings = function(p){
-    var h = A.pageHead("项目设定", "",
+    var specs = outputSizes.map(function(s){ return {value:String(s[0]), label:s[0] + "p / 24fps"}; });
+    var dimensions = /^(\d+)\s*[×x]\s*(\d+)\s*\/\s*24fps$/i.exec(p.res || "");
+    var known = dimensions && outputSizes.find(function(s){
+      return s[0] === Math.min(+dimensions[1], +dimensions[2]) && s[1] === Math.max(+dimensions[1], +dimensions[2]);
+    });
+    var selected = known ? String(known[0]) : /^480P 样片/.test(p.res) ? "480" : p.res || "1080";
+    if(!specs.some(function(s){ return s.value === selected; })) specs.push({value:selected,label:selected});
+    var h = A.pageHead("项目设定", p.name,
       '<button class="btn" data-act="restore-defaults">恢复默认</button>'
       + '<button class="btn primary" data-act="save-settings">保存</button>');
-    h += '<div class="split"><div class="card"><form id="settings-form"><div class="grid g2">'
+    h += '<div class="split ops-settings"><div class="card"><form id="settings-form"><fieldset><legend>项目与分集</legend><div class="grid g2">'
       + A.fInput("项目名称", "name", p.name)
       + A.fInput("分集标题", "episodeTitle", p.episodeTitle)
       + A.fSelect("题材", "genre", ["都市悬疑","古风","校园","科幻","家庭伦理"], p.genre)
-      + A.fSelect("画风", "style", ["精致国漫","2D 日式动漫","仿真人写实","复古武侠"], p.style)
+      + A.fInput("集数", "eps", p.eps, {type:"number",min:1})
+      + A.fInput("单集时长（秒）", "duration", p.duration, {type:"number",min:1})
+      + A.fInput("预算上限（积分）", "budget", p.budget, {type:"number",min:1})
+      + '</div></fieldset><fieldset><legend>画风与画幅</legend><div class="grid g2">'
+      + A.fSelect("画风", "style", A.PROJECT_STYLES, p.style)
       + A.fSelect("画面比例", "ratio", ["9:16 竖屏","16:9 横屏"], p.ratio)
-      + A.fSelect("输出规格", "res", ["1080 × 1920 / 24fps","720 × 1280 / 24fps","480P 样片（省积分）"], p.res)
+      + A.fSelect("生成分辨率", "res", specs, selected)
+      + '</div></fieldset><fieldset><legend>成片交付</legend><div class="grid g2">'
       /* 字幕与分辨率上限是交付格式，不是画面风格：改它只影响成片，不改分镜。
          subtitleMode = soft 走软字幕轨（播放器可关，不重新编码）；burn 烧进画面。 */
       + A.fSelect("成片字幕", "subtitleMode", [
@@ -325,11 +418,7 @@ A.pages.overview = function(p){
           {value:"720p", label:"720p（只缩不放）"},
           {value:"1080p", label:"1080p（只缩不放）"}
         ], p.outputResolution || "source")
-      + A.fInput("集数", "eps", p.eps, {type:"number",min:1})
-      + A.fInput("单集时长（秒）", "duration", p.duration, {type:"number",min:1})
-      + '<div class="span2">' + A.fInput("预算上限（积分）", "budget", p.budget,
-          {type:"number",min:1}) + '</div>'
-      + '</div>'
+      + '</div></fieldset>'
       /* 只缩不放是刻意的：示例素材长边本来就 720（9:16 实际 405×720），
          选 1080p 也不会变大。放大只会用假分辨率骗人，所以代码不做上采样。 */
       + '<div class="hint">分辨率只向下压、不放大：素材没到那个尺寸时，选项不会改变画质。</div>'
@@ -347,7 +436,8 @@ A.pages.overview = function(p){
   /* ---------- 4 剧本 ---------- */
   A.pages.script = function(p){
     var s = p.script, frozen = s.versions.filter(function(v){ return v.id === s.frozenVersionId; })[0];
-    var h = A.pageHead("剧本", frozen ? ("当前定稿：" + frozen.label) : "",
+    var layers = Object.assign({}, s.layers, A.scriptDrafts && A.scriptDrafts[p.id]);
+    var h = A.pageHead("剧本", frozen ? ("当前定稿：" + frozen.label) : "当前草稿",
       '<button class="btn" data-act="new-script-version">存为新版本</button>'
       + '<button class="btn" data-act="freeze-script">' + (frozen ? "重新定稿" : "定稿") + '</button>'
       + '<button class="btn primary" data-act="save-script">保存</button>');
@@ -355,19 +445,18 @@ A.pages.overview = function(p){
       h += '<div class="banner"><div>剧本在定稿后有改动，已锁定的分镜可能需要更新。</div>'
         + '<button class="btn sm" data-act="mark-dirty-script">标记受影响镜头</button></div>';
     }
-    h += '<div class="split-wide"><div class="card"><form id="script-form">'
-      + A.fTextarea("故事梗概", "logline", s.layers.logline, 3)
-      + A.fTextarea("分集大纲", "outline", s.layers.outline, 4)
-      + A.fTextarea("剧本正文", "body", s.layers.body, 14)
-      + '</form></div><div>';
-    h += card("AI 创作", '<div class="stack">'
-      + [["一句话生成剧本","输入一个创意，生成完整剧本","idea"],
-         ["小说改编","粘贴小说或长文，改编为剧本","novel"],
-         ["导入剧本","以已有剧本为基础继续创作","script"]].map(function(x){
-        return '<div class="pick-row">'
-          + '<div><b>' + A.esc(x[0]) + '</b><div class="hint">' + A.esc(x[1]) + '</div></div>'
-          + A.genBtn("开始", "creative-start", ' data-kind="' + A.esc(x[2]) + '"', "sm") + '</div>';
-      }).join("") + '</div>');
+    h += '<div class="script-workspace"><section class="script-manuscript card"><header class="card-head"><h2>'
+      + A.esc(p.episodeTitle || "本集剧本") + '</h2><span id="script-save-status" class="hint" role="status">'
+      + (A.scriptDrafts && A.scriptDrafts[p.id] ? '有未保存的修改' : '') + '</span></header>'
+      + '<form id="script-form"><details class="script-outline"><summary>故事梗概与分集大纲</summary>'
+      + A.fTextarea("故事梗概", "logline", layers.logline, 2)
+      + A.fTextarea("分集大纲", "outline", layers.outline, 4)
+      + '</details>' + A.fTextarea("剧本正文", "body", layers.body, 16, "可以直接写下第一场，或选择「一句话起稿」。")
+      + '</form></section><aside class="script-tools">';
+    h += card("创作起点", '<p class="hint">写下谁遇到了什么事，生成梗概、大纲和正文。</p>'
+      + '<div class="script-start-actions">' + A.genBtn("一句话起稿", "creative-start", ' data-kind="idea"', "primary")
+      + A.genBtn("改编小说", "creative-start", ' data-kind="novel"', "sm")
+      + A.genBtn("导入已有剧本", "creative-start", ' data-kind="script"', "sm") + '</div>');
     var last = p.lastResult || {};
     var lr = last.action === "script-doctor" ? last : ((last.byAction || {})["script-doctor"] || {});
     var doctor = "";
@@ -392,46 +481,113 @@ A.pages.overview = function(p){
             + '</div></div>';
         }).join(""),
       '<button class="btn sm" data-act="diff-versions">对比版本</button>');
-    h += '</div></div>';
+    h += '</aside></div>';
     return h;
   };
 
   /* ---------- 5 角色与场景 ---------- */
+  function assetGenerationStatus(charge){
+    var job = charge.result.assetGeneration;
+    var active = charge.state === "in_flight";
+    var id = A.esc(charge.id);
+    var text = '<strong>' + A.esc(A.assetGenerationLabel(charge)) + '</strong>';
+    if(active){
+      text += '<span data-since="' + A.esc(charge.createdAt) + '"></span>';
+      if(job.status === "reconnecting" && charge.upstreamTaskId && job.nextPoll){
+        text += '<span data-next-poll="' + A.esc(job.nextPoll) + '"></span>';
+      }
+      if(job.status === "reconnecting" && !charge.upstreamTaskId){
+        text += '<span>未收到远端任务编号，到期会自动退回冻结积分。</span>';
+      }
+    } else if(charge.state === "released"){
+      text += '<span>' + (job.status === "failed" ? A.esc(job.message) + '。' : '')
+        + (charge.cap ? '已退回 ' + A.esc(charge.cap) + ' 积分。' : '')
+        + (job.remoteMayRun && !job.url ? '远端可能仍在运行。' : '') + '</span>';
+    }
+    return '<div class="asset-generation"><div role="status">' + text + '</div>'
+      + '<div class="row-actions"><button class="btn sm ghost" data-act="asset-generation-details" data-id="'
+      + id + '">任务详情</button>'
+      + (active ? '<button class="btn sm ghost" data-act="stop-asset-generation" data-id="' + id
+        + '">结束等待</button>' : '') + '</div></div>';
+  }
+
   A.pages.assets = function(p){
-    var tab = A.DB.ui.assetTab, type = A.ASSET_TYPES.filter(function(x){ return x.key === tab; })[0];
-    var h = A.pageHead("角色与场景", "",
-      A.genBtn("从剧本提取", "extract-assets", "", "")
-      + '<button class="btn primary" data-act="add-asset" data-tab="' + tab + '">' + A.icon("plus") + '新增' + A.esc(type.name) + '</button>');
-    h += '<div class="library-layout"><nav class="tabs library-filters" aria-label="素材类别">' + A.ASSET_TYPES.map(function(x){
-      return '<button class="tab ' + (tab === x.key ? "on" : "") + '" data-act="asset-tab" data-tab="' + x.key + '">'
-        + A.esc(x.name) + ' · ' + A.assetByType(p, x.key).length + '</button>';
-    }).join("") + '</nav><div class="library-results">';
+    var type = A.ASSET_TYPES.find(function(x){ return x.key === A.DB.ui.assetTab; }) || A.ASSET_TYPES[0];
+    var tab = type.key;
+    var h = A.pageHead("角色与场景", "", A.genBtn("从剧本提取", "extract-assets", "", "")
+      + '<button class="btn" data-act="add-asset" data-tab="' + tab + '">' + A.icon("plus") + '新增' + A.esc(type.name) + '</button>'
+      + '<button class="btn primary" data-act="open-asset-upload" data-tab="' + tab + '">' + A.icon("upload") + '上传参考图</button>');
     var list = A.assetByType(p, tab);
-    if(!list.length) h += A.empty('还没有' + A.esc(type.name) + '，可以手动新增或从剧本提取。', "users",
-      '<button class="btn primary" data-act="extract-assets">从剧本提取</button>');
+    var filter = A.DB.ui.assetFilter || "all";
+    h += '<div class="asset-toolbar"><nav class="asset-tabs" aria-label="素材类别">' + A.ASSET_TYPES.map(function(x){
+      return '<button class="btn" aria-pressed="' + (tab === x.key) + '" data-act="asset-tab" data-tab="' + x.key + '">'
+        + A.esc(x.name) + ' <span>' + A.assetByType(p, x.key).length + '</span></button>';
+    }).join("") + '</nav>'
+      + (list.length ? '<label class="asset-filter">筛选<select id="asset-filter">' + [["all","全部素材"],["missing","缺基础图"],["locked","已锁定"],["review","待选图"]].map(function(option){
+        return '<option value="' + option[0] + '"' + (filter === option[0] ? ' selected' : '') + '>' + option[1] + '</option>';
+      }).join("") + '</select></label>' : '')
+      + (tab === "characters" && list.filter(function(a){return a.imageUrl;}).length >= 2
+        ? '<button class="btn sm" data-act="compare-characters">对比角色</button>' : '') + '</div>';
+    if(!list.length) h += A.empty('还没有' + A.esc(type.name) + '。可以上传图片建卡，也可以先从剧本提取。', "image");
     else {
-      h += '<div class="grid g3">';
+      var shown = 0;
+      h += '<div class="asset-grid">';
       list.forEach(function(a){
         var refs = A.refCount(p, tab, a.name);
         var busy = A.isBusy(p.id, "asset", a.id);
-        h += '<div class="asset">'
-          + A.mediaTile(a.imageUrl || "", "image", a.seed, 300, 170, "")
-          + '<div class="meta"><div class="title"><b>' + A.esc(a.name) + '</b>'
-          + (busy ? A.pill("running") : (a.locked ? '<span class="badge b-ok">已锁定</span>' : '<span class="badge b-p2">草稿</span>'))
-          + '</div><small>' + A.esc(a.sub || "") + '</small>'
-          + '<div class="hint">' + refs + ' 个镜头引用' + (a.voice && a.voice !== "—" ? ' · ' + A.esc(a.voice) : '') + '</div>'
-          + '<div class="btnbar">'
-          + A.genBtn(a.imageUrl ? "重新生成" : "生成形象", "gen-asset-candidates",
-              ' data-type="' + A.esc(tab) + '" data-id="' + A.esc(a.id) + '"' + (busy ? ' disabled' : ''), "sm primary")
-          + (tab!=="scenes"?A.referenceButton(tab,a.id):"")
+        var needsReview = (A.DB.charges || []).some(function(charge){
+          return charge.projectId === p.id && charge.target === "asset:" + a.id && charge.state === "pending_review";
+        });
+        var jobs = A.assetGenerations(p.id, a.id);
+        var latest = jobs[0];
+        var candidates = jobs.filter(function(c){
+          var job = c.result.assetGeneration;
+          return job.url && job.purpose !== "sheet";
+        });
+        var unread = candidates.find(function(c){ return !c.result.assetGeneration.decision; });
+        if((filter === "missing" && a.imageUrl) || (filter === "locked" && !a.locked) || (filter === "review" && !unread)) return;
+        shown++;
+        var sheetReady = latest && latest.result.assetGeneration.purpose === "sheet" && latest.result.assetGeneration.url;
+        var source = a.imageUrl || (a.referenceViews || []).map(function(r){return r.approved || r.pending;}).find(Boolean);
+        var queued = latest && latest.state === "in_flight";
+        var metadata = [a.sub === "已锁定锚点" || a.sub === "草稿" ? "" : a.sub,
+          refs ? refs + " 个镜头引用" : "尚未被镜头引用", a.voice && a.voice !== "—" && a.voice !== "未绑定" ? a.voice : ""];
+        h += '<article class="asset asset-library-card" id="asset-card-' + A.esc(a.id) + '" tabindex="-1" aria-label="'+A.esc(a.name)+'">'
+          + (a.imageUrl ? A.referenceZoomButton(a.imageUrl,a.name+"基础图","asset-cover")
+            : '<div class="asset-cover asset-cover-empty">'+A.icon("image")+'<span>暂无基础图</span></div>')
+          + '<div class="meta"><div class="title"><h2>' + A.esc(a.name) + '</h2>'
+          + (a.locked ? '<span class="badge b-ok">已锁定</span>' : '<span class="badge b-p2">草稿</span>')
+          + '</div><div class="hint">' + A.esc(metadata.filter(Boolean).join(" · ")) + '</div>'
+          + (needsReview ? '<div class="asset-generation"><strong>任务待复核</strong>'
+            + '<button class="btn sm" data-act="nav" data-page="tasks">去任务页处理</button></div>' : '')
+          + (latest && (latest.state !== "settled" || unread) ? assetGenerationStatus(latest) : "")
+          + '<div class="btnbar asset-card-actions">'
+          + (unread ? '<button class="btn sm primary" data-act="compare-asset-image" data-id="'
+            + A.esc(unread.id) + '">查看新图</button>' : '')
+          + (!unread && !queued && !busy && !needsReview ? (source && A.remoteMode() ? A.assetTemplateButton(tab,a.id,source,"","","primary")
+            : A.genBtn(tab === "characters" ? "生成形象" : tab === "scenes" ? "生成场景图" : "生成道具图", "gen-asset-candidates",
+                ' data-type="'+tab+'" data-id="'+A.esc(a.id)+'"', "sm primary")) : '')
+          + A.referenceButton(tab,a.id)
           + '<button class="btn sm" data-act="edit-asset" data-type="' + tab + '" data-id="' + A.esc(a.id) + '">编辑</button>'
+          + (sheetReady ? '<button class="btn sm" data-act="character-sheet" data-id="'+A.esc(a.id)+'">查看设定板</button>' : '')
+          + '</div><details class="asset-more"><summary>更多操作</summary><div class="btnbar">'
+          + (source && (unread || queued || busy) ? A.assetTemplateButton(tab,a.id,source) : "")
+          + (source ? A.genBtn("按描述重新生成", "gen-asset-candidates",
+            ' data-type="'+tab+'" data-id="'+A.esc(a.id)+'"'+(busy||queued||needsReview?' disabled':''), "sm") : '')
+          + (latest && latest.state === "settled" && !unread ? '<button class="btn sm" data-act="asset-generation-details" data-id="'+A.esc(latest.id)+'">任务详情</button>' : '')
+          + (candidates.length ? '<button class="btn sm" data-act="asset-image-history" data-id="'
+            + A.esc(a.id) + '">图片历史</button>' : '')
+          + (tab==="characters" && !sheetReady ? '<button class="btn sm" data-act="character-sheet" data-id="'
+            + A.esc(a.id) + '">角色设定板</button>' : "")
           + '<button class="btn sm" data-act="toggle-asset-lock" data-type="' + tab + '" data-id="' + A.esc(a.id) + '">' + (a.locked ? "解锁" : "锁定") + '</button>'
           + '<button class="btn sm danger" data-act="delete-asset" data-type="' + tab + '" data-id="' + A.esc(a.id) + '">删除</button>'
-          + '</div></div></div>';
+          + '</div></details></div></article>';
       });
-      h += '</div><div class="gap16"></div>';
+      h += '</div>';
+      if(!shown) h += A.empty("当前类别没有符合条件的素材。", "image", '<button class="btn sm" data-act="clear-asset-filter">查看全部</button>');
     }
-    h += A.uploadPanel("reference") + "</div></div>";
+    var uploads = uploadRows("reference");
+    if(uploads) h += '<details class="asset-upload-history"><summary>参考图上传记录</summary>'+uploads+'</details>';
     return h;
   };
 
@@ -443,15 +599,16 @@ A.pages.overview = function(p){
   }
 
   A.pages.storyboard = function(p){
-    var tools = '<button class="btn sm" data-act="resplit-shots">按剧本更新</button>'
-      + A.genBtn("AI 重新分镜", "resplit-shots-v2", "", "sm")
-      + '<button class="btn sm accent" data-act="add-shot">' + A.icon("plus") + '新增镜头</button>';
+    var hasScript = !!p.script.layers.body.trim();
+    var tools = '<button class="btn sm" data-act="add-shot">' + A.icon("plus") + '新增镜头</button>';
+    if(p.shots.length && hasScript) tools += A.genBtn("按剧本重新分镜", "resplit-shots-v2", "", "sm");
     if(A.DB.datasource === "server" && p.shots.length) tools += '<button class="btn sm" data-act="export-animatic">导出首帧预演</button>';
-    if(!p.shots.length) return A.pageHead("分镜", "", tools) + A.empty("还没有镜头，可新增镜头或从剧本拆分。", "grid");
+    if(!p.shots.length) return A.pageHead("分镜", "", tools) + A.empty(
+      hasScript ? "剧本已就绪，可以拆成第一版分镜。" : "写下故事后可以按剧本拆镜，也可以手动新增第一个镜头。", "grid",
+      hasScript ? A.genBtn("从剧本拆分分镜","resplit-shots-v2","","primary")
+        : '<button class="btn primary" data-act="nav" data-page="script">去写剧本</button>');
 
-    var s = A.shotById(p, A.DB.ui.selectedShot)
-      || p.shots.find(function(shot){ return /^S2(?:-|$)/.test(shot.id) && /^p-demo(?:-|$)/.test(p.id); })
-      || p.shots[0];
+    var s = A.shotById(p, A.DB.ui.selectedShot) || p.shots[0];
     var idx = p.shots.indexOf(s);
     var id = A.esc(s.id);
     var number = String(idx + 1).padStart(2, "0");
@@ -492,14 +649,16 @@ A.pages.overview = function(p){
       return '<button class="btn sm" aria-label="' + label + '" data-act="select-shot" '
         + (neighbor ? 'data-id="' + A.esc(neighbor.id) + '"' : 'disabled') + '>' + (offset < 0 ? '‹' : '›') + '</button>';
     }
-    return (warns.length ? A.banner(warns.map(A.esc).join("<br>")) : "")
+    return A.pageHead("分镜", p.shots.length + " 个镜头 · " + totalDur(p) + " 秒", tools)
+      + (warns.length ? '<details class="continuity-summary"><summary>连续性提示 · ' + warns.length + ' 条</summary><ul>'
+        + warns.map(function(w){return '<li>' + A.esc(w) + '</li>';}).join("") + '</ul></details>' : "")
       + '<div class="director"><div class="cut-column"><section class="monitor" aria-label="镜头预览"><div class="monitor-image">'
       + media + '</div>' + videoChecks + '<div class="monitor-bar"><button class="btn sm" data-act="preview-board" data-id="' + id + '">'
       + (A.boardPlaying ? "暂停" : "连播分镜") + '</button><b>镜头 ' + number + '</b><span>'
       + A.esc(s.dur) + ' 秒</span><progress aria-label="镜头位置" value="' + (idx + 1) + '" max="' + p.shots.length + '"></progress><small>'
       + (s.videoUrl ? "视频预览" : s.imageUrl ? "关键帧" : refImage ? "示例参考图" : "待生成") + '</small></div></section>'
-      + '<section class="reel"><div class="reel-head"><h2>分镜 <small>' + p.shots.length + ' 镜头 · 共 ' + totalDur(p)
-      + ' 秒</small></h2><div class="btnbar tight">' + tools + '</div></div><div class="take-list">' + strip + '</div></section></div>'
+      + '<section class="reel"><div class="reel-head"><h2>镜头顺序</h2><small>当前 ' + (idx + 1) + ' / ' + p.shots.length
+      + '</small></div><div class="take-list">' + strip + '</div></section></div>'
       + '<aside class="inspector"><header>镜头设置</header><div class="inspect-body"><div class="inspect-title"><h1>'
       + A.icon("film") + '镜头 ' + number + '</h1><div>' + selectNeighbor(-1,"上一镜") + selectNeighbor(1,"下一镜") + '</div></div>'
       + A.kv([["时长", s.dur + " 秒"], ["景别", s.size], ["运镜", s.move], ["角色 / 场景", (s.refs || []).map(function(r){return r.replace(/^@[^:]*:/,"");}).join(" · ") || "—"],
@@ -515,8 +674,8 @@ A.pages.overview = function(p){
       + '<button class="btn primary render-shot" data-act="goto-generate-shot" data-id="' + id + '">' + A.icon("sparkle") + '生成画面</button>'
       + '<details class="shot-more"><summary>镜头管理</summary><div class="btnbar">'
       + '<button class="btn sm" data-act="insert-shot-before" data-id="' + id + '">在前面插入</button>'
-      + '<button class="btn sm" data-act="move-shot" data-dir="-1" data-id="' + id + '">前移</button>'
-      + '<button class="btn sm" data-act="move-shot" data-dir="1" data-id="' + id + '">后移</button>'
+      + '<button class="btn sm" data-act="move-shot" data-dir="-1" data-id="' + id + '"' + (idx === 0 ? ' disabled' : '') + '>前移</button>'
+      + '<button class="btn sm" data-act="move-shot" data-dir="1" data-id="' + id + '"' + (idx === p.shots.length - 1 ? ' disabled' : '') + '>后移</button>'
       + '<button class="btn sm danger" data-act="delete-shot" data-id="' + id + '">删除</button></div></details></div></aside></div>';
   };
 
@@ -524,22 +683,29 @@ A.pages.overview = function(p){
   A.pages.generate = function(p){
     var pts = projectTasks(p.id);
     var t2i = A.keyframePrice();
+    var heldTargets = new Set(A.pendingChargesAll().filter(function(c){return c.projectId === p.id;})
+      .map(function(c){return c.target;}));
     if(!p.shots.length) return A.pageHead("画面生成","") + A.empty("请先创建分镜。","grid",
       '<button class="btn" data-act="nav" data-page="storyboard">去画分镜</button>');
     var failedTasks = pts.filter(function(task){return task.state === "failed";});
     var attention = pts.find(function(task){return ["queued","running","held","failed"].includes(task.state);});
     var realChannel = (A.DB.server.config || {}).offline === false;
     var selected = A.shotById(p, A.DB.ui.selectedShot)
-      || p.shots.find(function(shot){return shot.auditRejected || A.isBusy(p.id,"shot",shot.id);})
+      || p.shots.find(function(shot){return shot.auditRejected || A.isBusy(p.id,"shot",shot.id) || heldTargets.has("shot:" + shot.id);})
       || (attention && A.shotById(p, attention.shotId))
-      || p.shots.find(function(shot){return sampleFrame(p,shot) === "assets/harbor/02.webp";}) || p.shots[0];
+      || p.shots[0];
     var video = A.DB.ui.productionTab === "video";
-    var h = '<div class="production"><aside class="shot-queue"><header><h2>制作镜头 <small>(' + p.shots.length
+    var missing = A.shotsWithoutVideo(p);
+    var h = A.pageHead("画面生成", "关键帧 " + p.shots.filter(function(s){return s.imageUrl;}).length + " / " + p.shots.length
+      + " · 镜头视频 " + (p.shots.length - missing) + " / " + p.shots.length,
+      '<button class="btn" data-act="nav" data-page="storyboard">返回分镜</button>')
+      + '<div class="production"><aside class="shot-queue"><header><h2>制作镜头 <small>(' + p.shots.length
       + ')</small></h2><span>分镜顺序</span></header><div class="queue-list">';
     p.shots.forEach(function(shot,i){
       var preview = shot.imageUrl || sampleFrame(p,shot);
       var task = pts.filter(function(x){return x.shotId === shot.id && x.state !== "released";}).slice(-1)[0];
-      var status = A.isBusy(p.id,"shot",shot.id) ? "running" : shot.videoUrl ? "succeeded" : task ? task.state : shot.state;
+      var status = heldTargets.has("shot:" + shot.id) ? "held" : A.isBusy(p.id,"shot",shot.id) ? "running"
+        : task ? task.state : shot.videoUrl ? "succeeded" : shot.state;
       h += '<button class="queue-shot" data-act="select-shot" data-id="' + A.esc(shot.id)
         + '" aria-pressed="' + (selected === shot) + '">'
         + (preview ? '<img src="' + A.esc(preview) + '" alt="">' : '<span class="queue-blank">' + A.icon("film") + '</span>')
@@ -549,26 +715,41 @@ A.pages.overview = function(p){
     h += '</div></aside><section class="shot-bench">';
     var s = selected, id = A.esc(s.id);
     var taskList = pts.filter(function(x){return x.shotId === s.id && x.state !== "released";});
-    var t = taskList.slice(-1)[0];
+    var stageTasks = taskList.filter(function(x){return (x.kind === "video") === video;});
+    var unresolved = taskList.find(function(x){return ["queued","running","in_flight","held"].includes(x.state);});
+    var t = stageTasks.find(function(x){return ["queued","running","in_flight","held"].includes(x.state);}) || stageTasks.slice(-1)[0];
+    var heldCharge = heldTargets.has("shot:" + s.id);
     var frameTask = taskList.filter(function(x){return x.kind !== "video" && x.frames && x.frames.length;}).slice(-1)[0];
     var busyShot = A.isBusy(p.id,"shot",s.id);
     var st = busyShot ? "running" : t ? t.state : s.state;
-    var blocked = busyShot || st === "queued" || st === "running";
+    var blocked = busyShot || heldCharge || !!unresolved;
     var locked = s.state === "locked" || s.state === "dirty";
     var frames = frameTask ? frameTask.frames : s.imageUrl ? [s.imageUrl] : [];
     var demo = !frames.length && sampleFrame(p,s);
     if(demo) frames = demo === "assets/harbor/02.webp" ? ["assets/harbor-wide.webp","assets/harbor-letter.webp"] : [demo];
+    var stageKind = video ? "image-to-video" : "keyframe";
+    var previewSupported = A.supportsPreviewQuality(stageKind);
+    var quality = A.effectiveRenderQuality(stageKind);
     h += '<header class="bench-head"><h1>镜头 ' + String(p.shots.indexOf(s)+1).padStart(2,"0") + ' · '
       + (video ? "视频" : "关键帧") + '</h1><details class="batch"><summary>批量制作</summary><div>'
       + (realChannel ? '<small class="hint">真实通道一次只出 1 张</small>' : A.fSelect("每镜候选张数","task-candidates",["1","2","3","4"],"1"))
       + (failedTasks.length ? '<button class="btn" data-act="retry-failed">重试全部失败（' + failedTasks.length + '）</button>' : '')
       + '<button class="btn" data-act="submit-tasks">生成全部关键帧</button><button class="btn" data-act="submit-video-tasks">生成全部视频</button>'
-      + A.genBtn("合成成片","preview-film","","") + '<button class="btn" data-act="download-film">下载成片</button></div></details></header>'
+      + '<button class="btn" data-act="nav" data-page="timeline">去剪辑合成</button></div></details></header>'
+      + '<div class="bench-tabs-row">'
       + '<div class="bench-tabs"><button data-act="production-tab" data-tab="image" aria-pressed="' + !video + '">关键帧</button>'
-      + '<button data-act="production-tab" data-tab="video" aria-pressed="' + video + '">视频</button></div>';
+      + '<button data-act="production-tab" data-tab="video" aria-pressed="' + video + '">视频</button></div>'
+      + (previewSupported
+        ? '<div class="ops-scope quality-switch" role="group" aria-label="渲染档位">'
+          + '<button type="button" data-act="set-render-quality" data-quality="final" aria-pressed="' + (quality === "final") + '">正式渲染</button>'
+          + '<button type="button" data-act="set-render-quality" data-quality="preview" aria-pressed="' + (quality === "preview") + '">快速预览</button>'
+          + '</div>'
+        : '')
+      + '</div>';
     if(video){
       h += s.videoUrl ? '<video class="bench-video" controls preload="metadata" src="' + A.esc(A.frameUrl(s.videoUrl)) + '"></video>' + A.mediaBadge()
-        : A.empty(s.imageUrl ? "关键帧已就绪，可以生成视频。" : "请先生成本镜关键帧。","film");
+        : A.empty(s.imageUrl ? "关键帧已就绪，可以生成视频。" : "请先生成本镜关键帧。","film",
+          s.imageUrl ? "" : '<button class="btn" data-act="production-tab" data-tab="image">去制作关键帧</button>');
     } else if(frames.length){
       var ratioClass = String(p.ratio || "").startsWith("9:16") ? "portrait" : String(p.ratio || "").startsWith("1:1") ? "square" : "landscape";
       h += '<div class="candidate-grid ' + ratioClass + '">';
@@ -594,8 +775,9 @@ A.pages.overview = function(p){
         ? '这次生成未通过审核，本次已按规则结算扣费；如需可用请修改后重新生成'
         : '这次生成未通过审核，积分已全额退回；可修改后重试') + '</small>';
     }
-    if(st === "queued" || st === "running"){
-      h += '<small class="hint">' + (st === "queued" ? "排队中，还没开始生成" : "正在生成，等待结果") + "</small>";
+    if(st === "queued" || st === "running" || st === "in_flight"){
+      h += '<div class="hint">' + (isComfyTask(t) ? comfyTaskDetails(t)
+        : st === "queued" ? "排队中，还没开始生成" : "正在生成，等待结果") + "</div>";
       var flying = A.inFlightCharges(p.id).filter(function(c){ return c.target === "shot:" + s.id; })[0];
       if(flying){
         h += '<small class="hint" data-since="' + A.esc(String(flying.createdAt || 0))
@@ -625,22 +807,28 @@ A.pages.overview = function(p){
       h += '</div>';
     }
     if(t && t.state === "failed") h += '<p class="hint">上次失败：' + A.esc(shortNote(t.note)) + '。预占已退回，可直接重试。</p>';
-    if(blocked) h += A.banner("镜头正在生成中，请勿重复提交。","info");
-    h += '<footer class="bench-footer"><span class="hint">' + A.esc(s.size + ' · ' + s.dur + ' 秒')
+    if(heldCharge || (unresolved && unresolved.state === "held")){
+      h += A.banner('本镜有任务待复核。 <button class="btn sm" data-act="open-held-tasks">查看待复核任务</button>',"info");
+    }else if(blocked){
+      h += A.banner("镜头正在生成中，请勿重复提交。","info");
+    }
+    h += '<footer class="bench-footer"><span class="hint">'
+      + A.esc(s.size + ' · ' + s.dur + ' 秒' + (quality === "preview" ? ' · 快速预览（低步数）' : ''))
       + '</span><div class="btnbar tight">';
-    if(t && (t.state === "failed" || t.state === "held")){
-      var retry = t.state === "failed" ? "重试" : t.sourceProvider === "comfyui" && t.kind === "video" ? "查询原任务" : "重试（可能二次计费）";
+    if(t && ((t.state === "failed" && !blocked) || (t.state === "held" && (!isComfyTask(t) || t.canRecover)))){
+      var retry = t.state === "failed" ? "重试" : isComfyTask(t) ? "查询原任务" : "重试（可能二次计费）";
       h += '<button class="btn" data-act="retry-task" data-id="' + A.esc(t.id) + '">' + retry + '</button>';
     }
-    if(t && t.state === "held") h += '<button class="btn" data-act="release-held" data-id="' + A.esc(t.id) + '">释放</button>';
+    if(t && t.state === "held") h += '<button class="btn" data-act="release-held" data-id="' + A.esc(t.id) + '">退回冻结积分</button>';
     if(!locked && !blocked) h += '<button class="btn primary" data-act="toggle-shot-lock" data-id="' + id + '">锁定镜头</button>';
-    if(video) h += A.genBtn(s.videoUrl ? "重新生成视频" : "生成视频","image-to-video",
+    if(video) h += A.genBtn((s.videoUrl ? "重新生成视频" : "生成视频") + (quality === "preview" ? "（预览）" : ""),"image-to-video",
       ' data-id="' + id + '"' + (blocked || !locked || !s.imageUrl ? ' disabled' : ''),"primary");
     else {
       var settled = taskList.filter(function(x){return x.kind !== "video" && x.settled;}).slice(-1)[0];
       h += '<button class="btn primary" data-act="' + (settled ? "reroll-task" : "generate-single") + '" data-id="'
         + (settled ? A.esc(settled.id) : id) + '"' + (blocked || !locked ? ' disabled' : '') + '>' + A.icon("sparkle")
-        + (locked ? (settled ? "重绘关键帧" : "生成关键帧") : "请先锁定分镜") + (t2i ? ' · ' + t2i + ' 积分 / 张' : '') + '</button>';
+        + (locked ? (settled ? "重绘关键帧" : "生成关键帧") + (quality === "preview" ? "（预览）" : "") : "请先锁定分镜")
+        + (t2i ? ' · ' + t2i + ' 积分 / 张' : '') + '</button>';
     }
     h += '</div></footer>' + A.shotReferencePanel(s);
     if(s.imageUrl || s.videoUrl){
@@ -660,30 +848,33 @@ A.pages.overview = function(p){
 
   /* ---------- 8 配音与字幕 ---------- */
   A.pages.audio = function(p){
-    var h = A.pageHead("配音与字幕", "", A.genBtn("保存配音", "mark-audio-done", "", ""));
-    var voices = !p.audio.voices.length ? A.empty('还没有配置角色音色。', "mic")
-      : table('<th>角色</th><th>音色</th><th>试听</th><th class="num">台词</th><th></th>',
+    var lines = p.audio.subtitles;
+    var mix = A.musicMixFields(p);
+    var nextLine = lines.find(function(s){return !s.checked && !s.audio_url;});
+    var h = A.pageHead("配音与字幕", lines.length + " 条字幕 · " + lines.filter(function(s){return s.checked;}).length + " 条已校对",
+      A.genBtn("完成配音配置", "mark-audio-done", "", "") + '<button class="btn" data-act="nav" data-page="timeline">去剪辑</button>');
+    var voices = !p.audio.voices.length ? '<p class="hint">有台词时，先添加说话人的音色，再为每句字幕配音。</p>'
+      : table('<th>角色</th><th>音色</th><th>试听</th><th></th>',
           p.audio.voices.map(function(v){
             return '<tr><td class="nowrap"><b>' + A.esc(v.character) + '</b></td><td class="nowrap">' + A.esc(v.voice) + '</td>'
               /* 「—」看不出是「没生成」还是「不支持」：空态直接写「未生成」。 */
               + '<td>' + (v.audio_url ? A.audioTile(v.audio_url) : '<span class="faint">未生成</span>') + '</td>'
-              /* 数字裸着像权重：补单位「句」。 */
-              + '<td class="num">' + v.lines + ' 句</td>'
               + '<td><div class="row-actions">'
-              + A.genBtn("试听", "tts-preview", ' data-id="' + A.esc(v.id) + '"')
+              + (nextLine ? A.genBtn("为下一句配音", "tts-preview", ' data-id="' + A.esc(v.id) + '" data-subtitle="' + A.esc(nextLine.id) + '"') : '')
               /* 「换音色」已从界面移除：它走的是文本模型推荐、不调 TTS，出来的候选
                  并不能被验证，2 积分换一个猜。后端分支保留（不破坏既有数据与测试）。 */
               + '<button class="btn sm danger" data-act="delete-voice" data-id="' + A.esc(v.id) + '">删除</button>'
               + '</div></td></tr>';
           }).join(""));
-    h += card("角色音色", voices, '<button class="btn sm" data-act="add-voice">' + A.icon("plus") + '新增音色</button>');
+    var voicesPanel = card("角色音色", voices, '<button class="btn sm" data-act="add-voice">' + A.icon("plus") + '新增音色</button>');
     var subs;
-    if(!p.audio.subtitles.length) subs = A.empty('还没有字幕。', "file");
+    if(!lines.length) subs = A.empty('添加第一句字幕和出现时间。无对白短片也可以只加片尾字幕。', "file");
     else {
-      subs = '<div class="field mw320"><label>配音音色</label><select id="subtitle-voice">'
+      var selectedVoice = (A.DB.ui.subtitleVoice || {})[p.id];
+      subs = (p.audio.voices.length ? '<div class="field mw320"><label for="subtitle-voice">本次配音使用的音色</label><select id="subtitle-voice">'
         + p.audio.voices.map(function(v){
-            return '<option value="' + A.esc(v.id) + '">' + A.esc(v.character) + ' · ' + A.esc(v.voice) + '</option>';
-          }).join("") + '</select></div>'
+            return '<option value="' + A.esc(v.id) + '"' + (v.id === selectedVoice ? ' selected' : '') + '>' + A.esc(v.character) + ' · ' + A.esc(v.voice) + '</option>';
+          }).join("") + '</select></div>' : '<p class="hint">字幕可直接校对。如需逐句配音，请先新增角色音色。</p>')
         + table('<th>时间</th><th>字幕</th><th>配音</th><th>校对</th><th></th>',
           p.audio.subtitles.map(function(s){
             return '<tr><td class="mono nowrap">' + A.esc(s["in"]) + ' – ' + A.esc(s.out) + '</td>'
@@ -691,98 +882,150 @@ A.pages.overview = function(p){
               + '<td>' + (s.audio_url ? A.audioTile(s.audio_url) : '<span class="hint">未配音</span>') + '</td>'
               + '<td>' + (s.checked ? '<span class="badge b-ok">已校对</span>' : '<span class="badge b-p2">未校对</span>') + '</td>'
               + '<td><div class="row-actions nowrap">'
-              + A.genBtn(s.audio_url ? "重新配音" : "配音", "tts-preview", ' data-subtitle="' + A.esc(s.id) + '"')
+              + A.genBtn(s.audio_url ? "重新配音" : "配音", "tts-preview", ' data-subtitle="' + A.esc(s.id) + '"' + (p.audio.voices.length ? '' : ' disabled'))
+              + '<button class="btn sm" data-act="edit-subtitle" data-id="' + A.esc(s.id) + '">编辑</button>'
               + '<button class="btn sm" data-act="toggle-subtitle" data-id="' + A.esc(s.id) + '">' + (s.checked ? "取消校对" : "校对") + '</button>'
               + '<button class="btn sm danger" data-act="delete-subtitle" data-id="' + A.esc(s.id) + '">删除</button></div></td></tr>';
           }).join(""));
     }
-    h += card("字幕与逐句配音", subs, '<button class="btn sm" data-act="add-subtitle">' + A.icon("plus") + '新增字幕</button>');
-    h += '<div class="grid g2"><div>';
-    h += card("背景音乐与混音", '<form id="bgm-form">'
-        + A.fInput("背景音乐", "name", p.audio.bgm.name)
+    h += '<div class="sound-desk"><section>' + card("字幕与逐句配音", subs, '<button class="btn sm primary" data-act="add-subtitle">' + A.icon("plus") + '新增字幕</button>') + A.musicPanel(p)
+      + '</section><aside>' + voicesPanel;
+    h += card("背景音乐与混音", '<form id="bgm-form" data-project="' + A.esc(p.id) + '">'
+        + A.fInput("背景音乐", "name", mix.name)
         + '<div class="grid g2">'
-        + A.fInput("人声音量（%）", "voiceLevel", p.audio.bgm.voiceLevel, {type:"number",min:0})
-        + A.fInput("音乐音量（%）", "bgmLevel", p.audio.bgm.bgmLevel, {type:"number",min:0})
+        + A.fInput("人声音量（%）", "voiceLevel", mix.voiceLevel, {type:"number",min:0,max:100})
+        + A.fInput("音乐音量（%）", "bgmLevel", mix.bgmLevel, {type:"number",min:0,max:100})
         + '</div>'
         /* 环境音输入已移除：它只落库、不参与合成，留着等于让人以为能调。
            数据字段仍兼容旧存档，合成链不看它（见 README 的已知边界）。 */
         + '</form>'
         + (p.audio.bgm.url ? '<div class="field"><label>当前音乐</label>' + A.audioTile(p.audio.bgm.url) + '</div>' : '')
-        + '<div class="btnbar tight"><button class="btn primary sm" data-act="save-bgm">保存</button></div>');
-    h += '</div><div>' + A.uploadPanel("bgm") + '</div></div>';
+        + '<div class="btnbar tight"><button class="btn sm" data-act="save-bgm">保存混音</button></div>');
+    h += A.uploadPanel("bgm") + '</aside></div>';
     return h;
   };
 
   /* ---------- 9 剪辑 ---------- */
+  A.cueSeconds = function(value){
+    var raw = String(value == null ? "" : value).trim();
+    if(!/^\d+(?::[0-5]?\d){0,2}$/.test(raw)) return null;
+    var sec = raw.split(":").reduce(function(total,part){return total * 60 + Number(part);},0);
+    return Number.isSafeInteger(sec) ? sec : null;
+  };
+  A.cueClock = function(sec){
+    return String(Math.floor(sec / 60)).padStart(2,"0") + ":" + String(sec % 60).padStart(2,"0");
+  };
+  function timedTracks(label, kind, cues, total){
+    var lanes = [];
+    function gap(n){return n ? '<span aria-hidden="true" data-flex="' + n + '"></span>' : "";}
+    cues.map(function(c){
+      return {start:A.cueSeconds(c.in),end:A.cueSeconds(c.out),text:c.text};
+    }).filter(function(c){
+      return c.start !== null && c.end !== null && c.start < total && c.end > c.start;
+    }).sort(function(a,b){return a.start - b.start;}).forEach(function(c){
+      var lane = lanes.find(function(row){return row.end <= c.start;});
+      if(!lane){lane = {end:0,html:""}; lanes.push(lane);}
+      var end = Math.min(c.end,total);
+      lane.html += gap(c.start - lane.end) + '<span class="clip ' + kind + '" data-flex="' + (end - c.start)
+        + '" title="' + A.esc(A.cueClock(c.start) + "–" + A.cueClock(c.end) + " " + c.text)
+        + '"><span>' + A.esc(c.text) + '</span></span>';
+      lane.end = end;
+    });
+    if(!lanes.length) return '<div class="track"><div class="lbl">' + label + '</div><span class="track-empty">无' + label + '</span></div>';
+    return lanes.map(function(row){
+      return '<div class="track"><div class="lbl">' + label + '</div><div class="track-body">'
+        + row.html + gap(total - row.end) + '</div></div>';
+    }).join("");
+  }
+  function missingClipButton(p){
+    var shot = p.shots.find(function(s){return !s.videoUrl;});
+    return shot ? '<button class="btn sm" data-act="goto-generate-shot" data-id="' + A.esc(shot.id)
+      + '" data-tab="' + (shot.imageUrl ? 'video' : 'image') + '">补齐' + A.esc(shotLabel(p,shot.id)) + '</button>' : '';
+  }
   A.pages.timeline = function(p){
     var order = p.timeline.order.filter(function(id){ return A.shotById(p, id); });
-    var h = A.pageHead("剪辑", "第 " + p.episode + " 集 · " + order.length + " 个片段 · " + totalDur(p) + " 秒",
-      '<button class="btn" data-act="add-note">添加批注</button>'
-      + A.genBtn("合成成片", "preview-film", "", "primary"));
-    if(!order.length){ h += A.empty('还没有片段，请先完成分镜。', "film"); return h; }
+    var included = new Set(order);
+    p.shots.forEach(function(s){if(!included.has(s.id)) order.push(s.id);});
+    var seconds = order.reduce(function(sum,id){return sum + Number(A.shotById(p,id).dur || 0);},0);
+    var missing = A.shotsWithoutVideo(p);
+    var previewCount = A.shotsWithPreviewVideo(p);
+    var filmPreview = A.filmUsesPreview(p);
+    var h = A.pageHead("剪辑", "第 " + p.episode + " 集 · " + order.length + " 个片段 · " + seconds + " 秒",
+      order.length ? (missing ? missingClipButton(p) : A.genBtn("合成成片", "preview-film", "", "primary")) : "");
+    if(!order.length) return h + A.empty('还没有片段，请先完成分镜。', "film", '<button class="btn primary" data-act="nav" data-page="storyboard">创建分镜</button>');
+    if(missing) h += '<p class="production-note">还有 ' + missing + ' 个镜头缺少视频。补齐后即可合成。</p>';
     var film = filmUrlOf(p);
     if(A.filmStale(p)){
       h += '<div class="banner"><div><b>成片比内容旧了</b>：改过顺序或时长后，需要重新合成一次，'
         + '成片才会按新顺序排。</div>'
-        + '<button class="btn sm primary" data-act="preview-film">立即重新合成</button></div>';
+        + (missing ? missingClipButton(p) : '<button class="btn sm primary" data-act="preview-film">立即重新合成</button>') + '</div>';
+    }
+    if(previewCount){
+      h += '<div class="banner"><div><b>有 ' + previewCount + ' 个镜头采用了快速预览视频</b>：导出前请切换为「正式渲染」生成正式视频并重新合成。</div></div>';
     }
     if(film){
-      h += card("成片预览", A.filmPlayer(film, p),
-        '<button class="btn sm" data-act="download-film">' + A.icon("download") + '下载</button>'
+      h += card(filmPreview ? "预览片（含快速预览镜头）" : "成片预览", A.filmPlayer(film, p),
+        '<button class="btn sm" data-act="download-film">' + A.icon("download") + (filmPreview ? '下载预览片' : '下载') + '</button>'
         + '<button class="btn sm primary" data-act="nav" data-page="qa">审片与导出</button>');
     }
-    var total = Math.max(1, totalDur(p));
+    var total = Math.max(1, seconds);
+    var voiced = p.audio.subtitles.filter(function(s){return s.audio_url && A.cueSeconds(s.in) < total;});
+    var legacy = p.audio.voices.filter(function(v){return v.audio_url;});
     var marks = [0, 0.25, 0.5, 0.75, 1].map(function(r){
       var sec = Math.round(total * r);
-      return '<span>' + ("0" + Math.floor(sec / 60)).slice(-2) + ':' + ("0" + (sec % 60)).slice(-2) + '</span>';
+      return '<span>' + A.cueClock(sec) + '</span>';
     }).join("");
-    h += card("时间线", '<div class="timeline">'
-      + '<div class="track"><div class="lbl">画面</div>'
+    h += card("时间线", '<div class="timeline editing-tracks">'
+      + '<div class="track"><div class="lbl">画面</div><div class="track-body">'
       + order.map(function(id){
           var s = A.shotById(p, id);
-          return '<div class="clip' + (s.videoUrl ? '' : ' off') + '" data-flex="' + s.dur + '\">' + A.esc(shotLabel(p, id)) + ' · ' + s.dur + 's</div>';
-        }).join("") + '</div>'
-      + '<div class="track"><div class="lbl">配音</div>'
-      + (p.audio.subtitles.length
-          ? p.audio.subtitles.map(function(s){ return '<div class="clip a' + (s.audio_url ? '' : ' off') + '" data-flex="3">' + A.esc(s.text.slice(0, 6)) + '</div>'; }).join("")
-          : '<div class="clip a off" data-flex="10">—</div>') + '</div>'
-      + '<div class="track"><div class="lbl">字幕</div>'
-      + (p.audio.subtitles.length
-          ? p.audio.subtitles.map(function(s){ return '<div class="clip s" data-flex="3">' + A.esc(s.text.slice(0, 6)) + '</div>'; }).join("")
-          : '<div class="clip s off" data-flex="10">—</div>') + '</div>'
-      + '<div class="track"><div class="lbl">音乐</div><div class="clip v' + (p.audio.bgm.url ? '' : ' off') + '" data-flex="20">'
-      + A.esc(p.audio.bgm.name || "—") + '</div></div>'
+          return '<button class="clip' + (s.videoUrl ? '' : ' off') + '" data-flex="' + A.esc(s.dur)
+            + '" data-act="goto-generate-shot" data-id="' + A.esc(id) + '" data-tab="video" title="' + A.esc(s.desc)
+            + '"><span>' + A.esc(shotLabel(p, id)) + ' · ' + A.esc(s.dur) + 's</span></button>';
+        }).join("") + '</div></div>'
+      + (voiced.length || !legacy.length ? timedTracks("配音","a",voiced,total)
+        : '<div class="track"><div class="lbl">配音</div><span class="track-empty">从片头混入 · '
+          + legacy.map(function(v){return A.esc(v.character);}).join("、") + '</span></div>')
+      + timedTracks("字幕","s",p.audio.subtitles,total)
+      + '<div class="track"><div class="lbl">音乐</div>' + (p.audio.bgm.url ? '<div class="clip v" data-flex="1">'
+        + A.esc(p.audio.bgm.name || "背景音乐") + '</div>' : '<span class="track-empty">无音乐</span>') + '</div>'
       + '<div class="ruler">' + marks + '</div></div>');
-    h += '<div class="split"><div>' + card("片段顺序", table('<th class="num">#</th><th>镜头</th><th>景别</th><th>时长</th><th></th>',
+    h += '<div class="cut-desk"><div>' + card("片段顺序", table('<th class="num">#</th><th>镜头</th><th>景别</th><th>时长</th><th></th>',
       order.map(function(id, i){
         var s = A.shotById(p, id);
         return '<tr><td class="num">' + (i + 1) + '</td><td>' + A.esc(shotLabel(p, id)) + ' · ' + A.esc(s.desc.slice(0, 22)) + '</td>'
           + '<td>' + A.esc(s.size) + '</td><td>' + s.dur + 's</td>'
-          + '<td><div class="row-actions"><button class="btn sm ghost" data-act="move-clip" data-id="' + A.esc(id) + '" data-dir="-1">↑</button>'
-          + '<button class="btn sm ghost" data-act="move-clip" data-id="' + A.esc(id) + '" data-dir="1">↓</button></div></td></tr>';
+          + '<td><div class="row-actions"><button class="btn sm ghost" aria-label="片段上移" data-act="move-clip" data-id="' + A.esc(id) + '" data-dir="-1"' + (!i ? ' disabled' : '') + '>↑</button>'
+          + '<button class="btn sm ghost" aria-label="片段下移" data-act="move-clip" data-id="' + A.esc(id) + '" data-dir="1"' + (i === order.length - 1 ? ' disabled' : '') + '>↓</button></div></td></tr>';
       }).join(""))) + '</div>';
     h += card("批注（" + p.timeline.notes.length + "）", !p.timeline.notes.length ? '<div class="hint">暂无批注</div>'
       : p.timeline.notes.map(function(n){
           return '<div class="kv"><span>' + A.esc(n.time) + '</span><b class="note">' + A.esc(n.text) + '</b></div>';
-        }).join("")) + '</div>';
+        }).join(""), '<button class="btn sm" data-act="add-note">添加批注</button>') + '</div>';
     return h;
   };
 
   /* ---------- 10 审片与导出 ---------- */
   A.pages.qa = function(p){
     var passed = p.qa.filter(Boolean).length;
+    var film = filmUrlOf(p), missing = A.shotsWithoutVideo(p), stale = A.filmStale(p);
+    var previewCount = A.shotsWithPreviewVideo(p);
+    var ready = p.shots.length && passed === A.QA_ITEMS.length && film && !missing && !stale && !previewCount;
     var h = A.pageHead("审片与导出",
-      p.shots.length + " 个镜头 · 共 " + totalDur(p) + " 秒 · 已导出 " + p.exports.length + " 次",
-      '<button class="btn danger" data-act="return-reshoot">退回重拍</button>'
-      + '<button class="btn primary" data-act="export-film">' + A.icon("download") + '导出成片</button>');
-    if(A.DB.datasource === "server" && p.shots.length && A.shotsWithoutVideo(p)){
-      h += '<div class="banner"><div><b>成片不完整</b>：还有 ' + A.shotsWithoutVideo(p) + ' / ' + p.shots.length
-        + ' 个镜头没有视频。</div><button class="btn sm" data-act="nav" data-page="generate">去生成</button></div>';
+      passed + " / " + A.QA_ITEMS.length + " 项已核对 · " + p.shots.length + " 个镜头 · " + totalDur(p) + " 秒",
+      (p.shots.length ? '<button class="btn" data-act="return-reshoot">退回重拍</button>' : '')
+      + '<button class="btn primary" data-act="export-film"' + (ready ? '' : ' disabled') + '>' + A.icon("download") + '导出成片</button>');
+    if(missing){
+      h += '<div class="banner"><div><b>成片不完整</b> · 还有 ' + missing + ' / ' + p.shots.length
+        + ' 个镜头没有视频。</div>' + missingClipButton(p) + '</div>';
     }
     if(A.filmStale(p)){
       h += '<div class="banner"><div><b>成片比内容旧了</b>：你改过镜头顺序、时长或配音，'
         + '但现在的成片还是改动前的那一版。重新合成一次，成片才会按新的顺序和时长排。</div>'
-        + '<button class="btn sm primary" data-act="preview-film">立即重新合成</button></div>';
+        + (missing ? '' : '<button class="btn sm primary" data-act="preview-film">立即重新合成</button>') + '</div>';
+    }
+    if(previewCount){
+      h += '<div class="banner"><div><b>有 ' + previewCount + ' 个镜头采用了快速预览视频</b>：当前无法导出正式成片，请切换为「正式渲染」生成正式视频并重新合成。</div></div>';
     }
     var corrections=[];
     p.shots.forEach(function(s,i){["image","video"].forEach(function(kind){
@@ -791,24 +1034,23 @@ A.pages.overview = function(p){
       corrections.push('<tr><td>'+String(i+1).padStart(2,"0")+'</td><td>'+next+(r.at!=null?' · '+A.esc(r.at)+'s':'')+'</td><td>'+A.esc(r.fix)+'</td><td>'+A.esc(r.keep||"—")+'</td><td><button class="btn sm" data-act="open-reviewed-shot" data-id="'+A.esc(s.id)+'">查看镜头</button></td></tr>');
     });});
     if(corrections.length) h+=card("待修改镜头",table("<th>镜头</th><th>处理方式</th><th>修改</th><th>保留</th><th></th>",corrections.join("")));
-    var film = filmUrlOf(p);
-    h += '<div class="split-wide"><div>';
+    h += '<div class="delivery-desk"><section>';
     if(film){
       var info = p.film || {};
-      h += card("成片", A.filmPlayer(film, p)
+      h += card(A.filmUsesPreview(p) ? "预览片（含快速预览镜头）" : "成片", A.filmPlayer(film, p)
         + '<div class="film-strip">'
         + '<span>合成于 ' + A.esc(info.at || "—") + '</span>'
-        + '<span>' + A.esc(p.ratio) + ' · ' + A.esc(p.res) + '</span>'
-        + '<span>' + totalDur(p) + ' 秒</span>'
-        + '<button class="btn sm" data-act="preview-film">重新合成</button>'
+        + '<span>' + A.esc(info.actualRes || "规格未核实") + '</span>'
+        + (info.actualDuration == null ? '' : '<span>' + A.esc(info.actualDuration) + ' 秒</span>')
+        + (missing ? '' : '<button class="btn sm" data-act="preview-film">重新合成</button>')
         + '</div>');
     } else {
-      h += card("成片", A.empty('还没有成片。所有镜头都有视频后会自动合成，也可以在这里手动合成。',
-        "film", '<button class="btn primary" data-act="preview-film">合成成片</button>'));
+      h += card("成片", A.empty(!p.shots.length ? "从第一版分镜开始制作。" : missing ? "补齐镜头视频后，在这里审看整片。" : "镜头视频已齐，可以合成整片。", "film",
+        !p.shots.length ? '<button class="btn" data-act="nav" data-page="storyboard">去分镜</button>' : missing ? ''
+          : '<button class="btn primary" data-act="preview-film">合成成片</button>'));
     }
     h += card("导出记录（" + p.exports.length + "）",
-      !p.exports.length ? A.empty('还没有导出记录。导出的每个版本都会留在这里，方便对比与回滚。',
-        "film", '<button class="btn primary" data-act="export-film">导出成片</button>')
+      !p.exports.length ? '<p class="hint">首次导出后，可以在这里按版本下载。</p>'
       : table('<th>时间</th><th>名称</th><th>规格</th><th class="num">镜头</th><th class="num">时长</th><th>AI 标识</th><th></th>',
           p.exports.map(function(e){
             /* 离线示例成片不是模型产物，不显示「AI 生成」；真实成片照常标注。
@@ -819,85 +1061,174 @@ A.pages.overview = function(p){
                 + '<div class="hint">' + A.esc(e.aiDisclosure || A.aiDisclosure()) + '</div>'
               : '<span class="hint">—</span>';
             return '<tr><td>' + A.esc(e.time) + '</td><td>' + A.esc(e.name) + '</td><td>' + A.esc(e.res) + '</td>'
-              + '<td class="num">' + e.shots + '</td><td class="num">' + e.duration + 's</td><td>' + mark + '</td>'
+              + '<td class="num">' + e.shots + '</td><td class="num">' + (e.duration == null ? "—" : A.esc(e.duration) + "s") + '</td><td>' + mark + '</td>'
               + '<td>' + (e.filmUrl ? '<button class="btn sm" data-act="download-export" data-id="' + A.esc(e.id) + '">' + A.icon("download") + '下载</button>' : '') + '</td></tr>';
           }).join("")));
-    h += '</div><div>';
-    h += card("审片清单 · " + passed + " / 4", A.QA_ITEMS.map(function(q, i){
-      return '<div class="chk" data-act="toggle-qa" data-i="' + i + '"><div class="box ' + (p.qa[i] ? "on" : "") + '">' + (p.qa[i] ? "✓" : "") + '</div>'
-        + '<div><b>' + A.esc(q.name) + '</b><p>' + A.esc(q.desc) + '</p></div></div>';
+    h += '</section><aside>';
+    h += card("审片清单 · " + passed + " / " + A.QA_ITEMS.length, A.QA_ITEMS.map(function(q, i){
+      return '<button type="button" class="chk" data-act="toggle-qa" data-i="' + i + '" aria-pressed="' + !!p.qa[i]
+        + '"><span class="box ' + (p.qa[i] ? "on" : "") + '" aria-hidden="true">' + (p.qa[i] ? "✓" : "") + '</span>'
+        + '<span><b>' + A.esc(q.name) + '</b><small>' + A.esc(q.desc) + '</small></span></button>';
     }).join(""));
-    h += card("导出规格", A.kv([["分辨率", p.res], ["画面比例", p.ratio], ["格式", "MP4"], ["时长", totalDur(p) + " 秒"]]));
-    h += '</div></div>';
+    h += card("项目设置", A.kv([["目标分辨率", p.res], ["画面比例", p.ratio], ["格式", "MP4"], ["时间线时长", totalDur(p) + " 秒"]]));
+    h += '</aside></div>';
     return h;
   };
 
   /* ---------- 11 任务 ---------- */
-  A.pages.tasks = function(p){
-    var filter = A.DB.ui.taskFilter;
-    var h = A.pageHead("任务", "");
-    var busyAll = A.inFlightCharges();
-    var reviewAll = A.pendingChargesAll();
-    if(busyAll.length || reviewAll.length){
-      h += card("进行中的生成", table('<th>项目</th><th>内容</th><th>对象</th><th>状态</th><th class="num">冻结积分</th>',
-        busyAll.concat(reviewAll).reverse().map(function(c){
-          var proj = A.project(c.projectId);
-          return '<tr><td>' + A.esc(proj ? proj.name : "—") + '</td><td>' + A.esc(A.actionLabel(c.action)) + '</td>'
-            + '<td>' + A.esc(targetLabel(proj, c.target)) + '</td><td>' + A.pill(c.state) + '</td>'
-            + '<td class="num">' + c.cap + '</td></tr>';
-        }).join("")));
+  function chargeReviewActions(c){
+    var attrs = ' data-act="resolve-charge" data-id="' + A.esc(c.id) + '"';
+    var cap = ' data-cap="' + A.esc(c.cap) + '"';
+    return '<button class="btn sm"'+attrs+' data-outcome="failed"'+cap+'>未执行，退回</button> '
+      + '<button class="btn sm"'+attrs+' data-outcome="succeeded"'+cap+'>已执行，结算</button>';
+  }
+  function chargeTaskState(c){
+    if(c.state === "pending_review") return "held";
+    var job = c.result && c.result.assetGeneration;
+    var phases = {waiting:"queued", queued:"queued", submitting:"running", running:"running",
+      reconnecting:"running", ready:"succeeded", late:"succeeded", failed:"failed",
+      timed_out:"failed", stopped:"cancelled"};
+    return (job && phases[job.status])
+      || ({in_flight:"running", pending_review:"held", settled:"succeeded"})[c.state] || c.state;
+  }
+  function chargeTaskDetails(c){
+    var job = c.result && c.result.assetGeneration;
+    var points = c.state === "released" ? '已退回 ' + c.cap + ' 积分'
+      : c.state === "settled" ? '实扣 ' + c.cost + ' 积分' : '冻结 ' + c.cap + ' 积分';
+    if(c.state === "pending_review"){
+      return '<div>' + (c.upstreamTaskId ? '等待核实远端结果' : '缺少远端任务编号，无法自动核实')
+        + '</div><div class="hint">' + A.esc(points) + '</div>';
     }
-    h += '<div class="library-layout"><nav class="tabs library-filters" aria-label="任务状态">'
-      + [["all","全部"],["queued","排队中"],["running","生成中"],["succeeded","已完成"],["held","待复核"],["failed","失败"],["cancelled","已取消"]]
-        .map(function(x){ return '<button class="tab ' + (filter === x[0] ? "on" : "") + '" data-act="task-filter" data-filter="' + x[0] + '">' + x[1] + '</button>'; }).join("")
-      + '</nav><div class="library-results">';
-    var list = A.DB.tasks.filter(function(t){ return filter === "all" || t.state === filter; });
+    return (job && job.message ? '<div>' + A.esc(job.message) + '</div>' : '')
+      + '<div class="hint">' + A.esc(points) + '</div>';
+  }
+  function isComfyTask(t){
+    return !!t && t.sourceProvider === "comfyui";
+  }
+  A.taskVideoUrl = function(item){
+    if(!item || item.auditRejected) return "";
+    var url;
+    if(item.state === "succeeded" && item.kind === "video") url = (item.frames || [])[0];
+    if(item.state === "settled" && item.action === "image-to-video"){
+      url = item.result && item.result.payload && item.result.payload.video_url;
+    }
+    return typeof url === "string" ? url : "";
+  };
+  function comfyTaskDetails(t){
+    var active = ["queued","running","in_flight"].includes(t.state);
+    var progress = t.remoteProgress || {};
+    var phases = {queued:"远端排队中", running:"远端执行中，等待采样进度",
+      reconnecting:"连接中断，正在尝试恢复", encoding:"采样已完成，正在处理视频",
+      collecting:"远端处理结束，正在取回文件"};
+    var checking = t.note && t.note.includes("查询原任务");
+    var msg = active ? (phases[progress.stage] || (checking ? t.note : t.upstreamTaskId ? "远端已接单，等待回传"
+      : t.state === "queued" ? "在工作台排队，尚未收到远端回执" : "正在提交，等待远端回执")) : t.note || "";
+    if(active && (progress.stage === "sampling" || progress.stage === "node")){
+      var label = progress.stage === "sampling" ? "采样步数" : "当前步骤";
+      msg = label + " " + progress.step + " / " + progress.total;
+    }
+    var stepMeter = active && progress.stage === "sampling"
+      ? '<progress aria-label="采样步数" value="' + A.esc(progress.step) + '" max="' + A.esc(progress.total) + '"></progress>' : "";
+    return (msg ? '<div>' + A.esc(msg) + '</div>' : '')
+      + stepMeter
+      + (t.state === "held" && t.reserve > 0 ? '<div class="hint">冻结 ' + A.esc(t.reserve) + ' 积分</div>' : '')
+      + (t.state === "held" && !t.canRecover ? '<div class="hint">没有可用于查询的远端回执</div>' : '')
+      + (t.upstreamTaskId ? '<div class="task-receipt">远端任务编号 <code>' + A.esc(t.upstreamTaskId) + '</code></div>' : '');
+  }
+
+  A.pages.tasks = function(p){
+    var tabs = [["all","全部"],["queued","排队中"],["running","生成中"],["held","待复核"],
+      ["succeeded","已完成"],["failed","失败"],["cancelled","已取消"],["released","已退回"]];
+    var filter = tabs.some(function(x){ return x[0] === A.DB.ui.taskFilter; }) ? A.DB.ui.taskFilter : "all";
+    var rows = A.DB.tasks.map(function(t){
+      return {task:t, state:t.state === "in_flight" ? "running" : t.state, timestamp:Number(t.createdSeconds || 0)};
+    }).concat((A.DB.charges || []).map(function(c){
+      return {charge:c, state:chargeTaskState(c), timestamp:Number(c.createdAt || 0)};
+    })).reverse().sort(function(a, b){ return b.timestamp - a.timestamp; });
+    var scope = p && A.DB.ui.taskScope === "current" ? "current" : "all";
+    if(scope === "current") rows = rows.filter(function(row){ return (row.task || row.charge).projectId === p.id; });
+    var counts = {all:rows.length};
+    rows.forEach(function(row){ counts[row.state] = (counts[row.state] || 0) + 1; });
+    var h = A.pageHead("任务", "", !p ? "" :
+      '<div class="ops-scope" role="group" aria-label="任务范围"><button data-act="task-scope" data-scope="all" aria-pressed="' + (scope === "all")
+      + '">全部项目</button><button data-act="task-scope" data-scope="current" aria-pressed="' + (scope === "current")
+      + '">当前项目 · ' + A.esc(p.name) + '</button></div>');
+    h += '<div class="ops-tasks"><nav class="ops-task-filters" aria-label="任务状态">'
+      + tabs.map(function(x){
+        var selected = filter === x[0];
+        return '<button class="tab ' + (selected ? "on" : "") + '" aria-pressed="' + selected
+          + '" data-act="task-filter" data-filter="' + x[0] + '">' + x[1] + ' · ' + (counts[x[0]] || 0) + '</button>';
+      }).join("") + '</nav><div class="ops-task-results" aria-live="polite">';
+    var list = rows.filter(function(row){ return filter === "all" || row.state === filter; });
     if(!list.length){
-      h += A.empty('还没有任务。生成关键帧或视频后，这里会显示每一条的进度与结果。', "list",
-        '<button class="btn primary" data-act="nav" data-page="generate">去画面生成</button>');
+      if(!rows.length){
+        h += A.empty('还没有生成任务。提交角色图、关键帧或视频后，进度会显示在这里。', "list",
+          p ? '<button class="btn primary" data-act="nav" data-page="generate">去画面生成</button>'
+            : '<button class="btn primary" data-act="new-project">新建项目</button>');
+      } else {
+        h += A.empty('当前筛选下没有任务。', "list",
+          '<button class="btn" data-act="task-filter" data-filter="all">查看全部任务</button>');
+      }
       return h + "</div></div>";
     }
-    /* 只有一个项目时，「项目」列每行都写同一个名字——去掉它，把宽度让给真正有用的列。 */
-    var showProject = A.activeProjects().length > 1;
+    var showProject = scope === "all";
     h += '<div class="card flush"><div class="scroll-x"><table class="compact"><thead><tr>'
       + (showProject ? '<th>项目</th>' : '')
-      + '<th>镜头</th><th>类型</th><th>状态</th><th>阶段</th><th>创建时间</th><th></th></tr></thead><tbody>';
-    /* 「阶段」列不画百分比：后端只在完成时置 100，中间的 0 画成进度条就是假信息。
-       这里给出人话的阶段，等待时长在任务卡的「已等待」里。 */
-    var STAGE_TEXT = {queued:"排队中", running:"正在生成", in_flight:"正在生成",
-                      held:"结果未知", succeeded:"已完成", failed:"未执行",
-                      cancelled:"已取消", released:"已释放"};
-    list.slice().reverse().forEach(function(t){
-      var proj = A.project(t.projectId);
-      var rowCls = t.state === "failed" ? ' class="row-failed"'
-        : (t.state === "held" ? ' class="row-held"' : "");
+      + '<th>对象</th><th>类型</th><th>状态</th><th>详情</th><th>创建时间</th><th>操作</th></tr></thead><tbody>';
+    list.forEach(function(row){
+      var c = row.charge, t = row.task, item = c || t;
+      var proj = A.project(item.projectId);
+      var state = row.state;
+      var waiting = ["queued","running","in_flight","held"].indexOf(state) >= 0;
+      var rowCls = state === "failed" ? ' class="row-failed"' : state === "held" ? ' class="row-held"' : "";
+      var job = c && c.result && c.result.assetGeneration;
+      var status = c && c.state === "pending_review" ? "待复核" : job ? A.assetGenerationLabel(c)
+        : state === "released" && c ? "已退回" : undefined;
+      if(isComfyTask(t) && waiting && state !== "held"){
+        var stage = (t.remoteProgress || {}).stage;
+        status = {queued:"远端排队中",running:"远端执行中",sampling:"采样中",node:"生成中",
+          reconnecting:"连接中断",encoding:"处理视频",collecting:"等待回传"}[stage] || (t.upstreamTaskId ? "远端已接单" : status);
+      }
+      var target = c ? targetLabel(proj, c.target) : proj ? shotLabel(proj, t.shotId) : t.shotId;
+      var type = c ? ((job && job.template) || (job && job.purpose === "sheet" ? "角色设定板" : A.actionLabel(c.action)))
+        : String(t.type || "关键帧").replace(/\s*t2i/i, "");
+      var details = c ? chargeTaskDetails(c) : isComfyTask(t) ? comfyTaskDetails(t)
+        : t.note ? A.esc(t.note) : '<span class="faint">—</span>';
+      if(c && c.upstreamTaskId) details += '<div class="task-receipt">远端任务编号 <code>' + A.esc(c.upstreamTaskId) + '</code></div>';
+      var timestamp = c ? (orderTime(c.createdAt) === "—" ? c.day || "" : orderTime(c.createdAt)) : t.createdAt || "";
+      var actions = "";
+      if(c && c.state === "pending_review") actions = chargeReviewActions(c);
+      if(t){
+        if(state === "held") actions += '<button class="btn sm" data-act="release-held" data-id="' + A.esc(t.id) + '">退回冻结积分</button>';
+        if(state === "failed" || (state === "held" && (!isComfyTask(t) || t.canRecover))){
+          actions += '<button class="btn sm" data-act="retry-task" data-id="' + A.esc(t.id) + '">'
+            + (state === "failed" ? "重试" : (isComfyTask(t) ? "查询原任务" : "重试（可能二次计费）"))
+            + '</button>';
+        }
+        if(["queued","running","draft","quoted"].includes(t.state) && !t.settled && !(isComfyTask(t) && t.canRecover)){
+          actions += '<button class="btn sm danger" data-act="cancel-task" data-id="' + A.esc(t.id) + '">取消</button>';
+        }
+        if(!A.taskVideoUrl(t) && proj && A.shotById(proj,t.shotId)) actions += '<button class="btn sm" data-act="goto-shot" data-id="' + A.esc(t.shotId) + '" data-project="' + A.esc(t.projectId) + '">查看镜头</button>';
+      }
+      if(A.taskVideoUrl(item)){
+        actions += '<button class="btn sm" data-act="watch-task-video" data-source="' + (c ? 'charge' : 'task') + '" data-id="' + A.esc(item.id) + '">看视频</button>';
+        if(proj && !proj.archived) actions += '<button class="btn sm" data-act="open-task-cut" data-project="' + A.esc(proj.id) + '">去剪辑</button>';
+      }
+      if(job && proj){
+        var assetType = job.assetType || "characters";
+        var assetLabel = A.ASSET_TYPES.find(function(x){ return x.key === assetType; });
+        actions += '<button class="btn sm" data-act="goto-task-character" data-project="' + A.esc(c.projectId)
+          + '" data-type="'+A.esc(assetType)+'" data-id="'+A.esc(String(c.target || "").slice(6))+'">查看'
+          + A.esc(assetLabel ? assetLabel.name : "资产")+'</button>';
+      }
       h += '<tr' + rowCls + '>'
-        + (showProject ? (A.activeProjects().length > 1 ? '<td>' + A.esc(proj ? proj.name : "—") + '</td>' : '') : '')
-        + '<td>' + A.esc(proj ? shotLabel(proj, t.shotId) : t.shotId) + '</td>'
-        + '<td>' + A.esc(String(t.type || "关键帧").replace(/\s*t2i/i, "")) + '</td>'
-        + '<td>' + A.pill(t.state) + '</td>'
-        + '<td class="mw110 hint" title="' + A.esc(String(t.note || "")) + '">'
-        /* 终态不再重复写「已完成」——状态列已经说了。只有还在跑的才需要「阶段」。 */
-        + ((t.state === "succeeded" || t.state === "failed" || t.state === "cancelled"
-            || t.state === "released") ? '<span class="faint">—</span>'
-            : A.esc(STAGE_TEXT[t.state] || t.state))
-        /* 在飞/待复核的任务显示「已等待 X」：没有进度百分比，但用户至少知道等了多久。 */
-        + ((t.state === "queued" || t.state === "running" || t.state === "in_flight"
-            || t.state === "held")
-            ? '<div class="wait" data-since="' + A.esc(String(t.createdSeconds || 0)) + '"></div>'
-            : '')
-        + '</td>'
-        + '<td>' + A.esc(t.createdAt || "") + '</td>'
-        + '<td><div class="row-actions nowrap">'
-        + (t.state === "held" ? '<button class="btn sm" data-act="release-held" data-id="' + A.esc(t.id) + '">释放</button>' : "")
-        + ((t.state === "failed" || t.state === "held") ? '<button class="btn sm" data-act="retry-task" data-id="' + A.esc(t.id) + '">' + (t.state === "held" ? (t.sourceProvider==="comfyui" && t.kind==="video"?"查询原任务":"重试（可能二次计费）") : "重试") + '</button>' : "")
-        + ((t.state === "queued" || t.state === "running" || t.state === "draft" || t.state === "quoted") && !t.settled
-            ? '<button class="btn sm danger" data-act="cancel-task" data-id="' + A.esc(t.id) + '">取消</button>' : "")
-        + (proj ? '<button class="btn sm" data-act="goto-shot" data-id="' + A.esc(t.shotId) + '" data-project="' + A.esc(t.projectId) + '">查看镜头</button>' : "")
-        + '</div></td></tr>';
+        + (showProject ? '<td>' + A.esc(proj ? proj.name : "—") + '</td>' : '')
+        + '<td>' + A.esc(target) + '</td><td>' + A.esc(type) + '</td><td>' + A.pill(state, status) + '</td>'
+        + '<td class="mw110">' + details
+        + (waiting && row.timestamp ? '<div class="wait" data-since="' + A.esc(row.timestamp) + '"></div>' : '')
+        + '</td><td>' + A.esc(timestamp) + '</td><td><div class="row-actions">' + actions + '</div></td></tr>';
     });
-    h += '</tbody></table></div></div></div></div>';
-    return h;
+    return h + '</tbody></table></div></div></div></div>';
   };
 
   /* ---------- 12 积分与账单 ---------- */
@@ -971,13 +1302,17 @@ A.pages.overview = function(p){
     var acc = A.account || {};
     if(!acc.me) return "";
     var refresh = '<button class="btn sm ghost" data-act="payment-orders-refresh">刷新</button>';
-    if(!acc.orders){
-      return card("充值记录", '<div class="hint">订单正在加载…</div>', refresh);
+    if(acc.ordersError && !acc.orders){
+      return card("充值记录", '<p class="hint" role="status">暂时无法读取订单，请刷新重试。</p>', refresh);
     }
-    if(!acc.orders.length){
+    if(!acc.orders){
+      return card("充值记录", '<div class="hint">' + (A.remoteMode() ? '订单正在加载…' : '连接服务端后可查看订单。') + '</div>', refresh);
+    }
+    if(!acc.orders.length && !acc.ordersError){
       return card("充值记录", '<div class="hint">还没有充值记录。</div>', refresh);
     }
-    return card("充值记录", table('<th>时间</th><th>订单号</th><th class="num">积分</th><th>状态</th><th>操作</th>',
+    return card("充值记录", (acc.ordersError ? '<p class="hint" role="status">刷新失败，以下为上次读取的记录。</p>' : '')
+      + table('<th>时间</th><th>订单号</th><th class="num">积分</th><th>状态</th><th>操作</th>',
       acc.orders.map(function(o){
         var act = orderCanAct(o.status);
         return '<tr><td>' + A.esc(orderTime(o.created_at)) + '</td>'
@@ -1005,25 +1340,25 @@ A.pages.overview = function(p){
     }
     var L = A.DB.ledger;
     var cfg = A.DB.server.config || {};
+    var cv = A.creditView();
     var h = A.pageHead("积分与账单", "",
-      (A.isAdmin() ? '<button class="btn" data-act="admin-credit">充值积分</button>' : '')
-      + '<button class="btn" data-act="quote-preview">费用估算</button>');
+      (A.isAdmin() ? '<button class="btn" data-act="admin-credit">管理员加款</button>' : '')
+      + (p ? '<button class="btn" data-act="quote-preview">本集费用估算</button>' : ''));
     h += '<div class="grid g4">'
-      + '<div class="stat"><div class="l">可用积分</div><div class="v">' + L.balance + '</div><div class="hint">'
-      + (A.creditView().usable < L.balance ? '受上限约束，可用 ' + A.creditView().usable : '约 ¥' + (L.balance / 100).toFixed(2)) + '</div></div>'
+      + '<div class="stat"><div class="l">可用积分</div><div class="v">' + cv.usable + '</div><div class="hint">账户余额 ' + L.balance + ' 积分</div></div>'
       + '<div class="stat"><div class="l">冻结中</div><div class="v warn">' + L.frozen + '</div><div class="hint">生成完成后结算</div></div>'
-      + '<div class="stat"><div class="l">今日已用</div><div class="v">' + (cfg.daily_used || 0) + '</div><div class="hint">每日上限 ' + (cfg.daily_cap || "—") + '</div></div>'
-      + '<div class="stat"><div class="l">项目预算</div><div class="v">' + p.budget + '</div><div class="hint">' + A.esc(p.name) + '</div></div>'
+      + '<div class="stat"><div class="l">今日已用</div><div class="v">' + (cfg.daily_used || 0) + '</div><div class="hint">每日上限 ' + (cfg.daily_cap === 0 ? "不限" : (cfg.daily_cap || "—")) + '</div></div>'
+      + '<div class="stat"><div class="l">项目预算</div><div class="v">' + (p ? A.esc(p.budget) : "—") + '</div><div class="hint">' + (p ? A.esc(p.name) : "未选择项目") + '</div></div>'
       + '</div><div class="gap16"></div>';
-    var charges = (A.DB.charges || []).slice(-30).reverse();
-    h += '<div class="split"><div>';
+    var charges = (A.DB.charges || []).slice().reverse();
+    h += '<div class="split ops-sections"><div>';
     h += rechargeCard();
     h += ordersCard();
     h += card("消费记录", !charges.length ? '<div class="hint">暂无消费记录</div>'
       : table('<th>日期</th>'
           + (A.activeProjects().length > 1 ? '<th>项目</th>' : '')
           + '<th>内容</th><th>状态</th><th class="num">冻结</th><th class="num">实扣</th>'
-          + '<th class="num" title="Liblib 账户里实际扣掉的积分">Liblib</th>',
+          + '<th class="num" title="上游服务回传的实际扣点">上游积分</th>',
           charges.map(function(c){
             var proj = A.project(c.projectId);
             var st = c.state || "settled";
@@ -1047,12 +1382,7 @@ A.pages.overview = function(p){
               note = '<div class="hint">' + (c.upstreamTaskId
                 ? "正在向模型服务核实，确认后自动结算或原路退回；也可以现在就自己确认："
                 : "结果未知：这笔冻结需要你确认「到底跑没跑」，再决定结算还是退回。")
-                + '</div><div class="mt8">'
-                + '<button class="btn sm" data-act="resolve-charge" data-id="' + A.esc(c.id)
-                + '" data-outcome="failed" data-cap="' + c.cap + '">未执行，退回</button> '
-                + '<button class="btn sm" data-act="resolve-charge" data-id="' + A.esc(c.id)
-                + '" data-outcome="succeeded" data-cap="' + c.cap + '">已执行，结算</button>'
-                + '</div>';
+                + '</div><div class="mt8">' + chargeReviewActions(c) + '</div>';
             }
             /* 「实扣」是平台积分（自带密钥时恒为 0），而用户真正花掉的是**上游积分**。
                之前页面上一片 0，看起来像没花钱——补一列上游真值。 */
@@ -1076,7 +1406,6 @@ A.pages.overview = function(p){
           }).join("")));
     h += '</div><div>';
     function price(act){ var v = A.priceOf(act); return v == null ? "—" : (v ? v + " 积分" : "免费"); }
-    var cv = A.creditView();
     var limitBody = '<form id="credit-limit-form">'
       + A.fInput("单次上限（积分）", "single", cv.single === null ? "" : cv.single, {type:"number", min:0, placeholder:"不限"})
       + A.fInput("总量上限（积分）", "total", cv.total === null ? "" : cv.total, {type:"number", min:0, placeholder:"不限"})
@@ -1112,15 +1441,9 @@ A.pages.overview = function(p){
     A.accountProbe();
     var acc = A.account || {};
     var me = acc.me;
-    var h = A.pageHead("账户", "本机访问无需登录；只有从其它设备访问时才需要账号");
-
-    /* 本机（localhost）访问时会话是隐式的：左下角已经写着「local · 管理员」。
-       把登录/注册摆在第一屏，会让人以为「不登录就不能用」。第一屏只回答
-       「我现在是谁」，登录表单收进折叠区。 */
-    h += card("当前身份", A.kv([
-      ["身份", me ? (me.username + (me.admin ? " · 管理员" : "")) : "local · 本机管理员"],
-      ["访问方式", A.remoteMode() ? "本机回环地址（无需登录）" : "离线示例"]
-    ]) + '<div class="hint mt8">从局域网或公网打开时才需要账号登录。</div>');
+    var h = A.pageHead("账户", "");
+    var cfg = A.DB.server.config || {};
+    var local = !me && cfg.owner === "local" && !A.loginRequired;
 
     if(me){
       /* /me 不带用户名（会话里只有 owner），所以优先用登录时拿到的账号名，
@@ -1133,11 +1456,11 @@ A.pages.overview = function(p){
         + '</form>'
         + '<div class="hint">密码需为 8–128 位字符</div>'
         + '<div class="btnbar"><button class="btn primary" data-act="account-password">保存新密码</button></div>';
-      h += '<div class="split"><div>'
+      h += '<div class="split ops-sections"><div>'
         + card("当前账号", A.kv([
             ["账号", name],
             ["身份", me.admin ? "管理员" : "创作者"],
-            ["可用积分", A.DB.ledger.balance + " 积分"]]))
+            ["可用积分", A.creditView().usable + " 积分"]]))
         + card("修改密码", passwordForm)
         + '</div><div>'
         + card("退出登录",
@@ -1159,11 +1482,12 @@ A.pages.overview = function(p){
       + '</form>'
       + '<div class="hint">账号需为 3–64 位字母、数字或 _ . -；密码需为 8–128 位字符</div>'
       + '<div class="btnbar"><button class="btn primary" data-act="account-register">注册</button></div>';
-    h += '<details class="adv"><summary>从其它设备访问时登录 / 注册</summary>'
-      + '<div class="gap16"></div>'
-      + '<div class="row"><div>' + card("登录", loginForm) + '</div>'
-      + '<div>' + card("注册", registerForm) + '</div></div>'
-      + '</details>';
+    h += '<div class="split ops-sections"><div>' + card("登录", loginForm)
+      + '<details class="adv ops-register"><summary>注册新账号</summary>' + registerForm + '</details></div>'
+      + card("当前访问", A.kv([
+        ["身份", local ? (cfg.admin ? "本机管理员" : "本机用户") : "未登录"],
+        ["工作区", A.loginRequired ? "需要登录" : A.remoteMode() ? "已连接服务端" : "离线模式"]
+      ])) + '</div>';
     return h;
   };
 
@@ -1172,6 +1496,13 @@ A.pages.overview = function(p){
     var cfg = A.DB.server.config || {};
     var cr = cfg.credentials || {liblib:{}, llm:{}};
     var lib = cr.liblib || {}, llm = cr.llm || {}, tts = cr.tts || {};
+    var channels = cfg.channels || {};
+    var mediaNames = {mock:"示例素材", comfyui:"ComfyUI", official:"Liblib 官方接口", workflow:"Liblib 工作流"};
+    var imageRoute = channels.keyframe || (lib.configured ? "official" : "mock");
+    var videoRoute = channels["image-to-video"] || (lib.configured ? "official" : "mock");
+    var externalText = channels.text ? channels.text === "llm" : !!llm.configured;
+    var externalVoice = channels.voice ? channels.voice === "tts" : !!cfg.tts_configured;
+    var sampleVoice = cfg.offline === true || (!channels.voice && imageRoute === "mock" && !cfg.provider);
     var test = A._credTest || {};
     var online = A.remoteMode();
     function status(on, yes, no){
@@ -1184,19 +1515,17 @@ A.pages.overview = function(p){
     }
     var h = A.pageHead("模型设置", "",
       (lib.configured || llm.configured || tts.configured)
-        ? '<button class="btn" data-act="test-credentials">检测连接</button>' : '');
+        ? '<button class="btn" data-act="test-credentials">检测已保存的密钥</button>' : '');
     if(!online){
       h += A.banner("当前无法连接服务器，暂时不能修改模型设置。", "danger");
     }
-    h += '<div class="grid g3">'
-      + '<div class="stat"><div class="l">' + A.icon("image") + '图片与视频</div><div class="v">'
-      + status(lib.configured, "Liblib", "示例素材") + '</div></div>'
-      + '<div class="stat"><div class="l">' + A.icon("file") + '剧本与分镜</div><div class="v">'
-      + status(llm.configured, "文本模型", "内置规则") + '</div></div>'
-      + '<div class="stat"><div class="l">' + A.icon("mic") + '配音</div><div class="v">'
-      + status(cfg.tts_configured, "配音服务", lib.configured ? "未配置" : "内置语音") + '</div></div>'
-      + '</div><div class="gap16"></div>';
-    if(lib.configured){
+    var routes = [["角色图与关键帧", mediaNames[imageRoute] || imageRoute],
+      ["镜头视频", mediaNames[videoRoute] || videoRoute], ["剧本与分镜", externalText ? (llm.model || "文本模型") : "内置规则"],
+      ["配音", externalVoice ? ("配音服务" + (tts.model ? " · " + tts.model : "")) : (sampleVoice ? "内置语音" : "未配置")]];
+    h += '<section class="card ops-model-routes"><h2>当前生成通道</h2><dl>'
+      + routes.map(function(route){ return '<div><dt>' + A.esc(route[0]) + '</dt><dd>' + A.esc(route[1]) + '</dd></div>'; }).join("")
+      + '</dl></section>';
+    if(lib.configured && [imageRoute, videoRoute].some(function(x){ return x === "workflow" || x === "official"; })){
       /* 这条必须说准：首帧是**上传**到上游对象存储的，公网地址只是退回方案。
          之前这里写「视频生成需要公网地址」，直接把新用户引去折腾隧道。 */
       h += A.banner("已接入 Liblib：图片与视频使用你自己的账户额度，平台不再扣积分。"
@@ -1232,7 +1561,7 @@ A.pages.overview = function(p){
     /* 对外地址是**兜底**，不是首次使用的必经步骤：先让用户看到该填的密钥，
        把这块收进页尾的折叠区，避免「一个可选配置占满第一屏」。 */
     var deployCard = card("对外地址（可选 · 上传失败时的兜底）", deployBody);
-    h += '<div class="grid g2"><div>';
+    h += '<div class="grid g2 ops-sections"><div>';
     h += card("Liblib（图片与视频）", '<form id="liblib-form">'
         + A.fInput("AccessKey", "access", "", {placeholder: lib.access_key || "在 Liblib 开放平台获取"})
         + A.fInput("SecretKey", "secret", "", {type: "password", placeholder: lib.secret_key || "在 Liblib 开放平台获取"})
@@ -1262,7 +1591,7 @@ A.pages.overview = function(p){
         + A.fInput("模型名称", "model", llm.model || "", {placeholder: "例如 deepseek-chat"})
         + A.fInput("API Key", "key", "", {type: "password", placeholder: llm.api_key || "支持 OpenAI 兼容接口"})
         + '</form>'
-        + '<div class="hint">不填写时，剧本生成、诊断与分镜使用内置规则。</div>'
+        + '<div class="hint">留空时沿用服务端的文本通道。</div>'
         + result(test.llm)
         + '<div class="btnbar"><button class="btn primary sm" data-act="save-llm">保存</button>'
         + (llm.configured ? '<button class="btn sm danger" data-act="clear-credentials" data-scope="llm">清除</button>' : '')
@@ -1336,16 +1665,20 @@ A.pages.overview = function(p){
   }
 
   A.pages.admin = function(p){
+    if(A.remoteMode() && A.DB.server.config && A.DB.server.config.admin === false){
+      return A.pageHead("系统管理", "") + A.empty("当前账号没有管理权限。", "users",
+        '<button class="btn" data-act="nav" data-page="account">查看账户</button>');
+    }
     var held = A.DB.tasks.filter(function(t){ return t.state === "held"; });
     var pend = A.pendingChargesAll();
     var h = A.pageHead("系统管理", "");
-    h += '<div class="split"><div>';
+    h += '<div class="split ops-sections"><div>';
     h += card("待复核", (!held.length && !pend.length)
       ? A.empty('没有需要复核的记录。结果未知的任务会出现在这里，由你确认。', "check")
       : table('<th>项目</th><th>内容</th><th class="num">冻结</th><th>时间</th><th></th>',
           held.map(function(t){
             var proj = A.project(t.projectId);
-            return '<tr><td>' + A.esc(proj ? proj.name : "—") + '</td><td>关键帧 · ' + A.esc(proj ? shotLabel(proj, t.shotId) : "") + '</td>'
+            return '<tr><td>' + A.esc(proj ? proj.name : "—") + '</td><td>' + (t.kind === "video" ? "镜头视频" : "关键帧") + ' · ' + A.esc(proj ? shotLabel(proj, t.shotId) : "") + '</td>'
               + '<td class="num">' + t.reserve + '</td><td>' + A.esc(t.createdAt || "") + '</td>'
               + '<td><button class="btn sm" data-act="release-held" data-id="' + A.esc(t.id) + '">释放</button></td></tr>';
           }).join("")
@@ -1412,7 +1745,7 @@ A.pages.overview = function(p){
         ["标识文案", aiCfg.ai_disclosure || A.aiDisclosure()],
         ["标识位置", positions.join("、")]])
       + '<div class="hint mt8">标识位置由服务端配置决定；烧入画面需法务口径确认后开启。</div>');
-    h += card("数据", '<div class="btnbar tight">'
+    h += card("数据备份与恢复", '<div class="btnbar tight">'
       + '<button class="btn sm" data-act="export-data">' + A.icon("download") + '导出</button>'
       + '<button class="btn sm" data-act="import-data">' + A.icon("upload") + '导入</button>'
       + '<button class="btn sm danger" data-act="reset-all">重置全部数据</button></div>');
@@ -1421,7 +1754,13 @@ A.pages.overview = function(p){
   };
 
   /* ---------- 14 创作画布（未在导航中展示） ---------- */
-  A.pages.canvas = function(){
-    return A.pageHead("创作画布", "") + A.empty('敬请期待。', "layout");
+  A.pages.canvas = function(p){
+    var h = A.pageHead("创作画布", p ? p.name : "");
+    if(!p) return h + A.empty("创建项目后，可在这里打开分镜和角色资料。", "layout",
+      '<button class="btn primary" data-act="new-project">新建项目</button>');
+    return h + '<div class="grid g2 ops-sections">' + card("分镜", '<p>' + p.shots.length + ' 个镜头</p>'
+      + '<button class="btn primary" data-act="nav" data-page="storyboard">打开分镜</button>')
+      + card("角色与场景", '<p>' + p.assets.characters.length + ' 个角色 · ' + p.assets.scenes.length + ' 个场景</p>'
+      + '<button class="btn" data-act="nav" data-page="assets">查看角色与场景</button>') + '</div>';
   };
 })(App);

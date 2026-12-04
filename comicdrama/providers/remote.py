@@ -55,6 +55,7 @@ from ..liblib.contracts import ProviderError
 from ..liblib.rate_limiter import RateLimiter
 from ..media_store import DramaMediaStore
 from ..sample_media import dimensions, prompt_with_settings
+from ..script_format import SILENT_SCRIPT, dialogue_line, scene_headings
 from .base import result
 from .structured import answer_content, opening, storyboard
 
@@ -154,6 +155,7 @@ class RemoteDramaConfig:
     llm_base_url: str  # 指向 /v1，例如 https://api.example.com/v1
     llm_model: str
     llm_key_env: str = "DRAMA_LLM_API_KEY"
+    use_llm_auth: bool = True
     llm_timeout: float = 60.0
     tts_url: str = ""
     tts_key_env: str = "DRAMA_TTS_API_KEY"
@@ -275,7 +277,9 @@ class RemoteDramaProvider:
         return key
 
     def _chat(self, system: str, user: str, required: tuple[str, ...]) -> dict[str, Any]:
-        key = self._key(self.cfg.llm_key_env)
+        headers = {"Content-Type": "application/json"}
+        if self.cfg.use_llm_auth:
+            headers["Authorization"] = f"Bearer {self._key(self.cfg.llm_key_env)}"
         url = f"{self.cfg.llm_base_url.rstrip('/')}/chat/completions"
         body = {
             "model": self.cfg.llm_model,
@@ -288,10 +292,7 @@ class RemoteDramaProvider:
         request = urllib.request.Request(
             url,
             data=json.dumps(body).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {key}",
-            },
+            headers=headers,
         )
         try:
             with urllib.request.urlopen(request, timeout=self.cfg.llm_timeout) as response:
@@ -421,7 +422,10 @@ class RemoteDramaProvider:
         那里读到的永远是 None，会被误写成「上游免费」。
         """
 
+        submit_completed = False
+
         async def run() -> bytes:
+            nonlocal submit_completed
             submitted = await client.submit(
                 task_id=uuid.uuid4().hex[:16],
                 request_id=uuid.uuid4().hex[:16],
@@ -429,6 +433,7 @@ class RemoteDramaProvider:
                 width=width,
                 height=height,
             )
+            submit_completed = True
             # 任务编号在提交成功那一刻就有了，**先记下来**：之后无论哪一步失败，
             # 管理员都能拿着这个编号去上游控制台查确切原因。
             # `[-1] 执行异常` 这种上游文案没有编号就完全无法追。
@@ -448,7 +453,10 @@ class RemoteDramaProvider:
                         usage,
                     )
                 if polled.state == "held":
-                    raise AppError("drama_generation_held", "upstream result is indeterminate", 503)
+                    raise _with_usage(
+                        AppError("drama_generation_held", "upstream result is indeterminate", 503),
+                        usage,
+                    )
                 if polled.state == "succeeded":
                     # 先把上游自报用量记下来，再判素材：`status=5` 但拿不到可转存
                     # 素材时上游**已经扣费**，这个数字是管理员判断结算/退款的关键。
@@ -473,7 +481,9 @@ class RemoteDramaProvider:
                         raise _with_usage(error, usage)
                     return await client.fetch(polled.assets[0])
                 await asyncio.sleep(self.cfg.poll_seconds)
-            raise AppError("drama_generation_timeout", "upstream task timed out", 504)
+            raise _with_usage(
+                AppError("drama_generation_timeout", "upstream task timed out", 504), usage
+            )
 
         try:
             # Provider 方法同步，且 DramaService 把生成放在 asyncio.to_thread 里，
@@ -495,7 +505,9 @@ class RemoteDramaProvider:
             # 才发生的，任务可能已经在跑，绝不能当「未执行」退款退掉。
             # 实测代价：5 次真实失败里 3 次是确定性的提交拒绝，却全部落成待复核，
             # 每次都要人工解锁才能重试。
-            rejected = exc.code == "upstream_rejected"
+            rejected = not submit_completed and (
+                exc.code == "upstream_rejected" or exc.outcome == "rejected"
+            )
             error = AppError(
                 "drama_upstream_rejected" if rejected else "drama_upstream",
                 text,
@@ -528,6 +540,11 @@ class RemoteDramaProvider:
     def channels(self) -> dict[str, str]:
         """当前真正在用的通道，供 `/config` 如实下发（mock 没有这个属性）。"""
         return {"image-to-video": self.cfg.i2v_channel, "keyframe": self.cfg.t2i_channel}
+
+    @property
+    def preview_capabilities(self) -> dict[str, bool]:
+        """LibLib 通道未实现快速预览降步数/降分辨率档位。"""
+        return {"keyframe": False, "image-to-video": False}
 
     def _seedream_size(self, settings: dict[str, Any]) -> tuple[int, int, bool]:
         """项目设定 -> seedreamV4 接受的 (宽, 高, 是否被调整)。
@@ -721,7 +738,8 @@ class RemoteDramaProvider:
     def script_doctor(self, layers: dict[str, Any], *, owner: str) -> dict[str, Any]:
         data = self._chat(
             "你是短剧剧本医生。只输出 JSON："
-            '{"findings":["..."],"scenes":["..."],"dialogue_count":0}。findings 是具体可执行的诊断。',
+            '{"findings":["..."],"scenes":["..."],"dialogue_count":0}。findings 是具体可执行的诊断。'
+            "尊重明确的无对白设定，以动作与声音能否交代剧情为准。字幕、环境声和镜头标签不计入对白。",
             json.dumps(layers, ensure_ascii=False),
             ("findings",),
         )
@@ -742,14 +760,42 @@ class RemoteDramaProvider:
             self._note(),
         )
 
-    def creative_start(self, kind: str, text: str, *, owner: str) -> dict[str, Any]:
+    def creative_start(
+        self, kind: str, text: str, *, owner: str, context: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        importing = kind == "script"
+        instruction = {
+            "script": "从已有剧本归纳梗概和本集大纲即可，body 可省略。程序会保留原稿中的人物、动作、台词、声音和字幕。",
+            "novel": "把本段原文改编为可拍摄的场面，保留人物关系、事件顺序和关键动作。",
+        }.get(
+            kind, "从这句话写成本集可拍的短片。围绕创意安排开端、转折和结尾，多集项目也只写当前集。"
+        )
+
+        def validate(data: dict[str, Any]) -> dict[str, str]:
+            if importing and isinstance(data.get("layers"), dict):
+                data = {**data, "layers": {**data["layers"], "body": text}}
+            layers = opening(data)
+            layers["body"] = scene_headings(text if importing else layers["body"])
+            if not importing and SILENT_SCRIPT.search(text):
+                if any(dialogue_line(line) for line in layers["body"].splitlines()):
+                    raise ValueError(
+                        "原文要求无对白。请把人物台词改为可见动作，保留环境音和指定字幕。"
+                    )
+                if not SILENT_SCRIPT.search(layers["body"]):
+                    layers["body"] += "\n（全片无对白）"
+            return layers
+
         layers = self._validated_chat(
-            "你是短剧编剧。只输出 JSON："
-            '{"layers":{"logline":"...","outline":"...","body":"..."}}。'
-            "三个字段均为非空字符串。body 分场并含对白行「角色：台词」。",
-            json.dumps({"kind": kind, "text": text}, ensure_ascii=False),
+            "你是短剧编剧。用中文，只输出 JSON："
+            '{"layers":{"logline":"一句话梗概","outline":"本集事件顺序","body":"分场正文"}}。'
+            "沿用用户文字和项目设定中的时代、地域、题材与人物关系，按 duration 的秒数控制本集事件量。"
+            "eps 是总集数，episode 是当前集。未说明的时代、地点与日期可留白。"
+            "每场另起一行写【场景 1 · 地点】，依次编号，已知时段可接在地点后。"
+            "用户要求无对白时用动作、环境音与明确指定的字幕讲述；只在确有对白时用「角色：台词」。"
+            + instruction,
+            json.dumps({"kind": kind, "text": text, "project": context or {}}, ensure_ascii=False),
             "layers",
-            opening,
+            validate,
         )
         return result(
             self.name,

@@ -27,4 +27,5 @@ node_modules/
 .workbuddy/
 .claude/
 
-out/
+out/*
+!/out/deepseek-storyboard-30s.json

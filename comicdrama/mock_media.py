@@ -17,6 +17,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .script_format import SILENT_SCRIPT, dialogue_line, scene_headings
+
 _PROVIDER = "mock"
 _DISCLAIMER = "本地规则 / 占位生成，不是模型输出；付费开通真实模型后由 Provider 替换"
 
@@ -134,13 +136,14 @@ def script_doctor(layers: dict[str, Any]) -> dict[str, Any]:
     logline = str(layers.get("logline") or "")
     scenes = re.findall(r"【场景\s*([^】]+)】", body)
     lines = [x for x in body.splitlines() if x.strip()]
-    dialogue = [x for x in lines if "：" in x and not x.startswith("（")]
+    dialogue = [x for x in lines if dialogue_line(x)]
     findings: list[str] = []
     if len(logline) < 12:
         findings.append("故事设定少于 12 字，建议补清「谁 / 想要什么 / 障碍」")
     if not scenes:
         findings.append("剧本正文未发现【场景 …】标记，无法按场景拆分分镜")
-    if len(dialogue) < 2:
+    silent = SILENT_SCRIPT.search("\n".join((logline, outline, body)))
+    if len(dialogue) < 2 and not silent:
         findings.append("可识别对白少于 2 条，配音与字幕轨会接近空轨")
     if outline and len(outline) < 20:
         findings.append("分集大纲过短，建议按「起 / 承 / 转 / 合」补齐")
@@ -160,28 +163,35 @@ def script_doctor(layers: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def creative_start(kind: str, text: str) -> dict[str, Any]:
+def creative_start(
+    kind: str, text: str, *, context: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """按入口类型把用户输入套进三层剧本模板；不做任何生成式扩写。"""
-    seed = (text or "").strip() or "一封迟到的信，在雨夜被重新送回"
-    templates: dict[str, dict[str, str]] = {
-        "idea": {
-            "logline": f"{seed}。主人公必须在一个夜晚做出决定。",
-            "outline": "开场：线索出现；推进：人物回到旧地；对峙：两人隔着距离对话；收束：留一盏灯。",
-            "body": f"【场景 1 · 旧地 · 夜 · 雨】\n（旁白）{seed}。\n"
-            "【场景 2 · 门廊 · 夜 · 雨】\n甲：你还是来了。\n乙：我收到信了。",
-        },
-        "novel": {
-            "logline": f"改编自长文：{seed[:40]}",
-            "outline": "按原文段落顺序切分：第一场建立环境，第二场引入冲突，第三场留出余韵。",
-            "body": f"【场景 1 · 环境建立】\n{seed[:120]}\n【场景 2 · 冲突】\n（此处保留原文对白）",
-        },
-        "script": {
-            "logline": "已有剧本，直接以正文作为制作基准。",
-            "outline": "以用户提供的剧本正文为准，不自动改写。",
-            "body": seed,
-        },
-    }
-    layers = templates.get(kind, templates["idea"])
+    seed = text.strip()
+    if not seed:
+        raise ValueError("请输入创意或原文")
+    script = scene_headings(text if kind == "script" else seed)
+    events = [
+        part.strip()
+        for part in re.split(r"(?<=[。！？])|\r?\n", seed)
+        if part.strip() and not re.match(r"^(?:【场景|场景\s*\d*\s*[:：])", part.strip())
+    ]
+    premise = events[0] if events else seed
+    settings = context or {}
+    ep = f"第 {settings['episode']} 集" if settings.get("episode") else ""
+    if ep and settings.get("eps"):
+        ep += f" / 共 {settings['eps']} 集"
+    if settings.get("duration"):
+        ep += f"（{settings['duration']} 秒）"
+    ep = " · ".join(
+        filter(
+            None, (str(settings.get("genre") or ""), ep, str(settings.get("episodeTitle") or ""))
+        )
+    )
+    outline = "\n".join(dict.fromkeys(events)) or premise
+    if kind == "idea":
+        script += "\n（取景）先交代人物所在的空间，再切近景呈现关键动作。"
+    layers = {"logline": premise, "outline": f"{ep}\n{outline}".strip(), "body": script}
     return _result(
         "creative-start",
         "创作起点骨架（本地模板）",
@@ -193,16 +203,47 @@ def creative_start(kind: str, text: str) -> dict[str, Any]:
     )
 
 
+_SCRIPT_ROLE_LABELS = re.compile(
+    r"男生|女生|新娘|新郎|男主角|女主角|母亲|父亲|奶奶|爷爷|老师|医生|护士|店员|保安|司机"
+)
+_CAST_LINE = re.compile(r"^[（(]?出镜角色\s*[:：]\s*(.+?)[）)]?$")
+_NON_SPEAKER_LABELS = {"场景", "声音", "音效", "配乐", "字幕", "画面", "出镜角色"}
+
+
+def _script_characters(layers: dict[str, Any]) -> list[str]:
+    """提取明确列出的角色、对白说话人和叙述里的常见身份称谓。"""
+    roles: dict[str, None] = {}
+    for line in str(layers.get("body") or "").splitlines():
+        line = line.strip()
+        if cast := _CAST_LINE.fullmatch(line):
+            names = re.split(r"[、，,]", cast[1])
+            roles.update(
+                (name, None) for part in names if (name := part.strip()) and len(name) <= 32
+            )
+        elif speaker := re.match(r"^([^\s：（）【】]{2,6})：", line):
+            if speaker[1] not in _NON_SPEAKER_LABELS:
+                roles[speaker[1]] = None
+
+    for field in ("body", "outline", "logline"):
+        for line in str(layers.get(field) or "").splitlines():
+            line = line.strip()
+            if line.startswith(("【场景", "（", "(")):
+                continue
+            if field == "body" and re.match(r"^(声音|音效|配乐|字幕|出镜角色)\s*[:：]", line):
+                continue
+            roles.update((match[0], None) for match in _SCRIPT_ROLE_LABELS.finditer(line))
+    return list(roles)
+
+
 def extract_assets(layers: dict[str, Any]) -> dict[str, Any]:
     """从剧本正文里做确定性的实体抽取（正则 + 白名单），不调用 LLM。"""
     body = str(layers.get("body") or "")
     scenes = re.findall(r"【场景\s*\d+\s*·\s*([^·】]+)", body)
-    roles = re.findall(r"^([^\s：（）【】]{2,6})：", body, flags=re.MULTILINE)
+    roles = _script_characters(layers)
     props = [w for w in ("信", "信封", "伞", "灯", "钥匙", "照片") if w in body]
-    unique_roles = list(dict.fromkeys(roles))
     unique_scenes = list(dict.fromkeys(s.strip() for s in scenes))
     found = {
-        "characters": [{"name": r, "prompt": f"角色 {r} 外形锚点（待补）"} for r in unique_roles],
+        "characters": [{"name": r, "prompt": f"角色 {r} 外形锚点（待补）"} for r in roles],
         "scenes": [{"name": s, "prompt": f"场景 {s} 冷调锚点（待补）"} for s in unique_scenes],
         "props": [{"name": p, "prompt": f"道具 {p} 特写锚点（待补）"} for p in props],
     }
@@ -232,7 +273,7 @@ def resplit_shots(layers: dict[str, Any]) -> dict[str, Any]:
         place = header.group(1).strip() if header else "未标注场景"
         lines = [x.strip() for x in block.splitlines() if x.strip()]
         for line in lines[1:] or [lines[0]]:
-            is_dialogue = "：" in line and not line.startswith("（")
+            is_dialogue = dialogue_line(line)
             shots.append(
                 {
                     "dur": 3 if is_dialogue else 2,

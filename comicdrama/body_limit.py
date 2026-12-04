@@ -13,10 +13,10 @@ class BodyLimit:
         max_bytes: int,
         receive_timeout: float = 10,
         prefix: str | None = None,
-        reference_bytes: int | None = None,
+        upload_bytes: dict[str, int] | None = None,
     ):
         self.app, self.max_bytes = app, max_bytes
-        self.reference_bytes = reference_bytes
+        self.upload_bytes = upload_bytes or {}
         self.receive_timeout, self.prefix = receive_timeout, prefix
 
     async def __call__(self, scope, receive, send):
@@ -26,13 +26,15 @@ class BodyLimit:
             return await self.app(scope, receive, send)
         limit = self.max_bytes
         if (
-            self.reference_bytes
+            self.upload_bytes
             and scope["method"] == "POST"
             and scope["path"] == "/api/v1/drama/uploads"
         ):
-            kinds = parse_qs(scope.get("query_string", b"").decode("latin-1")).get("kind", [])
-            if kinds == ["reference"]:
-                limit = self.reference_bytes
+            kinds = parse_qs(
+                scope.get("query_string", b"").decode("latin-1"), keep_blank_values=True
+            ).get("kind", [])
+            if len(kinds) == 1:
+                limit = self.upload_bytes.get(kinds[0], limit)
         body = bytearray()
         deadline = asyncio.get_running_loop().time() + self.receive_timeout
         while True:

@@ -34,7 +34,7 @@
   /* ---- 表单控件 ---- */
   A.fInput = function(label, name, value, opts){
     opts = opts || {};
-    return '<div class="field"><label>'+A.esc(label)+'</label><input name="'+A.esc(name)+'" '
+    return '<div class="field"><label>'+A.esc(label)+'</label><input aria-label="'+A.esc(label)+'" name="'+A.esc(name)+'" '
       + 'type="'+(opts.type||"text")+'" value="'+A.esc(value==null?"":value)+'"'
       + (opts.placeholder ? ' placeholder="'+A.esc(opts.placeholder)+'"' : "")
       + (opts.min != null ? ' min="'+opts.min+'"' : "")
@@ -46,10 +46,10 @@
       var v = typeof o === "string" ? o : o.value, t = typeof o === "string" ? o : o.label;
       return '<option value="'+A.esc(v)+'"'+(String(v)===String(value)?" selected":"")+'>'+A.esc(t)+'</option>';
     }).join("");
-    return '<div class="field"><label>'+A.esc(label)+'</label><select name="'+A.esc(name)+'">'+opts+'</select></div>';
+    return '<div class="field"><label>'+A.esc(label)+'</label><select aria-label="'+A.esc(label)+'" name="'+A.esc(name)+'">'+opts+'</select></div>';
   };
   A.fTextarea = function(label, name, value, rows, placeholder){
-    return '<div class="field"><label>'+A.esc(label)+'</label><textarea name="'+A.esc(name)+'" rows="'+(rows||4)+'"'
+    return '<div class="field"><label>'+A.esc(label)+'</label><textarea aria-label="'+A.esc(label)+'" name="'+A.esc(name)+'" rows="'+(rows||4)+'"'
       + (placeholder ? ' placeholder="'+A.esc(placeholder)+'"' : '') + '>'
       + A.esc(value==null?"":value)+'</textarea></div>';
   };
@@ -71,30 +71,39 @@
 
   /* ---- 模态框 ---- */
   A._modalSubmit = null;
+  var modalOpener;
   A.openModal = function(cfg){
     if(A.stopTakePreview) A.stopTakePreview();
     var mask = document.getElementById("modal-mask"), box = document.getElementById("modal");
-    box.innerHTML = '<h2>'+A.esc(cfg.title)+'</h2>'
+    if(mask.hidden) modalOpener = document.activeElement;
+    box.innerHTML = '<h2 id="modal-title" tabindex="-1">'+A.esc(cfg.title)+'</h2>'
       + (cfg.note ? '<div class="notice">'+cfg.note+'</div>' : "")
       + (cfg.body || "")
       + '<div class="btnbar">'
-      + '<button class="btn" data-act="close-modal">取消</button>'
+      + '<button class="btn" data-act="close-modal">'+(cfg.submitLabel===null ? "关闭" : "取消")+'</button>'
       + (cfg.submitLabel === null ? "" : '<button class="btn primary" data-act="modal-submit">'+A.esc(cfg.submitLabel||"保存")+'</button>')
       + '</div>';
     A._modalSubmit = cfg.onSubmit || null;
     mask.hidden = false;
+    if(mask.setAttribute) mask.setAttribute("aria-labelledby","modal-title");
+    if(box.firstElementChild) box.firstElementChild.focus({preventScroll:true});
   };
   A.closeModal = function(){
     if(A.stopTakePreview) A.stopTakePreview();
     document.getElementById("modal-mask").hidden = true;
     A._modalSubmit = null;
+    if(modalOpener && modalOpener.isConnected) modalOpener.focus({preventScroll:true});
+    modalOpener = null;
   };
   A.confirmModal = function(title, message, onYes){
     A.openModal({title:title, body:'<p class="confirm">'+A.esc(message)+'</p>',
-                 submitLabel:"确认", onSubmit:function(){ onYes(); }});
+                 submitLabel:"确认", onSubmit:function(){ return onYes(); }});
   };
   A.submitModal = async function(){
     if(!A._modalSubmit) { A.closeModal(); return; }
+    var submit = document.querySelector('#modal [data-act="modal-submit"]');
+    if(submit && submit.disabled) return;
+    var action = A._modalSubmit;
     var form = {};
     var nodes = document.querySelectorAll("#modal [name]");
     for(var i=0;i<nodes.length;i++){
@@ -102,10 +111,13 @@
       form[el.name] = el.type === "checkbox" ? el.checked : el.value;
     }
     try {
-      var r = await A._modalSubmit(form);
-      if(r !== false){ A.closeModal(); A.render(); }
+      if(submit) submit.disabled = true;
+      var r = await action(form);
+      if(r !== false && A._modalSubmit === action){ A.closeModal(); A.render(); }
     } catch(e){
       A.toast(e && e.message ? e.message : String(e));
+    } finally {
+      if(submit && submit.isConnected && !submit.dataset.manualAvailability) submit.disabled = false;
     }
   };
 })(App);

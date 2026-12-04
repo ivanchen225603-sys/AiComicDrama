@@ -31,6 +31,42 @@ PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
 TEN_DAYS = 10 * 86400
 
 
+def test_cover_inventory_uses_owner_sample_registry_and_only_referenced_images(
+    tmp_path, monkeypatch
+):
+    media = DramaMediaStore(tmp_path)
+    ids = ["a" * 16, "b" * 16, "c" * 16, "d" * 16, "e" * 16, "f" * 16]
+    real, mock, gone, video, unused, pending = [f"/api/v1/drama/assets/{i}" for i in ids]
+    project = {
+        "shots": [{"imageUrl": real}, {"imageUrl": video}],
+        "assets": {
+            "scenes": [{"imageUrl": mock}],
+            "characters": [
+                {"imageUrl": gone, "referenceViews": [{"approved": real, "pending": pending}]}
+            ],
+        },
+    }
+
+    def files(owner):
+        assert owner == "studio"
+        return [
+            tmp_path / (name + ext)
+            for name, ext in zip(
+                ids, [".png", ".png", ".txt", ".mp4", ".webp", ".jpg"], strict=True
+            )
+        ]
+
+    monkeypatch.setattr(media, "_files", files)
+    monkeypatch.setattr(media, "sample_ids", lambda owner: {ids[1]})
+    assert media.cover_media("studio", [project]) == {
+        real: "image",
+        mock: "sample",
+        gone: "missing",
+        video: "missing",
+    }
+    assert media.cover_media("studio", []) == {}
+
+
 def _store(tmp_path: Path) -> DramaMediaStore:
     return DramaMediaStore(tmp_path / "media", quota_bytes=0)
 

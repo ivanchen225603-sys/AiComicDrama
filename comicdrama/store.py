@@ -31,6 +31,7 @@ from typing import Any, TypeVar
 from .accounts import ACCOUNT_SCHEMA
 from .compose import parse_resolution, parse_subtitle_mode
 from .moderation import AUDIT_REJECT_MARK
+from .music_jobs import MUSIC_SCHEMA, music_rows
 from .payments import ORDER_SCHEMA
 from .pricing import (
     CREDIT_LIMIT_MAX,
@@ -48,6 +49,7 @@ from .video_takes import validate_takes
 from .wallet import SEED_POINTS, DramaWallet, LegacyWallet
 
 T = TypeVar("T")
+ASSET_GENERATION_ACTION = "queueAssetGeneration"
 
 # 导入校验里「字段级」失败的错误码。默认导入失败一律 invalid_import（整档结构坏了），
 # 但字段级错误必须能让用户直接看出是哪个字段，服务层据此把 code 透传出去。
@@ -216,6 +218,7 @@ _SCHEMA = (
     # 也不进 reset() 的 DELETE 清单（不随演示数据重置）。三张表仍在这一份
     # drama.sqlite 里，由同一个连接、同一把 RLock 串行访问。
     *ACCOUNT_SCHEMA,
+    *MUSIC_SCHEMA,
     *ORDER_SCHEMA,
 )
 
@@ -723,7 +726,7 @@ class DramaStore:
                 self.db.execute("ROLLBACK")
                 raise
 
-    def video_job(self, owner: str, task: dict[str, Any]) -> dict[str, Any] | None:
+    def render_receipt(self, owner: str, task: dict[str, Any]) -> dict[str, Any] | None:
         row = self.read(
             lambda db: db.execute(
                 "SELECT receipt FROM drama_video_jobs WHERE owner=? AND task=? AND ticket=?",
@@ -739,7 +742,7 @@ class DramaStore:
             return {"job": None}
         return receipt
 
-    def checkpoint_video(self, owner: str, task: dict[str, Any], receipt: dict[str, Any]) -> None:
+    def checkpoint_render(self, owner: str, task: dict[str, Any], receipt: dict[str, Any]) -> None:
         key = (owner, task["id"], task["idem"])
         receipt = {**receipt, "project": task["projectId"], "shot": task["shotId"]}
         if not receipt.get("job"):
@@ -754,7 +757,7 @@ class DramaStore:
                 from .errors import AppError
 
                 raise AppError(
-                    "drama_generation_held", "本次视频已提交或结果未知，请查询原任务", 502
+                    "drama_generation_held", "任务已提交或结果未知，请查询原任务", 502
                 ) from exc
         else:
             self.run(
@@ -763,6 +766,17 @@ class DramaStore:
                     (_j(receipt), *key),
                 )
             )
+
+    def checkpoint_render_progress(
+        self, owner: str, task: dict[str, Any], progress: dict[str, Any]
+    ) -> None:
+        self.run(
+            lambda db: db.execute(
+                "UPDATE drama_video_jobs SET receipt=json_set(receipt,'$.progress',json(?)) "
+                "WHERE owner=? AND task=? AND ticket=?",
+                (_j(progress), owner, task["id"], task["idem"]),
+            )
+        )
 
     def read(self, fn: Callable[[sqlite3.Connection], T]) -> T:
         # 必须持锁：读路径同样落在连接上，与写事务并发会触发 C 层段错误。
@@ -919,11 +933,13 @@ class DramaStore:
             for table in (
                 "drama_projects",
                 "drama_video_jobs",
+                "drama_music_jobs",
                 "drama_tasks",
                 "drama_tx",
                 "drama_ledger",
                 "drama_pricing",
                 "drama_media",
+                "drama_uploads",
                 "drama_audit",
                 "drama_owner_state",
                 "drama_charge",
@@ -1086,7 +1102,11 @@ class DramaStore:
                 "frames": _loads(t["frames"], []),
                 "idem": t["idem"],
                 "chargeId": t["charge_id"],
-                "upstreamTaskId": t["upstream_task_id"],
+                "upstreamTaskId": t["upstream_job_id"] or t["upstream_task_id"],
+                "canRecover": bool(t["has_receipt"]),
+                "remoteProgress": (
+                    _loads(t["remote_progress"], None) if t["state"] == "in_flight" else None
+                ),
                 "note": t["note"],
                 "createdAt": t["created_at"],
                 # 数值时间：前端用它算「已等待 X」（字符串没法做差）。
@@ -1104,7 +1124,19 @@ class DramaStore:
                 "candidates": t["candidates"],
                 "videoInput": _loads(t["video_input"], {}),
             }
-            for t in db.execute("SELECT * FROM drama_tasks WHERE owner=? ORDER BY rowid", (owner,))
+            for t in db.execute(
+                """SELECT t.*, json_extract(j.receipt,'$.job') AS upstream_job_id,
+                          json_extract(j.receipt,'$.job') IS NOT NULL
+                            OR json_extract(j.receipt,'$.marker') IS NOT NULL AS has_receipt,
+                          json_extract(j.receipt,'$.progress') AS remote_progress
+                   FROM drama_tasks t LEFT JOIN drama_video_jobs j
+                   ON j.owner=t.owner AND j.task=t.id AND j.ticket=t.idem
+                   AND t.source_provider='comfyui'
+                   AND json_extract(j.receipt,'$.project')=t.project_id
+                   AND json_extract(j.receipt,'$.shot')=t.shot_id
+                   WHERE t.owner=? ORDER BY t.rowid""",
+                (owner,),
+            )
         ]
         ledger = self.wallet.ledger(db, owner)
         pricing_row = db.execute("SELECT * FROM drama_pricing WHERE owner=?", (owner,)).fetchone()
@@ -1173,6 +1205,7 @@ class DramaStore:
             "uploads": uploads,
             # 生成动作的扣费凭据必须进快照：守恒自检要按它扣减（settle 流水 amount 恒为 0，
             # 从 drama_tx 反推不出成本），导出/导入也要带着它才自洽。
+            "musicJobs": music_rows(db, owner),
             "charges": [
                 {
                     "id": c["id"],
@@ -1215,6 +1248,7 @@ class DramaStore:
         # 只导出 _state_in 描述的业务状态。账户哈希 / 会话令牌 / 回调凭证
         # 三张表都不在快照里，因此永远不会随存档离开这台机器。
         state = self.state(owner)
+        state.pop("musicJobs", None)  # Live remote work belongs to this installation.
         state["datasource"] = "offline"
         return state
 
@@ -1407,6 +1441,22 @@ class DramaStore:
                 value = charge.get(key, 0)
                 if not isinstance(value, int) or isinstance(value, bool) or value < 0:
                     raise ValueError(f"charges[].{key} 必须是非负整数")
+            if charge.get("action") == ASSET_GENERATION_ACTION:
+                if charge.get("state") not in ("settled", "released"):
+                    raise ValueError("存档包含未完成的角色出图任务，请结束等待或生成完成后重新导出")
+                result = charge.get("result")
+                job = result.get("assetGeneration") if isinstance(result, dict) else None
+                if not isinstance(job, dict):
+                    raise ValueError("角色出图记录格式不正确")
+                for key in ("url", "previous"):
+                    url = job.get(key)
+                    if url and not (
+                        isinstance(url, str)
+                        and re.fullmatch(r"/api/v1/drama/assets/[0-9a-f]{16}", url)
+                    ):
+                        raise ValueError("角色出图记录需要本地素材地址")
+                for key in ("lateUntil", "nextPoll", "receipt", "input"):
+                    job.pop(key, None)
             # 上游任务编号：字符串或 null，二者之外一律拒绝。不能让导入文件塞一个
             # 数字 / 对象进来，随后在自动结算里被当成有效编号去查询。
             uid = charge.get("upstreamTaskId")
@@ -1425,7 +1475,12 @@ class DramaStore:
                 f"账本不自洽：按初始 {SEED_POINTS} + 加余额 - 已结算成本 - 已退役成本 "
                 f"应为 {expected}，但 balance+frozen = {actual}"
             )
-        self.run(lambda db: self.replace_in(db, owner, doc))
+
+        def replace_snapshot(db: sqlite3.Connection) -> None:
+            db.execute("DELETE FROM drama_music_jobs WHERE owner=?", (owner,))
+            self.replace_in(db, owner, doc)
+
+        self.run(replace_snapshot)
 
     # ---------- 扣费 / 幂等查询 ----------
     def media_count(self, owner: str, project_id: str, kind: str) -> int:
@@ -1510,6 +1565,15 @@ class DramaStore:
         )
         return [str(row["owner"]) for row in rows]
 
+    def owners_with_asset_generation(self, now: float) -> list[str]:
+        rows = self._fetch(
+            "SELECT DISTINCT owner FROM drama_charge WHERE action=? AND "
+            "(state='in_flight' OR (state='released' AND "
+            "json_extract(NULLIF(result,''),'$.assetGeneration.lateUntil')>?))",
+            (ASSET_GENERATION_ACTION, now),
+        )
+        return [str(row["owner"]) for row in rows]
+
     def owners_with_pending_upstream(self) -> list[str]:
         """有待确认凭据、且凭据带真实上游任务编号的 owner 列表。
 
@@ -1546,7 +1610,10 @@ class DramaStore:
 
     def owners_with_in_flight(self) -> list[str]:
         """有「已预占、结果还没落地」凭据的 owner 列表（启动兜底扫描用）。"""
-        rows = self._fetch("SELECT DISTINCT owner FROM drama_charge WHERE state='in_flight'")
+        rows = self._fetch(
+            "SELECT DISTINCT owner FROM drama_charge WHERE state='in_flight' AND action<>?",
+            (ASSET_GENERATION_ACTION,),
+        )
         return [str(row["owner"]) for row in rows]
 
     def promote_in_flight(self, owner: str) -> int:
@@ -1562,7 +1629,8 @@ class DramaStore:
         cost 恒为 0，守恒等式两边都不变。
         """
         rows = self._fetch(
-            "SELECT id FROM drama_charge WHERE owner=? AND state='in_flight'", (owner,)
+            "SELECT id FROM drama_charge WHERE owner=? AND state='in_flight' AND action<>?",
+            (owner, ASSET_GENERATION_ACTION),
         )
         if not rows:
             return 0
@@ -1589,8 +1657,8 @@ class DramaStore:
         """
         rows = self._fetch(
             "SELECT id, owner FROM drama_charge "
-            "WHERE state='in_flight' AND created_at<=? ORDER BY created_at",
-            (cutoff,),
+            "WHERE state='in_flight' AND created_at<=? AND action<>? ORDER BY created_at",
+            (cutoff, ASSET_GENERATION_ACTION),
         )
         return [{"id": str(row["id"]), "owner": str(row["owner"])} for row in rows]
 
@@ -1813,6 +1881,12 @@ class DramaStore:
             ),
         )
 
+        db.execute(
+            "DELETE FROM drama_music_jobs WHERE owner=? AND project_id NOT IN "
+            "(SELECT id FROM drama_projects WHERE owner=?)",
+            (owner, owner),
+        )
+
     def _insert_project(self, db: sqlite3.Connection, owner: str, p: dict[str, Any]) -> None:
         script = p.get("script") or {}
         audio = p.get("audio") or {}
@@ -1935,7 +2009,7 @@ class DramaStore:
                     e.get("name", ""),
                     e.get("res", ""),
                     int(e.get("shots", 0)),
-                    int(e.get("duration", 0)),
+                    float(e.get("duration") or 0),
                     str(e.get("filmUrl") or ""),
                     str(e.get("artifact") or ""),
                     str(e.get("aiLabel") or ""),

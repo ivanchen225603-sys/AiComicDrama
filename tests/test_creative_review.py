@@ -198,3 +198,61 @@ def test_recovered_take_from_old_frame_waits_for_editor_even_with_empty_timeline
     assert decide_take(shot, dict(choice, acknowledgeFrame="")) == video
     assert decide_take(shot, dict(choice, action="undo", current=video, url="")) == ""
     validate_takes(shot)
+
+
+def test_preview_take_stays_candidate_and_flags_adopted_shot():
+    from comicdrama.video_takes import (
+        add_take,
+        decide_take,
+        is_preview_take,
+        shot_uses_preview_video,
+    )
+
+    preview_url = "/api/v1/drama/assets/3333333333333333"
+    final_url = "/api/v1/drama/assets/4444444444444444"
+    shot: dict[str, object] = {"videoUrl": "", "imageUrl": "/api/v1/drama/assets/1111111111111111"}
+    preview_payload = {
+        "video_url": preview_url,
+        "quality": "preview",
+        "videoInput": {"currentFrame": shot["imageUrl"], "frame": shot["imageUrl"], "seed": "1"},
+    }
+    assert not add_take(shot, preview_payload, "comfyui")
+    assert shot["videoUrl"] == ""
+    assert len(shot["videoTakes"]) == 1
+    assert is_preview_take(shot["videoTakes"][0])
+    assert not shot_uses_preview_video(shot)
+
+    assert (
+        decide_take(
+            shot, {"action": "adopt", "url": preview_url, "current": "", "reason": "先看动态"}
+        )
+        == preview_url
+    )
+    assert shot_uses_preview_video(shot)
+
+    # 已有视频时不覆盖；手动采用正式版后不再视为仅预览。
+    assert not add_take(
+        shot,
+        {
+            "video_url": final_url,
+            "videoInput": {
+                "currentFrame": shot["imageUrl"],
+                "frame": shot["imageUrl"],
+                "seed": "2",
+            },
+        },
+        "comfyui",
+    )
+    assert (
+        decide_take(
+            shot,
+            {
+                "action": "adopt",
+                "url": final_url,
+                "current": preview_url,
+                "reason": "换正式渲染版本",
+            },
+        )
+        == final_url
+    )
+    assert not shot_uses_preview_video(shot)

@@ -1,0 +1,132 @@
+{
+  "title": "雾港来信",
+  "model": "deepseek-r1-32b-16k",
+  "elapsed_seconds": 51.86,
+  "requests": [
+    {
+      "status": 200,
+      "seconds": 51.85,
+      "model": "deepseek-r1-32b-16k",
+      "usage": {
+        "prompt_tokens": 483,
+        "prompt_tokens_details": {
+          "cached_tokens": 16
+        },
+        "completion_tokens": 1941,
+        "total_tokens": 2424
+      }
+    }
+  ],
+  "anchor_images": "本地测试夹具",
+  "shots": [
+    {
+      "dur": 5,
+      "size": "中景",
+      "desc": "林砚撑黑伞站在雾港码头，抬头看向邮局方向。",
+      "prompt": "雨夜码头，林砚独自撑伞站立，背景是朦胧的邮局轮廓。",
+      "line": "我还是来了。",
+      "move": "微推",
+      "refs": [
+        "@场景:雾港码头",
+        "@角色:林砚"
+      ],
+      "anchor_asset_ids": [
+        "a1-local",
+        "s1-local"
+      ],
+      "primary_anchor": "a1-local"
+    },
+    {
+      "dur": 5,
+      "size": "近景",
+      "desc": "林砚低头看着手中的旧信封，雨滴打湿她的伞面。",
+      "prompt": "林砚的特写，旧信封微微潮湿，雨声渐近。",
+      "line": "",
+      "move": "固定",
+      "refs": [
+        "@场景:雾港码头",
+        "@角色:林砚",
+        "@道具:旧信封"
+      ],
+      "anchor_asset_ids": [
+        "a1-local",
+        "s1-local"
+      ],
+      "primary_anchor": "a1-local"
+    },
+    {
+      "dur": 5,
+      "size": "中景",
+      "desc": "林砚转身，快步走向邮局方向，雨幕中她的黑伞微微倾斜。",
+      "prompt": "雨中林砚快步行走，背景是模糊的码头和邮局。",
+      "line": "",
+      "move": "跟镜头",
+      "refs": [
+        "@场景:雾港码头",
+        "@角色:林砚",
+        "@道具:黑伞"
+      ],
+      "anchor_asset_ids": [
+        "a1-local",
+        "s1-local"
+      ],
+      "primary_anchor": "a1-local"
+    },
+    {
+      "dur": 5,
+      "size": "中近景",
+      "desc": "林砚到达街角邮局，抬头望向雨幕中的邮局门廊。",
+      "prompt": "林砚站在邮局门前，雨幕模糊了她的表情。",
+      "line": "",
+      "move": "固定",
+      "refs": [
+        "@场景:街角邮局",
+        "@角色:林砚"
+      ],
+      "anchor_asset_ids": [
+        "a1-local",
+        "s2-local"
+      ],
+      "primary_anchor": "a1-local"
+    },
+    {
+      "dur": 5,
+      "size": "中景",
+      "desc": "周叙从邮局门廊走出，两人隔着雨幕对视。",
+      "prompt": "周叙和林砚在雨中对视，背景是朦胧的邮局。",
+      "line": "你收到信了。",
+      "move": "拉镜头",
+      "refs": [
+        "@场景:街角邮局",
+        "@角色:林砚",
+        "@角色:周叙"
+      ],
+      "anchor_asset_ids": [
+        "a1-local",
+        "a2-local",
+        "s2-local"
+      ],
+      "primary_anchor": "a1-local"
+    },
+    {
+      "dur": 5,
+      "size": "近景",
+      "desc": "周叙将旧信封递还给林砚，两人的眼神中充满复杂情绪。",
+      "prompt": "特写，周叙的手将旧信封递给林砚，雨滴在信封上闪烁。",
+      "line": "",
+      "move": "固定",
+      "refs": [
+        "@场景:街角邮局",
+        "@角色:林砚",
+        "@角色:周叙",
+        "@道具:旧信封"
+      ],
+      "anchor_asset_ids": [
+        "a1-local",
+        "a2-local",
+        "s2-local"
+      ],
+      "primary_anchor": "a1-local"
+    }
+  ]
+}

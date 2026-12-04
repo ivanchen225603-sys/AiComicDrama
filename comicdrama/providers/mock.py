@@ -42,6 +42,10 @@ class MockDramaProvider:
     name = "mock"
     sample = True
 
+    @property
+    def preview_capabilities(self) -> dict[str, bool]:
+        return {"keyframe": True, "image-to-video": True}
+
     def __init__(
         self,
         faults: str = "",
@@ -115,9 +119,11 @@ class MockDramaProvider:
         self._maybe_fault("script-doctor")
         return mock_media.script_doctor(layers)
 
-    def creative_start(self, kind: str, text: str, *, owner: str) -> dict[str, Any]:
+    def creative_start(
+        self, kind: str, text: str, *, owner: str, context: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         self._maybe_fault("creative-start")
-        return mock_media.creative_start(kind, text)
+        return mock_media.creative_start(kind, text, context=context)
 
     def extract_assets(self, layers: dict[str, Any], *, owner: str) -> dict[str, Any]:
         self._maybe_fault("extract-assets")
@@ -242,7 +248,10 @@ class MockDramaProvider:
             str(shot.get("prompt") or shot.get("desc") or "电影感镜头"), settings
         )
         w, h, full = self._sample_size(settings)
-        key = sample_key(
+        quality = (
+            "preview" if str(shot.get("quality") or "").strip().lower() == "preview" else "final"
+        )
+        key_parts: list[Any] = [
             "i2v",
             shot.get("id"),
             shot.get("seed"),
@@ -251,7 +260,10 @@ class MockDramaProvider:
             prompt,
             shot.get("first_frame_asset_id"),
             len(first_frame) if first_frame else 0,
-        )
+        ]
+        if quality == "preview":
+            key_parts.append("preview")
+        key = sample_key(*key_parts)
         image = sample_image_bytes(key, width=w, height=h, caption=prompt[:60])
         cover = self.media_store.store_sample(owner, "image", image, key + "-cover")
         video = sample_video_bytes(
@@ -281,6 +293,9 @@ class MockDramaProvider:
                 "assets": [saved, cover],
             }
         )
+        if quality == "preview":
+            item["payload"]["quality"] = "preview"
+            item["payload"]["video_profile"] = "mock:preview"
         return self._stamp(item)
 
     def asset_candidates(self, asset: dict[str, Any], *, owner: str) -> dict[str, Any]:

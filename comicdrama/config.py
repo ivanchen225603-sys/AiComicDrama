@@ -10,6 +10,7 @@ from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _PRINCIPAL = r"[A-Za-z0-9_-]{1,64}"
+COMFYUI_VIDEO_TIMEOUTS = {"wan22_5b": 600.0, "wan22_14b_fp8": 3600.0}
 
 
 class Settings(BaseSettings):
@@ -51,7 +52,9 @@ class Settings(BaseSettings):
     # mock = 本机示例素材；remote = 使用部署方在环境变量里配置的全局密钥。
     # 用户在「模型设置」页填写的自有密钥不受这个开关影响。
     drama_provider: Literal["mock", "remote", "selfhosted"] = "mock"
-    drama_llm_base_url: str = ""  # 指到 /v1，代码补 /chat/completions
+    drama_llm_base_url: str = Field(
+        "", validation_alias=AliasChoices("LLM_BASE_URL", "COMIC_DRAMA_LLM_BASE_URL")
+    )  # 指到 /v1，代码补 /chat/completions
     drama_llm_model: str = ""
     drama_comfyui_url: str = Field(
         "", validation_alias=AliasChoices("COMFYUI_BASE_URL", "COMIC_DRAMA_COMFYUI_URL")
@@ -61,11 +64,22 @@ class Settings(BaseSettings):
         "wan22_5b",
         validation_alias=AliasChoices("COMFYUI_VIDEO_PROFILE", "COMIC_DRAMA_COMFYUI_VIDEO_PROFILE"),
     )
-    drama_comfyui_video_timeout: float = Field(600, ge=1, le=3600)
+    drama_comfyui_video_timeout: float = Field(
+        default_factory=lambda data: COMFYUI_VIDEO_TIMEOUTS[data["drama_comfyui_video_profile"]],
+        ge=1,
+        le=3600,
+    )
     drama_comfyui_t2i_workflow: str = ""
     drama_comfyui_i2i_workflow: str = ""
     drama_comfyui_i2v_workflow: str = ""
     drama_llm_key_env: str = "DRAMA_LLM_API_KEY"
+    drama_acestep_backend: Literal["rest", "comfyui"] = Field(
+        "rest", validation_alias=AliasChoices("ACESTEP_BACKEND", "COMIC_DRAMA_ACESTEP_BACKEND")
+    )
+    drama_acestep_base_url: str = Field(
+        "", validation_alias=AliasChoices("ACESTEP_BASE_URL", "COMIC_DRAMA_ACESTEP_BASE_URL")
+    )
+    drama_acestep_key_env: str = "ACESTEP_API_KEY"
     drama_llm_timeout: float = Field(60.0, ge=1, le=300)
     drama_tts_url: str = ""
     drama_tts_key_env: str = "DRAMA_TTS_API_KEY"

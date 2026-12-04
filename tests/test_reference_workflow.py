@@ -196,6 +196,9 @@ async def test_raw_reference_upload_has_media_limit_and_respects_explicit_config
         AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as http,
     ):
         root = "/api/v1/drama"
+        limits = (await http.get(root + "/config")).json()["upload_limits"]
+        assert limits["bgm"]["max_bytes"] == (65536 if explicit_limit else 20 * 1024 * 1024)
+        assert limits["reference"]["max_bytes"] == (65536 if explicit_limit else 8 * 1024 * 1024)
         state = (await http.get(root + "/state")).json()
         asset = state["projects"][0]["assets"]["props"][0]
         image = sample_image_bytes("俯视", width=96, height=128) + b" " * 65536

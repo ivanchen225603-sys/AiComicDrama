@@ -85,6 +85,10 @@ App.waitText = function(since, action){
 /* 每秒刷新页面上所有「已等待」文字，只改这几处文本，不重绘整页、不打断输入。 */
 App.tickWaits = function(root){
   if(!root || typeof root.querySelectorAll !== "function") return;
+  root.querySelectorAll("[data-next-poll]").forEach(function(e){
+    var seconds = Number(e.getAttribute("data-next-poll")) - Date.now() / 1000;
+    e.textContent = seconds > 0 ? "约 " + App.clock(Math.ceil(seconds)) + "后再次查询" : "正在查询";
+  });
   root.querySelectorAll("[data-since]").forEach(function(e){
     e.textContent = App.waitText(e.getAttribute("data-since"), e.getAttribute("data-action"));
   });
@@ -101,10 +105,12 @@ App.icon = function(name){
 };
 
 /* 生成动作的中文名：忙碌条、提示语使用，避免把内部动作名露给用户。 */
+App.PROJECT_STYLES = ["精致国漫", "3D 国漫", "2D 日式动漫", "仿真人写实", "复古武侠"];
 App.ACTION_LABELS = {
   "script-doctor":"剧本诊断", "creative-start":"生成剧本", "extract-assets":"提取角色与场景",
   "resplit-shots-v2":"重新生成分镜", "tts-preview":"生成配音", "change-voice":"推荐音色",
-  "generateAssetCandidates":"生成形象图", "image-to-video":"生成视频",
+  "generateAssetCandidates":"生成形象图", "queueAssetGeneration":"生成角色形象",
+  "stopAssetGeneration":"结束等待", "decideAssetGeneration":"选择角色形象", "image-to-video":"生成视频",
   "preview-film":"合成成片", "mark-audio-done":"保存配音",
   /* 批量视频提交、产物回退、版本对比同样会点亮顶部的忙碌条，
      漏了这三条就会把 diffScriptVersions 这种内部动作名印在页面上。 */
@@ -208,6 +214,9 @@ App.ERROR_TEXT = {
   upload_limit:"上传数量已达上限",
   upload_kind:"不支持的文件类型",
   upload_empty:"文件为空",
+  bgm_decode:"背景音乐没有可解码的音轨，请重新导出 MP3、WAV、OGG 或 M4A 后上传。",
+  bgm_decoder_unavailable:"无法验证这段音频，请安装 FFmpeg 或上传标准 PCM WAV。",
+  bgm_missing:"已选背景音乐的文件缺失，请重新上传，或移除配乐后再合成。",
   invalid_credentials:"密钥格式不正确",
   account_session_required:"请先登录",
   invalid_credit_limit:"上限必须是 0 或正整数",
@@ -267,8 +276,8 @@ App.STEPS = [
   {n:2,name:"定剧本",       page:"script"},
   {n:3,name:"建角色和场景", page:"assets"},
   {n:4,name:"画分镜",       page:"storyboard"},
-  {n:5,name:"出成片",       page:"generate"},
-  {n:6,name:"AI 剪辑",      page:"timeline"}
+  {n:5,name:"生成镜头",     page:"generate"},
+  {n:6,name:"剪辑与导出",   page:"timeline"}
 ];
 
 App.ASSET_TYPES = [
@@ -293,6 +302,7 @@ App.REMOTE_ACTS = [
   "saveScript","newScriptVersion","freezeScript","rollbackScript","markDirtyByScript",
   "resplitShots",
   "addAsset","updateAsset","deleteAsset","toggleAssetLock","generateAssetCandidates",
+  "queueAssetGeneration","stopAssetGeneration","decideAssetGeneration",
   "addShot","insertShotBefore","updateShot","deleteShot","moveShot","toggleShotLock",
   "submitTasks","tick","injectFault","releaseHeld","retryTask","pickFrame","rerollTask","cancelTask",
   /* 批量图生视频：一条预占 -> N 条 queued，与服务端 submitVideoTasks 分支对应。
@@ -305,7 +315,7 @@ App.REMOTE_ACTS = [
   /* 剧本版本对比：纯读、不写库，但 hunks 只存在于服务端，本地无从编造。 */
   "diffScriptVersions",
   "adminCredit","savePricing","purgeMedia","resolveCharge","saveCreditLimits",
-  "addVoice","deleteVoice","addSubtitle","toggleSubtitle","deleteSubtitle","saveBgm",
+  "addVoice","deleteVoice","addSubtitle","updateSubtitle","toggleSubtitle","deleteSubtitle","saveBgm",
   "moveClip","addNote","toggleQA","exportFilm","returnForReshoot",
   "script-doctor","creative-start","extract-assets","resplit-shots-v2",
   "tts-preview","change-voice","mark-audio-done","preview-film","image-to-video"
@@ -333,7 +343,8 @@ App.GEN_ACTS = [
      - diffScriptVersions：hunks / summary 由服务端算，前端本地算一份就可能与
        服务端看到的稿子不一致（在线态真源是服务端 state）。
      走这条通道 = 不本地预执行 + 同动作不并发 + 带幂等键。 */
-  "submitVideoTasks","restoreShotMedia","diffScriptVersions","reviewShotTake","decideVideoTake"
+  "submitVideoTasks","restoreShotMedia","diffScriptVersions","reviewShotTake","decideVideoTake",
+  "queueAssetGeneration","stopAssetGeneration","decideAssetGeneration"
 ];
 
 /* 超时（毫秒）。LLM 单次往返按 120s 上限，媒体生成按 960s（后端 media_timeout 900s + 余量）。 */
@@ -344,7 +355,18 @@ App.ACT_TIMEOUT = {
   "generateAssetCandidates":960000, "image-to-video":960000,
   "preview-film":960000
 };
-App.timeoutFor = function(name){ return App.ACT_TIMEOUT[name] || 20000; };
+App.timeoutFor = function(name){
+  var fallback = App.ACT_TIMEOUT[name] || 20000;
+  var cfg = App.DB && App.DB.server && App.DB.server.config;
+  if(name === "image-to-video"){
+    var videoSeconds = Number(cfg && cfg.comfyui_video_timeout_seconds);
+    return Number.isFinite(videoSeconds) && videoSeconds > 0 ? (videoSeconds + 60) * 1000 : fallback;
+  }
+  if(!["script-doctor","creative-start","extract-assets","resplit-shots-v2"].includes(name)) return fallback;
+  var seconds = Number(cfg && cfg.llm_timeout_seconds);
+  return Number.isFinite(seconds) && seconds > 0
+    ? Math.max(fallback, (seconds + 15) * 1000) : fallback;
+};
 
 App.newRequestId = function(){
   return "rq-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2,8);
@@ -388,6 +410,9 @@ App.priceOf = function(action){
   var prices = (cfg && cfg.prices) || {};
   return typeof prices[action] === "number" ? prices[action] : null;
 };
+App.priceText = function(price){
+  return price == null ? "费用待确认" : price + " 积分";
+};
 
 App.esc = function(s){
   return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;")
@@ -417,7 +442,7 @@ App.prBadge = function(p){
 /* label 可选：同一个内部状态在不同页面有不同说法（例如扣费凭据的
    pending_review 在账单页对用户说「待确认」，在管理页对管理员说「待复核」），
    配色仍按 state 取，不额外加 CSS。 */
-App.pill = function(state, label){
+App.statusLabel = function(state){
   var map = {queued:"排队中", running:"生成中", succeeded:"已完成", failed:"失败",
              held:"待复核", released:"已释放", cancelled:"已取消",
              draft:"草稿", locked:"已锁定", dirty:"待更新",
@@ -425,10 +450,13 @@ App.pill = function(state, label){
                 复用已有的 .pill.running / .held / .succeeded 配色，无需新 CSS。 */
              in_flight:"生成中", pending_review:"待复核",
              settled:"已结算"};
+  return map[state] || state;
+};
+App.pill = function(state, label){
   var cls = state === "in_flight" ? "running"
           : state === "pending_review" ? "held"
           : state === "settled" ? "succeeded" : state;
-  return '<span class="pill '+App.esc(cls)+'">'+App.esc(label || map[state] || state)+'</span>';
+  return '<span class="pill '+App.esc(cls)+'">'+App.esc(label || App.statusLabel(state))+'</span>';
 };
 App.pageById = function(id){
   for(var i=0;i<App.PAGES.length;i++){ if(App.PAGES[i].id === id) return App.PAGES[i]; }
@@ -510,8 +538,10 @@ App.uploadLimits = function(){
 App.uploadLimitText = function(kind){
   var lim = App.uploadLimits()[kind];
   if(!lim) return kind === "bgm" ? "音频 ≤ 20 MB，最多 5 个" : "图片 ≤ 8 MB，最多 24 个";
-  return "单个 ≤ " + Math.round(Number(lim.max_bytes) / (1024 * 1024)) + " MB，最多 "
-    + lim.max_count + " 个";
+  var bytes = Number(lim.max_bytes);
+  var size = bytes % 1048576 === 0 ? bytes / 1048576 + " MB"
+    : bytes % 1024 === 0 ? bytes / 1024 + " KB" : bytes + " 字节";
+  return "单个 ≤ " + size + "，最多 " + lim.max_count + " 个";
 };
 
 /* 待复核凭据：「上游结果未知」的那几次调用。
@@ -533,6 +563,35 @@ App.pendingChargesAll = function(){
    视频轨 / 字幕配音 / BGM 任一改动即过期）。过期的成片不能导出。 */
 App.shotsWithoutVideo = function(p){
   return ((p && p.shots) || []).filter(function(s){ return !s.videoUrl; }).length;
+};
+App.shotUsesPreviewVideo = function(shot){
+  var url = shot && shot.videoUrl;
+  if(!url) return false;
+  var take = (shot.videoTakes || []).find(function(t){ return t && t.url === url; });
+  if(!take) return false;
+  return take.quality === "preview" || String(take.profile || "").toLowerCase().endsWith(":preview");
+};
+App.shotsWithPreviewVideo = function(p){
+  return ((p && p.shots) || []).filter(function(s){ return App.shotUsesPreviewVideo(s); }).length;
+};
+App.filmUsesPreview = function(p){
+  // 预览标记随合成文件保存。旧成片缺少此字段时按普通成片处理。
+  return !!(p && p.film && p.film.previewOnly === true);
+};
+App.supportsPreviewQuality = function(kind){
+  var cfg = (App.DB && App.DB.server && App.DB.server.config) || null;
+  if(!cfg) return true;
+  if(cfg.preview_capabilities && typeof cfg.preview_capabilities === "object"){
+    return !!cfg.preview_capabilities[kind];
+  }
+  var ch = (cfg.channels || {})[kind];
+  if(ch) return ch === "comfyui" || ch === "mock";
+  return cfg.offline !== false;
+};
+App.effectiveRenderQuality = function(kind){
+  return App.supportsPreviewQuality(kind)
+    && App.DB && App.DB.ui && App.DB.ui.renderQuality === "preview"
+    ? "preview" : "final";
 };
 App.filmStale = function(p){
   return !!(p && p.film && p.film.videoUrl && p.film.stale);
@@ -560,6 +619,20 @@ App.busyTargets = function(pid, kind){
   return App.inFlightCharges(pid).map(function(c){ return String(c.target || ""); })
     .filter(function(t){ return !prefix || t.indexOf(prefix) === 0; });
 };
+App.assetGenerations = function(pid, id){
+  return ((App.DB && App.DB.charges) || []).filter(function(c){
+    return c.action === "queueAssetGeneration" && c.result && c.result.assetGeneration
+      && (!pid || c.projectId === pid) && (!id || c.target === "asset:" + id);
+  }).reverse();
+};
+App.assetGenerationLabel = function(charge){
+  var job = charge.result.assetGeneration;
+  if(job.status === "submitting" && charge.sourceProvider !== "comfyui") return "生成中";
+  if(job.status === "reconnecting" && !charge.upstreamTaskId) return "等待远端确认";
+  return ({waiting:"排队中", submitting:"正在提交", queued:"远端排队中",
+    running:"生成中", reconnecting:"连接中断，正在找回任务", ready:"生成完成",
+    failed:"生成失败", timed_out:"等待超时", stopped:"已结束等待", late:"迟到的结果"})[job.status] || "";
+};
 App.isBusy = function(pid, kind, id){
   return App.busyTargets(pid, kind).indexOf(kind + ":" + id) >= 0;
 };
@@ -576,7 +649,7 @@ App.blockingWork = function(kind, id){
     var pending = c.state === "in_flight" || c.state === "pending_review";
     if(pending && String(c.target || "") === target){
       return "该" + (kind === "shot" ? "镜头" : "资产") + "上游可能正在执行（凭据 " + c.id
-        + " 停在「" + c.state + "」），现在删除会丢掉已付费的产物。"
+        + " 停在「" + App.statusLabel(c.state) + "」），现在删除会丢掉已付费的产物。"
         + "请等生成结束，或先在任务页取消 / 释放该任务。";
     }
   }
@@ -586,7 +659,7 @@ App.blockingWork = function(kind, id){
     var t = tasks[j];
     var busy = t.state === "running" || t.state === "in_flight" || t.state === "held";
     if(busy && String(t.shotId || "") === String(id)){
-      return "该镜头上游可能正在执行（任务 " + t.id + " 停在「" + t.state + "」），"
+      return "该镜头上游可能正在执行（任务 " + t.id + " 停在「" + App.statusLabel(t.state) + "」），"
         + "现在删除会丢掉已付费的产物。请等生成结束，或先在任务页取消 / 释放该任务。";
     }
   }
@@ -598,7 +671,7 @@ App.blockingProject = function(pid){
     var c = charges[i];
     var pending = c.state === "in_flight" || c.state === "pending_review";
     if(pending && c.projectId === pid){
-      return "该项目有未收口的工作（凭据 " + c.id + " 停在「" + c.state + "」），"
+      return "该项目有未收口的工作（凭据 " + c.id + " 停在「" + App.statusLabel(c.state) + "」），"
         + "现在删除会丢掉已付费的产物。请先到任务页或积分页处理它。";
     }
   }
@@ -607,7 +680,7 @@ App.blockingProject = function(pid){
     var t = tasks[j];
     var busy = t.state === "running" || t.state === "in_flight" || t.state === "held";
     if(busy && t.projectId === pid){
-      return "该项目有未收口的工作（任务 " + t.id + " 停在「" + t.state + "」），"
+      return "该项目有未收口的工作（任务 " + t.id + " 停在「" + App.statusLabel(t.state) + "」），"
         + "现在删除会丢掉已付费的产物。请先到任务页取消 / 释放该任务。";
     }
   }

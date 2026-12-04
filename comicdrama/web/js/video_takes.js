@@ -76,11 +76,21 @@
     if(v){v.onerror=null;v.onended=null;v.ontimeupdate=null;v.onloadedmetadata=null;v.pause();}
     session=null;
   };
+  function isPreviewTake(t){
+    return !!(t && (t.quality==="preview" || String(t.profile||"").toLowerCase().endsWith(":preview")));
+  }
+  function formatProfile(profile){
+    var text=String(profile||"");
+    if(!text) return "";
+    if(text.endsWith(":preview")) return "快速预览（"+text.slice(0,-8)+"）";
+    return text;
+  }
   function metadata(){
     var s=session,t=s.active, last=verdicts(s.shot).get(t.url);
     var body=document.getElementById("take-info");
     var field=function(label,value){return value==null || value===""?"":'<dt>'+label+'</dt><dd>'+escape(value)+'</dd>';};
-    body.innerHTML='<dl>'+field("档位",t.profile)+field("种子",t.seed)+field("生成耗时",t.elapsed==null?null:t.elapsed+" 秒")+field("服务端执行",t.execution==null?null:t.execution+" 秒")+field("任务编号",t.job)+'</dl>'
+    body.innerHTML='<dl>'+field("档位",formatProfile(t.profile))+field("种子",t.seed)+field("生成耗时",t.elapsed==null?null:t.elapsed+" 秒")+field("服务端执行",t.execution==null?null:t.execution+" 秒")+field("任务编号",t.job)+'</dl>'
+      +(isPreviewTake(t)?'<p class="hint">此版本为快速预览档，仅用于确认动态；正式成片请切换到「正式渲染」生成正式版本。</p>':'')
       +(t.frame?'<details><summary>首帧与动作提示</summary><img class="take-source" alt="生成时的首帧" src="'+escape(t.frame)+'"><p>'+escape(t.effectivePrompt||t.prompt)+'</p></details>':'<p>此版本没有首帧参数记录</p>')
       +(last?'<p>'+escape(last.issue||({adopt:"采用",undo:"撤回采用",reject:"弃用"})[last.action])+' · '+escape(last.reason)+'</p>':'');
     var decision=document.getElementById("take-choice");
@@ -95,7 +105,7 @@
     if(!rows.length){A.openTakeRequest(item);return;}
     var i=rows.findIndex(function(t){return t.url===preferred;});
     if(i<0) i=Math.max(0,rows.findIndex(function(t){return t.url===item.videoUrl;}));
-    var labels=rows.map(function(t,n){return "版本 "+(n+1)+(t.url===item.videoUrl?" · 采用中":"");});
+    var labels=rows.map(function(t,n){return "版本 "+(n+1)+(isPreviewTake(t)?" · 快速预览":"")+(t.url===item.videoUrl?" · 采用中":"");});
     var last=(item.videoSelections||[]).slice().reverse().find(function(e){return e.action!=="reject";});
     var repeated=A.repeatedTakeIssue(item);
     var gap=[neighbors[0] && !neighbors[0].videoUrl?"上一镜待生成":"",neighbors[1] && !neighbors[1].videoUrl?"下一镜待生成":""].filter(Boolean).join(" · ");
@@ -156,15 +166,19 @@
     var price=A.priceOf("image-to-video");
     var notice=A.repeatedTakeIssue(s);
     var token=A.newRequestId();
+    var canPreview=A.supportsPreviewQuality("image-to-video");
+    var defaultQuality=A.effectiveRenderQuality("image-to-video");
     A.openModal({title:"镜头 "+(p.shots.indexOf(s)+1)+" · 生成一版",submitLabel:"提交一版",
-      body:'<p>本次提交 1 段视频，预计 '+escape(price)+' 积分。</p>'
+      body:'<p>本次提交 1 段视频。'+escape(price == null ? A.priceText(price) : "预计 "+A.priceText(price))+'。</p>'
         +(notice?'<p>已有两版出现「'+escape(notice)+'」问题，可先修改分镜或首帧。</p>':'')
+        +(canPreview?A.fSelect("渲染档位","quality",[{value:"final",label:"正式渲染（完整步数）"},{value:"preview",label:"快速预览（低步数与降分辨率，更快看动态）"}],defaultQuality):"")
         +(references.length>1?A.fSelect("首帧参考","assetId",references,""):"")
         +A.fTextarea("动作提示（留空使用分镜与审片意见）","motion",compatible?base.prompt||"":"",3)
         +A.fInput("种子（留空换种子）","seed","",{placeholder:compatible && base.seed!=null?"上一版 "+base.seed:"可填写固定种子"}),
       onSubmit:async function(f){
         if(f.seed && !/^[0-9]{1,20}$/.test(f.seed)) throw new Error("种子须为非负整数");
         var opt={mode:"candidate",current:current,frame:frame,token:token};
+        if(canPreview && f.quality==="preview") opt.quality="preview";
         if(f.seed) opt.seed=f.seed;
         if(f.assetId) opt.assetId=f.assetId;
         if(f.motion.trim()) opt.prompt=f.motion.trim();

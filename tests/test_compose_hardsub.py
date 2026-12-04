@@ -14,8 +14,10 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import subprocess
+from array import array
 from pathlib import Path
 from typing import Any
 
@@ -27,14 +29,24 @@ from comicdrama.compose import (
     RESOLUTION_CAPS,
     SUBTITLE_MODES,
     FilmPlan,
+    VoiceCue,
     mux_args,
     needs_reencode,
     parse_resolution,
     parse_subtitle_mode,
     render_film,
     scale_filter,
+    srt_text,
     subtitle_filter,
 )
+
+
+@pytest.mark.parametrize("end", [None, "00:01:58", "00:01:59"])
+def test_srt_falls_back_to_three_seconds_after_the_start(end):
+    assert srt_text([{"in": "00:01:59", "out": end, "text": "听见了"}]) == (
+        "1\n00:01:59,000 --> 00:02:02,000\n听见了\n"
+    )
+
 
 FFMPEG = shutil.which("ffmpeg")
 FFPROBE = shutil.which("ffprobe")
@@ -133,6 +145,48 @@ def _frame_luma(path: Path, at: float = 1.0) -> dict[str, float]:
 def _pairs(args: list[str]) -> set[tuple[str, str]]:
     """把参数序列折成相邻 (选项, 值) 对，便于断言某个选项确实配了某个值。"""
     return {(args[index], args[index + 1]) for index in range(len(args) - 1)}
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("level", [100, 25, 0])
+def test_music_loop_keeps_selected_gain_after_round_trip(tmp_path: Path, level: int) -> None:
+    binary = FFMPEG or "ffmpeg"
+    base = _make_clip(tmp_path / "shot.mp4", 96, 128)
+    music = tmp_path / "theme.wav"
+    _run([binary, "-f", "lavfi", "-i", "sine=f=400:d=0.5", "-ac", "2", str(music)])
+    result = tmp_path / "film.mp4"
+    _run(mux_args(binary, base, result, bgm=music, levels={"bgm": level}, total_seconds=2))
+
+    def energy(path: Path, start: str) -> float:
+        samples = array("f")
+        samples.frombytes(
+            _run(
+                [
+                    binary,
+                    "-ss",
+                    start,
+                    "-i",
+                    str(path),
+                    "-t",
+                    "0.15",
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "8000",
+                    "-f",
+                    "f32le",
+                    "-",
+                ]
+            ).stdout
+        )
+        assert len(samples) == 1200
+        return math.sqrt(sum(value * value for value in samples) / len(samples))
+
+    expected = energy(music, "0.15") * level / 100
+    # Check the original phrase and a later loop against the input's actual amplitude.
+    for start in ("0.15", "1.65"):
+        assert energy(result, start) == pytest.approx(expected, rel=0.025, abs=0.00001)
 
 
 def _mux(base: Path, output: Path, srt: Path, **kwargs: Any) -> list[str]:
@@ -360,3 +414,233 @@ def test_concat_listing_uses_absolute_paths(tmp_path, monkeypatch):
     content = captured["content"]
     assert str(clip.resolve().as_posix()) in content.replace("\\", "/")
     assert "file 'clip.mp4'" not in content, "相对路径会让 ffmpeg 按列表目录解析"
+
+
+@needs_ffmpeg
+@needs_probe
+@pytest.mark.parametrize(
+    "sound,subtitle_mode",
+    [("original", "none"), ("original", "soft"), ("original", "burn"), ("mix", "soft")],
+)
+def test_mixed_shots_keep_canvas_timestamps_frames_and_audio(
+    tmp_path: Path, sound: str, subtitle_mode: str
+):
+    binary = FFMPEG or "ffmpeg"
+    first, second = tmp_path / "portrait.mp4", tmp_path / "wide.mp4"
+    _run(
+        [
+            binary,
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=160x288:r=24:d=1",
+            "-c:v",
+            "libx264",
+            "-video_track_timescale",
+            "24000",
+            str(first),
+        ]
+    )
+    # The second shot is too short for its slot. It has a different aspect ratio, FPS, time base,
+    # and an audio track, while the first shot has no original audio.
+    _run(
+        [
+            binary,
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:s=160x96:r=16:d=0.75",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=600:d=0.75",
+            "-c:v",
+            "libx264",
+            "-video_track_timescale",
+            "16384",
+            "-c:a",
+            "aac",
+            str(second),
+        ]
+    )
+    plan = FilmPlan(clips=[first, second], clip_seconds=[1, 1], total_seconds=2)
+    if sound == "mix":
+        for name, frequency in [("music", 300), ("voice", 900)]:
+            _run(
+                [
+                    binary,
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"sine=f={frequency}:d=0.5",
+                    str(tmp_path / f"{name}.wav"),
+                ]
+            )
+        plan.bgm = tmp_path / "music.wav"
+        plan.voices = [VoiceCue(tmp_path / "voice.wav", 1000, 500)]
+        plan.levels = {"voice": 100, "bgm": 35}
+    if subtitle_mode != "none":
+        plan.subtitles = [{"in": "00:01", "out": "00:02", "text": "ending"}]
+    result = tmp_path / "mixed.mp4"
+    result.write_bytes(render_film(plan, subtitle_mode=subtitle_mode))
+    streams = _streams(result)
+    assert [s["codec_type"] for s in streams] == (
+        ["video", "audio", "subtitle"] if subtitle_mode == "soft" else ["video", "audio"]
+    )
+    assert [float(s["duration"]) for s in streams[:2]] == pytest.approx([2, 2], abs=0.025)
+    frames = json.loads(
+        _run(
+            [
+                FFPROBE or "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_frames",
+                "-show_entries",
+                "frame=width,height,best_effort_timestamp_time",
+                "-of",
+                "json",
+                str(result),
+            ]
+        ).stdout
+    )["frames"]
+    assert len(frames) == 48
+    assert {(f["width"], f["height"]) for f in frames} == {(160, 288)}
+    assert [float(f["best_effort_timestamp_time"]) for f in frames] == pytest.approx(
+        [i / 24 for i in range(48)], abs=0.000002
+    )
+
+    raw = _run(
+        [
+            binary,
+            "-v",
+            "error",
+            "-i",
+            str(result),
+            "-map",
+            "0:v:0",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "-",
+        ]
+    ).stdout
+
+    def pixel(frame: int, x: int, y: int) -> bytes:
+        start = 3 * (frame * 160 * 288 + y * 160 + x)
+        return raw[start : start + 3]
+
+    assert pixel(23, 80, 10)[0] > 235  # First shot fills the canvas up to its last frame.
+    for index in (24, 47):
+        assert (
+            max(pixel(index, 80, 10)) < 8
+        )  # Full landscape image is letterboxed and held until the cut.
+        assert pixel(index, 4, 144)[2] > 235
+
+    samples = array("f")
+    samples.frombytes(
+        _run(
+            [
+                binary,
+                "-v",
+                "error",
+                "-i",
+                str(result),
+                "-map",
+                "0:a:0",
+                "-ar",
+                "8000",
+                "-ac",
+                "1",
+                "-f",
+                "f32le",
+                "-",
+            ]
+        ).stdout
+    )
+
+    def amplitude(at: float, frequency: int) -> float:
+        block = samples[round(at * 8000) : round(at * 8000) + 800]
+        return (
+            2
+            * math.hypot(
+                sum(x * math.cos(2 * math.pi * frequency * i / 8000) for i, x in enumerate(block)),
+                sum(x * math.sin(2 * math.pi * frequency * i / 8000) for i, x in enumerate(block)),
+            )
+            / len(block)
+        )
+
+    if sound == "mix":
+        assert amplitude(0.25, 300) > 0.02 and amplitude(1.8, 300) > 0.02  # BGM loops to the end.
+        assert (
+            amplitude(0.25, 900) < 0.002 and amplitude(1.2, 900) > 0.07
+        )  # Voice enters at its cue.
+        assert amplitude(1.2, 600) < 0.002  # The selected mix replaces original sound.
+    else:
+        assert amplitude(0.25, 600) < 0.002 and amplitude(1.2, 600) > 0.07
+        assert amplitude(1.87, 600) < 0.002  # Silent padding for the short clip.
+
+
+@needs_ffmpeg
+@needs_probe
+def test_matching_streams_keep_original_copy_command(tmp_path: Path, monkeypatch):
+    import comicdrama.compose as compose
+
+    first, second = (_make_clip(tmp_path / f"{i}.mp4", 96, 128, 1) for i in range(2))
+    original = compose._run
+    calls = []
+
+    def record(args):
+        calls.append(args)
+        original(args)
+
+    monkeypatch.setattr(compose, "_run", record)
+    assert render_film(FilmPlan(clips=[first, second], clip_seconds=[1, 1], total_seconds=2))
+    assert len(calls) == 1
+    assert ("-f", "concat") in _pairs(calls[0]) and ("-c", "copy") in _pairs(calls[0])
+
+
+@needs_ffmpeg
+@needs_probe
+def test_different_time_base_alone_cannot_enter_copy_path(tmp_path: Path):
+    first = _make_clip(tmp_path / "a.mp4", 96, 128, 1)
+    second = tmp_path / "b.mp4"
+    _run(
+        [
+            FFMPEG or "ffmpeg",
+            "-i",
+            str(first),
+            "-c",
+            "copy",
+            "-video_track_timescale",
+            "90000",
+            str(second),
+        ]
+    )
+    result = tmp_path / "timebase.mp4"
+    result.write_bytes(
+        render_film(FilmPlan(clips=[first, second], clip_seconds=[1, 1], total_seconds=2))
+    )
+    assert [float(s["duration"]) for s in _streams(result)] == pytest.approx([2, 2], abs=0.025)
+    frames = json.loads(
+        _run(
+            [
+                FFPROBE or "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_frames",
+                "-show_entries",
+                "frame=best_effort_timestamp_time",
+                "-of",
+                "json",
+                str(result),
+            ]
+        ).stdout
+    )["frames"]
+    assert [float(f["best_effort_timestamp_time"]) for f in frames] == pytest.approx(
+        [i / 25 for i in range(50)], abs=0.000002
+    )

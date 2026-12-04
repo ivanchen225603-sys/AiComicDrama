@@ -119,6 +119,7 @@ def smoke(
     ffmpeg: str,
     selected: set[int] | None = None,
     seed_override: int | None = None,
+    bgm: Path | None = None,
 ) -> None:
     stats = provider.system_stats()
     print("ComfyUI", stats.get("system", {}).get("comfyui_version", ""), flush=True)
@@ -351,7 +352,7 @@ def smoke(
             )
     if stage in {"all", "video"}:
         if all(p.is_file() and video_is_current(output, n) for n, p in enumerate(videos, 1)):
-            compose_shots(shots, output, ffmpeg)
+            compose_shots(shots, output, ffmpeg, bgm)
         else:
             print("单镜已保存，待其余镜头的视频就绪后自动合成。")
     elif stage == "keyframe":
@@ -405,7 +406,44 @@ def join_handoff(ffmpeg: str, place: Path, take: Path) -> bytes:
         return out.read_bytes()
 
 
-def compose_shots(shots: list[dict[str, Any]], output: Path, ffmpeg: str) -> None:
+def check_bgm(path: Path, ffmpeg: str) -> Path:
+    path = path.expanduser().resolve()
+    if not path.is_file():
+        raise ValueError(f"背景音乐文件不存在或不是文件：{path}")
+    # Decode a short audio window before an --all run can submit its first paid job.
+    cmd = [
+        ffmpeg,
+        "-nostdin",
+        "-v",
+        "error",
+        "-i",
+        str(path),
+        "-map",
+        "0:a:0",
+        "-t",
+        "0.1",
+        "-ac",
+        "1",
+        "-ar",
+        "8000",
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]
+    try:
+        check = subprocess.run(cmd, capture_output=True, timeout=15)
+    except OSError as exc:
+        raise ValueError(f"无法使用 {ffmpeg} 检查背景音乐 {path}：{exc}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f"读取背景音乐超时：{path}") from exc
+    if check.returncode or not check.stdout:
+        raise ValueError(f"背景音乐文件没有可解码的音轨：{path}")
+    return path
+
+
+def compose_shots(
+    shots: list[dict[str, Any]], output: Path, ffmpeg: str, bgm: Path | None = None
+) -> None:
     videos = [output / "videos" / f"{n:02}.mp4" for n in range(1, len(shots) + 1)]
     for n, path in enumerate(videos, 1):
         if not video_is_current(output, n):
@@ -416,6 +454,8 @@ def compose_shots(shots: list[dict[str, Any]], output: Path, ffmpeg: str) -> Non
         clips=[p.resolve() for p in videos],
         clip_seconds=[s["dur"] for s in shots],
         total_seconds=30,
+        bgm=bgm,
+        levels={"bgm": 100},
     )
     save_file(output / "fog-harbor-30s.mp4", render_film(plan, ffmpeg=ffmpeg, ai_label="AI 生成"))
 
@@ -431,6 +471,10 @@ def main() -> int:
         "--storyboard", type=Path, default=ROOT / "scripts/storyboards/fog-harbor-10x3.json"
     )
     parser.add_argument("--out", type=Path, default=ROOT / "out/fog-harbor-10x3")
+    parser.add_argument(
+        "--bgm", type=Path, help="合成时使用的本地背景音乐（compose、all 或 video）"
+    )
+    parser.add_argument("--env-file", type=Path, default=ROOT / ".env", help="生成通道配置文件")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--shot", type=int, help="重绘单镜，如 05")
     parser.add_argument("--seed", type=int, help="单镜重绘的固定种子；省略时重新抽取")
@@ -449,15 +493,18 @@ def main() -> int:
             args.seed = secrets.randbits(53)
     if args.shots and args.stage not in {"keyframe", "video"}:
         parser.error("--shots 仅适用于 keyframe 或 video")
+    if args.bgm and args.stage not in {"compose", "all", "video"}:
+        parser.error("--bgm 仅适用于会合成成片的 compose、all 或 video 阶段")
     try:
-        settings = Settings(_env_file=ROOT / ".env")
+        settings = Settings(_env_file=args.env_file)
+        bgm = check_bgm(args.bgm, settings.drama_ffmpeg) if args.bgm else None
         if args.stage == "compose":
             shots = read_storyboard(args.storyboard)
             with file_lock(args.out / ".render.lock", wait=False):
-                compose_shots(shots, args.out, settings.drama_ffmpeg)
+                compose_shots(shots, args.out, settings.drama_ffmpeg, bgm)
             return 0
         if not settings.drama_comfyui_url:
-            raise ValueError("请在仓库 .env 中设置 COMFYUI_BASE_URL=https://<新域名>/comfyui")
+            raise ValueError(f"请在 {args.env_file} 中设置 COMFYUI_BASE_URL")
         config = RemoteDramaConfig(
             llm_base_url="",
             llm_model="",
@@ -494,6 +541,7 @@ def main() -> int:
                     settings.drama_ffmpeg,
                     set(args.shots or []),
                     args.seed,
+                    bgm,
                 )
     except (AppError, ValueError, OSError, KeyError) as exc:
         print(f"样片验证失败：{exc}", file=sys.stderr)

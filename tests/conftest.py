@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from comicdrama.config import Settings
 from comicdrama.sample_media import _FONT_CANDIDATES
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,6 +15,29 @@ _LOOPBACK = ("127.0.0.1", "localhost", "::1")
 _entries = [item.strip() for item in (os.environ.get("NO_PROXY") or "").split(",") if item.strip()]
 _entries.extend(item for item in _LOOPBACK if item not in _entries)
 os.environ["NO_PROXY"] = os.environ["no_proxy"] = ",".join(_entries)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def isolate_studio_settings():
+    """Tests may supply their own environment, provider and explicit dotenv fixture."""
+    aliases_and_keys = {
+        "LLM_BASE_URL",
+        "COMFYUI_BASE_URL",
+        "COMFYUI_VIDEO_PROFILE",
+        "ACESTEP_BASE_URL",
+        "ACESTEP_BACKEND",
+        "ACESTEP_API_KEY",
+        "LIBTV_ACCESS_KEY",
+        "LIBTV_SECRET_KEY",
+        "DRAMA_LLM_API_KEY",
+        "DRAMA_TTS_API_KEY",
+    }
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(Settings.model_config, "env_file", None)
+        for key in list(os.environ):
+            if key.upper().startswith("COMIC_") or key.upper() in aliases_and_keys:
+                patch.delenv(key)
+        yield
 
 
 def _media_toolchain_missing() -> str | None:

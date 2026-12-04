@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import re
+import struct
 from typing import Any
 
 import httpx
@@ -19,6 +20,7 @@ import pytest
 from comicdrama.app import create_app
 from comicdrama.config import Settings
 from comicdrama.media_store import DramaMediaStore
+from comicdrama.sample_media import prompt_with_settings, sample_audio_bytes
 from tests.conftest import ROOT
 
 BASE = "/api/v1/drama"
@@ -28,8 +30,10 @@ CORE_JS = WEB / "js" / "core.js"
 
 
 @pytest.fixture
-async def client(tmp_path):
+def studio(tmp_path):
     settings = Settings(
+        _env_file=None,
+        drama_provider="mock",
         data_dir=tmp_path / "api",
         # 这些用例全部显式调 tick 推进状态机：关掉自走才能断言中间态，
         # 否则后台 pump 会在断言与断言之间把任务推过去（自走能力单独有专门用例）。
@@ -39,11 +43,15 @@ async def client(tmp_path):
         # 这里放开是为了让「全部动作可达」这条端到端断言能跑完。
         drama_daily_cap=100000,
     )
-    app = create_app(settings)
+    return create_app(settings)
+
+
+@pytest.fixture
+async def client(tmp_path, studio):
     async with (
-        app.router.lifespan_context(app),
+        studio.router.lifespan_context(studio),
         httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 1234)),
+            transport=httpx.ASGITransport(app=studio, client=("127.0.0.1", 1234)),
             base_url="http://127.0.0.1:8001",
         ) as session,
     ):
@@ -91,22 +99,346 @@ async def test_drama_static_pages_and_csp(client):
         "/",
         "/index.html",
         "/assets/styles.css",
+        "/assets/workspace.css",
+        "/assets/production.css",
+        "/assets/operations.css",
         "/js/core.js",
         "/js/store.js",
         "/js/datasource.js",
         "/js/ui.js",
+        "/js/character_prompts.js",
+        "/js/asset_prompts.js",
         "/js/pages.js",
         "/js/app.js",
     ):
         response = await session.get(path)
         assert response.status_code == 200, path
     page = (await session.get("/")).text
+    assert (await session.get("/index.html")).headers["cache-control"] == "no-cache"
     csp = (await session.get("/")).headers["content-security-policy"]
     assert "script-src 'self'" in csp
     assert "connect-src 'self'" in csp
     assert not re.search(r"<script[^>]*>[^<]+</script>", page), "不能有内联脚本"
     assert not re.search(r"\son[a-z]+\s*=", page), "不能有内联事件处理器"
     assert not re.search(r"https?://(?!127\.0\.0\.1)", page), "不能有外链资源"
+
+
+async def test_mock_creative_start_preserves_wedding_source_and_silent_track(client):
+    session, _ = client
+    await act(session, "saveSettings", {"genre": "当代婚礼", "duration": 30})
+    idea = "男生在大学礼堂重逢新娘。全片无对白。"
+    started = await act(session, "creative-start", "idea", idea)
+    layers = started["result"]["payload"]["layers"]
+    assert layers["logline"] == "男生在大学礼堂重逢新娘。"
+    assert "30 秒" in layers["outline"] and idea in layers["body"]
+    assert layers["body"].startswith("【场景 1 · 大学礼堂】")
+    assert "甲：" not in layers["body"] and "收到信" not in layers["body"]
+    raw = "场景：大学礼堂\n男生翻过嘉宾卡。\n声音：远处的蝉鸣。\n字幕：毕业四年。\n（全片无对白）"
+    imported = await act(session, "creative-start", "script", raw)
+    assert imported["result"]["payload"]["layers"]["body"] == raw.replace(
+        "场景：大学礼堂", "【场景 1 · 大学礼堂】"
+    )
+    report = (await act(session, "script-doctor"))["result"]["payload"]
+    assert len(report["scenes"]) == 1 and report["dialogue_count"] == 0
+    assert all("对白少于" not in finding for finding in report["findings"])
+    novel = "他打开礼堂的大门。\n" + "男生在过道停步。" * 30 + "新娘收好花束。"
+    adapted = await act(session, "creative-start", "novel", novel)
+    assert novel in adapted["result"]["payload"]["layers"]["body"]
+
+
+async def test_character_prompt_preview_uses_project_style_without_spending(client):
+    session, _ = client
+    await act(session, "saveSettings", {"style": "3D 国漫"})
+    before = (await session.get(f"{BASE}/state")).json()
+    pid = before["activeProjectId"]
+    prompt = (
+        "【风格】\n仿真人写实\n自然肤色。\n\n【人物】\n穿深灰衬衫的男生，正面半身。"
+        "\n\n【构图】\n正面全身照。\n\n【技术】\n左前方柔光。\n\n【保证】\n同一发型。"
+    )
+    response = await session.post(
+        f"{BASE}/character-prompt-preview", json={"project_id": pid, "prompt": prompt}
+    )
+    assert response.status_code == 200
+    effective = response.json()["prompt"]
+    assert effective.startswith("【风格】\n画风：3D 国漫")
+    assert effective.count("【风格】") == 1 and "仿真人写实" not in effective
+    assert "穿深灰衬衫的男生" in effective and "左前方柔光" in effective
+    assert "正面全身照" in effective and "正面半身" not in effective
+    after = (await session.get(f"{BASE}/state")).json()
+    assert after["ledger"] == before["ledger"]
+    assert after["charges"] == before["charges"]
+
+
+@pytest.mark.parametrize(
+    ("character_prompt", "lighting"),
+    [
+        ("黑色短发，眼下有轻微阴影。浅暖灰纯色背景，左前方柔和自然光。", "左前方柔和自然光"),
+        (
+            "【人物】\n黑色短发，眼下有轻微阴影。\n\n【构图】\n全身照，浅暖灰纯色背景。"
+            "\n\n【技术】\n右前方柔和主光。\n\n【保证】\n保持内双。",
+            "右前方柔和主光",
+        ),
+        ("黑色短发，眼下有轻微阴影。浅暖灰纯色背景。", "50mm 标准镜头感"),
+    ],
+)
+async def test_portrait_reference_preview_separates_five_sections(
+    client, character_prompt, lighting
+):
+    session, _ = client
+    before = (await session.get(f"{BASE}/state")).json()
+    pid = before["activeProjectId"]
+    upload = await session.post(
+        f"{BASE}/uploads",
+        params={
+            "kind": "reference",
+            "name": "男生.png",
+            "asset_type": "characters",
+            "project_id": pid,
+        },
+        content=b"\x89PNG\r\n\x1a\n" + b"\x00" * 24,
+    )
+    assert upload.status_code == 200
+    uploaded = upload.json()["uploaded"]
+    await act(
+        session,
+        "updateAsset",
+        "characters",
+        uploaded["assetId"],
+        {"prompt": character_prompt},
+        project_id=pid,
+    )
+    preview = await session.post(
+        f"{BASE}/asset-prompt-preview",
+        json={
+            "project_id": pid,
+            "asset_type": "characters",
+            "asset_id": uploaded["assetId"],
+            "options": {"template": "portrait", "source": uploaded["url"]},
+        },
+    )
+    assert preview.status_code == 200
+    body = re.split(r"(?m)^【([^】]+)】\n", preview.json()["prompt"])
+    assert body[1::2] == ["风格", "人物", "构图", "技术", "保证"]
+    assert "画风：精致国漫" in body[2]
+    assert "眼下有轻微阴影" in body[4] and "背景" not in body[4] and lighting not in body[4]
+    assert "浅暖灰纯色背景" in body[6] and "取景到腰部" in body[6] and "全身照" not in body[6]
+    assert "画幅：" in body[6] and preview.json()["prompt"].count("画幅：") == 1
+    assert lighting in body[8] and "背景" not in body[8]
+    assert "参考图用于保持同一人物" in body[10]
+    if "保持内双" in character_prompt:
+        assert "保持内双" in body[10]
+    after = (await session.get(f"{BASE}/state")).json()
+    assert after["charges"] == before["charges"]
+
+
+@pytest.mark.parametrize(
+    ("typ", "template", "change"),
+    [
+        ("characters", "portrait", ""),
+        ("characters", "view", ""),
+        ("scenes", "lighting", "切换到夜晚"),
+        ("props", "state", "封口打开"),
+    ],
+)
+async def test_uploaded_reference_template_preview_and_queue(client, typ, template, change):
+    session, _ = client
+    initial = (await session.get(f"{BASE}/state")).json()
+    pid = initial["activeProjectId"]
+    upload = await session.post(
+        f"{BASE}/uploads",
+        params={"kind": "reference", "name": "qa.png", "asset_type": typ, "project_id": pid},
+        content=b"\x89PNG\r\n\x1a\n" + b"\x00" * 24,
+    )
+    assert upload.status_code == 200
+    uploaded = upload.json()["uploaded"]
+    assert uploaded["assetType"] == typ and uploaded["assetId"]
+    assert upload.json()["ledger"] == initial["ledger"]
+    options = {"template": template, "source": uploaded["url"], "change": change, "view": "背面"}
+    body = {
+        "project_id": pid,
+        "asset_type": typ,
+        "asset_id": uploaded["assetId"],
+        "options": options,
+    }
+    preview = await session.post(f"{BASE}/asset-prompt-preview", json=body)
+    assert preview.status_code == 200
+    packet = preview.json()
+    assert "画风：精致国漫" in packet["prompt"]
+    if change:
+        assert change in packet["prompt"]
+    if typ != "characters":
+        parts = re.split(r"(?m)^【([^】]+)】\n", packet["prompt"])
+        sections = dict(zip(parts[1::2], parts[2::2], strict=True))
+        assert ("动画场景美术" if typ == "scenes" else "动画道具设计") in sections["风格"]
+        assert "画幅：9:16" in sections["构图"] and packet["prompt"].count("画幅：") == 1
+        assert "参考图用于保持" in sections["保证"] and "画幅" not in sections["保证"]
+    fields = {**options, "purpose": "template", "previewKey": packet["previewKey"]}
+    await act(session, "saveSettings", {"style": "仿真人写实"}, project_id=pid)
+    rejected = await act(
+        session,
+        "queueAssetGeneration",
+        typ,
+        uploaded["assetId"],
+        fields,
+        project_id=pid,
+        expected=409,
+    )
+    assert rejected["error"] == "stale_preview"
+    refreshed = await session.post(f"{BASE}/asset-prompt-preview", json=body)
+    assert "画风：仿真人写实" in refreshed.json()["prompt"]
+    fields["previewKey"] = refreshed.json()["previewKey"]
+    queued = await act(
+        session, "queueAssetGeneration", typ, uploaded["assetId"], fields, project_id=pid
+    )
+    charge = next(c for c in queued["state"]["charges"] if c["id"] == queued["result"]["id"])
+    job = charge["result"]["assetGeneration"]
+    assert job["status"] == "waiting" and job["assetType"] == typ
+    assert job["input"]["first_frame_url"] == uploaded["url"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "name", "template", "detail", "change"),
+    [
+        ("characters", "林峥", "portrait", "深灰衬衫", ""),
+        ("scenes", "西楼礼堂", "lighting", "百扇高窗", "黄昏"),
+        ("props", "怀表", "state", "黄铜", "表盖打开"),
+    ],
+)
+async def test_name_only_asset_inherits_script_and_project_before_queue(
+    client, kind, name, template, detail, change
+):
+    session, _ = client
+    pid = (await session.get(f"{BASE}/state")).json()["activeProjectId"]
+    await act(session, "saveSettings", {"style": "仿真人写实"}, project_id=pid)
+    await act(session, "addAsset", "characters", {"name": "何川"}, project_id=pid)
+    script = "【场景 1 · 西楼礼堂 · 内】\n两侧有百扇高窗。林峥看着何川穿上黑西装。林峥穿深灰衬衫。台上搁着一只黄铜怀表。"
+    await act(session, "saveScript", {"body": script}, project_id=pid)
+    added = await act(session, "addAsset", kind, {"name": name}, project_id=pid)
+    aid = added["result"]["id"]
+    options = {"template": template, "basis": "description", "change": change}
+    body = {"project_id": pid, "asset_type": kind, "asset_id": aid, "options": options}
+    packet = (await session.post(f"{BASE}/asset-prompt-preview", json=body)).json()
+    assert packet["subjectSource"] == "script"
+    assert packet["prompt"].startswith("【风格】\n画风：仿真人写实")
+    assert detail in packet["prompt"] and "黑西装" not in packet["prompt"]
+    assert "参考图" not in packet["prompt"]
+    if kind == "characters":
+        editor = await session.post(
+            f"{BASE}/character-prompt-preview",
+            json={"project_id": pid, "asset_name": name, "prompt": "", "purpose": "brief"},
+        )
+        assert editor.json()["prompt"] == packet["prompt"]
+        no_view = await session.post(
+            f"{BASE}/asset-prompt-preview",
+            json={**body, "options": {**options, "template": "view"}},
+        )
+        assert no_view.status_code == 400
+    else:
+        required = await session.post(
+            f"{BASE}/asset-prompt-preview", json={**body, "options": {**options, "change": ""}}
+        )
+        assert required.status_code == 400
+        assert change in packet["prompt"]
+    current = (await session.get(f"{BASE}/state")).json()
+    assert current["charges"] == added["state"]["charges"]
+    assert current["ledger"] == added["state"]["ledger"]
+    req = {**options, "purpose": "template", "previewKey": packet["previewKey"]}
+    queued = await act(session, "queueAssetGeneration", kind, aid, req, project_id=pid)
+    charge = next(c for c in queued["state"]["charges"] if c["id"] == queued["result"]["id"])
+    job = charge["result"]["assetGeneration"]
+    assert job["status"] == "waiting"
+    assert job["input"]["first_frame_url"] == ""
+    assert (
+        prompt_with_settings(job["input"]["prompt"], job["input"]["project_settings"])
+        == packet["prompt"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("style", "scene_medium", "prop_medium"),
+    [
+        ("仿真人写实", "实景电影摄影", "实物电影摄影"),
+        ("精致国漫", "中国动画场景美术", "中国动画道具设计"),
+        ("3D 国漫", "中国三维动画布景", "中国三维动画道具造型"),
+        ("2D 日式动漫", "二维动画背景", "赛璐璐动画道具"),
+        ("复古武侠", "武侠电影布景", "武侠电影道具"),
+    ],
+)
+def test_scene_and_prop_styles_replace_legacy_formatting(style, scene_medium, prop_medium):
+    for heading, medium in (("场景", scene_medium), ("道具", prop_medium)):
+        old = (
+            f"【风格】\n水墨。\n\n【{heading}】\n嘉宾席\n\n【构图】\n正面居中。\n"
+            "画幅：9:16 竖屏\n\n【技术】\n清楚对焦。\n\n【保证】\n保持比例一致。；画幅：9:16 竖屏"
+        )
+        settings = {"style": style, "ratio": "16:9 横屏"}
+        effective = prompt_with_settings(old, settings)
+        parts = re.split(r"(?m)^【([^】]+)】\n", effective)
+        sections = dict(zip(parts[1::2], parts[2::2], strict=True))
+        assert sections.keys() == {"风格", heading, "构图", "技术", "保证"}
+        assert style in sections["风格"] and medium in sections["风格"]
+        assert sections["构图"].strip() == "正面居中。\n画幅：16:9 横屏"
+        assert sections["保证"].strip() == "保持比例一致。"
+        assert effective.count("画幅：") == 1
+        assert "水墨" not in effective and "9:16" not in effective
+        assert prompt_with_settings(effective, settings) == effective
+
+
+async def test_character_sheet_from_name_and_change_without_retyping_card(client):
+    session, _ = client
+    pid = (await session.get(f"{BASE}/state")).json()["activeProjectId"]
+    added = await act(session, "addAsset", "characters", {"name": "阿晴"}, project_id=pid)
+    aid = added["result"]["id"]
+    opts = {"template": "sheet", "basis": "description", "change": "袖口扣好"}
+    body = {"project_id": pid, "asset_type": "characters", "asset_id": aid, "options": opts}
+    first = (await session.post(f"{BASE}/asset-prompt-preview", json=body)).json()
+    assert first["subjectSource"] == "name"
+    assert all(term in first["prompt"] for term in ("阿晴", "袖口扣好", "16:9", "正背面"))
+    await act(session, "updateAsset", "characters", aid, {"prompt": "低马尾"}, project_id=pid)
+    stale = await act(
+        session,
+        "queueAssetGeneration",
+        "characters",
+        aid,
+        {**opts, "purpose": "template", "previewKey": first["previewKey"]},
+        project_id=pid,
+        expected=409,
+    )
+    assert stale["error"] == "stale_preview"
+    second = (await session.post(f"{BASE}/asset-prompt-preview", json=body)).json()
+    assert second["subjectSource"] == "card"
+    assert "低马尾" in second["prompt"] and "阿晴" in second["prompt"]
+
+
+async def test_reference_upload_requires_confirmation_of_current_base_image(client):
+    session, _ = client
+    before = (await session.get(f"{BASE}/state")).json()
+    params = {
+        "kind": "reference",
+        "name": "portrait.png",
+        "asset_name": "替换测试",
+        "asset_type": "characters",
+        "project_id": before["activeProjectId"],
+    }
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
+    first = await session.post(f"{BASE}/uploads", params=params, content=png)
+    assert first.status_code == 200
+    uploaded = first.json()["uploaded"]
+    for expected in ("", "/api/v1/drama/assets/0123456789abcdef"):
+        refused = await session.post(
+            f"{BASE}/uploads", params={**params, "expected_image_url": expected}, content=png
+        )
+        assert refused.status_code == 409 and refused.json()["error"] == "asset_changed"
+    unchanged = (await session.get(f"{BASE}/state")).json()
+    assert unchanged["uploads"] == first.json()["uploads"]
+    replacement = await session.post(
+        f"{BASE}/uploads",
+        params={**params, "expected_image_url": uploaded["url"]},
+        content=png + b"new",
+    )
+    assert replacement.status_code == 200
+    updated = replacement.json()["uploaded"]
+    assert updated["assetId"] == uploaded["assetId"] and updated["url"] != uploaded["url"]
+    assert replacement.json()["charges"] == before["charges"]
 
 
 async def test_config_declares_mock_and_last_mile(client):
@@ -144,14 +476,14 @@ def test_remote_actions_match_server_branches():
     branches: set[str] = set(re.findall(r'name\s*==\s*"([^"]+)"', service))
     for group in re.findall(r"name\s+in\s+\(([^)]*)\)", service):
         branches.update(re.findall(r'"([^"]+)"', group))
-    assert len(remote) == 62
+    assert len(remote) == 66
     assert remote <= branches, f"服务端缺分支：{sorted(remote - branches)}"
 
 
 # ---------------------------------------------------------------- 完整业务链路
 @pytest.mark.needs_ffmpeg
-async def test_all_actions_reachable_in_one_pipeline(client):
-    """按真实用户顺序走一条流水线，让 62 个动作在满足前置条件时全部返回 200。
+async def test_all_actions_reachable_in_one_pipeline(client, studio):
+    """按真实用户顺序验证在线动作在满足前置条件时返回 200。
 
     例外：`resolveCharge` 需要一条「上游结果未知」的待复核凭据，mock Provider 造不出来，
     由 test_residuals.py 用会超时的桩 Provider 单独覆盖（见该文件）。
@@ -234,6 +566,17 @@ async def test_all_actions_reachable_in_one_pipeline(client):
     await do("updateAsset", "characters", asset_id, {"name": "改名角色", "prompt": "暖调"})
     await do("toggleAssetLock", "characters", asset_id)
     await do("generateAssetCandidates", "characters", asset_id)
+    previous = next(
+        a["imageUrl"] for a in project(state)["assets"]["characters"] if a["id"] == asset_id
+    )
+    role_job = (await do("queueAssetGeneration", "characters", asset_id))["result"]["id"]
+    await do("stopAssetGeneration", role_job)
+    role_job = (await do("queueAssetGeneration", "characters", asset_id))["result"]["id"]
+    service = studio.state.drama
+    [(job_id, job)] = service._plan_asset_steps("local")
+    assert job_id == role_job
+    await service._run_asset_step("local", job_id, job)
+    await do("decideAssetGeneration", role_job, "adopt", previous)
     await do("deleteAsset", "characters", asset_id)
 
     # --- 分镜 ---
@@ -256,6 +599,7 @@ async def test_all_actions_reachable_in_one_pipeline(client):
     await do("change-voice", voice_id)
     await do("addSubtitle", {"in": "00:00", "out": "00:03", "text": "联调字幕"})
     subtitle_id = project(state)["audio"]["subtitles"][-1]["id"]
+    await do("updateSubtitle", subtitle_id, {"in": "00:01", "out": "00:04", "text": "改过的字幕"})
     await do("toggleSubtitle", subtitle_id)
     await do("deleteSubtitle", subtitle_id)
     await do("saveBgm", {"name": "雨声", "voiceLevel": 100, "bgmLevel": 25, "ambient": "雨"})
@@ -609,7 +953,38 @@ async def test_misconfigured_provider_does_not_freeze_the_action(misconfigured_c
 
 # ---------------------------------------------------------------- 第四项：上传端点
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
-WAV = b"RIFF" + (36).to_bytes(4, "little") + b"WAVEfmt " + b"\x00" * 28
+WAV = sample_audio_bytes("upload", seconds=0.2)
+
+
+async def test_streamed_bgm_uses_advertised_limit_and_retains_json_limit(client):
+    session, _ = client
+    config = (await session.get(f"{BASE}/config")).json()
+    limit = config["upload_limits"]["bgm"]["max_bytes"]
+    assert limit == 20 * 1024 * 1024
+
+    async def audio_chunks(size):
+        header = bytearray(WAV[:44])
+        struct.pack_into("<I", header, 4, size - 8)
+        struct.pack_into("<I", header, 40, size - len(header))
+        yield bytes(header)
+        remaining = size - len(header)
+        chunk = bytes(256 * 1024)
+        while remaining:
+            part = chunk[:remaining]
+            yield part
+            remaining -= len(part)
+
+    upload = f"{BASE}/uploads?kind=bgm&name=track.wav"
+    response = await session.post(upload, content=audio_chunks(5_760_044))
+    assert response.status_code == 200, response.text
+    rejected = await session.post(upload, content=audio_chunks(limit + 1))
+    assert rejected.status_code == 413 and rejected.json()["error"] == "body_limit"
+    ordinary = await session.post(
+        f"{BASE}/action",
+        headers={"Content-Type": "application/json"},
+        content=b" " * 65536 + b"{}",
+    )
+    assert ordinary.status_code == 413 and ordinary.json()["error"] == "body_limit"
 
 
 async def test_upload_endpoints_accept_raw_body_without_charging(client):
@@ -640,6 +1015,15 @@ async def test_upload_endpoints_accept_raw_body_without_charging(client):
     )
     assert bad_kind.status_code == 400
     assert bad_kind.json()["error"] == "upload_kind"
+
+    for corrupt in (b"ID3" + bytes(128), b"RIFF" + bytes(4) + b"WAVE" + bytes(64)):
+        rejected = await session.post(f"{BASE}/uploads?kind=bgm&name=broken.wav", content=corrupt)
+        assert rejected.status_code in (400, 503)
+        assert rejected.json()["error"] in ("bgm_decode", "bgm_decoder_unavailable")
+    after_rejection = (await session.get(f"{BASE}/state")).json()
+    assert after_rejection["uploads"] == state["uploads"]
+    assert after_rejection["projects"][0]["audio"]["bgm"] == state["projects"][0]["audio"]["bgm"]
+    assert after_rejection["ledger"] == before
 
     bad_format = await session.post(
         f"{BASE}/uploads?kind=bgm&name=fake.wav",
@@ -750,3 +1134,90 @@ async def test_moving_a_clip_up_and_down_swaps_the_order(client):
     back = (await session.get(f"{BASE}/state")).json()
     project = next(x for x in back["projects"] if x["id"] == back["activeProjectId"])
     assert project["timeline"]["order"][:2] == [order[0], order[1]]
+
+
+@pytest.mark.needs_ffmpeg
+async def test_preview_video_stays_candidate_and_allows_formal_batch(client):
+    session, _ = client
+    state = (await session.get(f"{BASE}/state")).json()
+    project = next(x for x in state["projects"] if x["id"] == state["activeProjectId"])
+    shots = list(project["shots"])
+    sid = shots[0]["id"]
+    for extra in shots[1:]:
+        await session.post(f"{BASE}/action", json={"type": "deleteShot", "args": [extra["id"]]})
+    if shots[0]["state"] != "locked":
+        await session.post(f"{BASE}/action", json={"type": "toggleShotLock", "args": [sid]})
+
+    await session.post(f"{BASE}/action", json={"type": "submitTasks", "args": [[sid], 1, "final"]})
+    for _ in range(8):
+        await session.post(f"{BASE}/action", json={"type": "tick", "args": []})
+        cur = (await session.get(f"{BASE}/state")).json()
+        p_cur = next(x for x in cur["projects"] if x["id"] == cur["activeProjectId"])
+        if p_cur["shots"][0].get("imageUrl"):
+            break
+    assert p_cur["shots"][0].get("imageUrl")
+
+    # 快速预览成功后只进候选，不自动占用正式 videoUrl，也不触发自动合成
+    prev = await session.post(
+        f"{BASE}/action",
+        json={"type": "submitVideoTasks", "args": [[sid], {"quality": "preview"}]},
+    )
+    assert prev.status_code == 200, prev.text
+    assert prev.json()["result"]["queued"] == 1
+    for _ in range(8):
+        await session.post(f"{BASE}/action", json={"type": "tick", "args": []})
+        cur = (await session.get(f"{BASE}/state")).json()
+        p_cur = next(x for x in cur["projects"] if x["id"] == cur["activeProjectId"])
+        target_shot = p_cur["shots"][0]
+        if target_shot.get("videoTakes"):
+            break
+    assert target_shot.get("videoUrl", "") == ""
+    assert any(":preview" in str(t.get("profile") or "") for t in target_shot["videoTakes"])
+    assert not (p_cur.get("film") or {}).get("videoUrl")
+
+    # 切换正式渲染后批量提交同一镜头，不应被 preview 任务挡成 busy
+    batch = await session.post(
+        f"{BASE}/action", json={"type": "submitVideoTasks", "args": [[sid], {"quality": "final"}]}
+    )
+    assert batch.status_code == 200, batch.text
+    assert batch.json()["result"]["queued"] == 1
+    for _ in range(8):
+        await session.post(f"{BASE}/action", json={"type": "tick", "args": []})
+        cur = (await session.get(f"{BASE}/state")).json()
+        p_cur = next(x for x in cur["projects"] if x["id"] == cur["activeProjectId"])
+        target_shot = p_cur["shots"][0]
+        if target_shot.get("videoUrl"):
+            break
+    assert target_shot.get("videoUrl")
+
+    # 手动采用预览版并合成后，导出必须被 film_preview_only 拒绝
+    preview_take = next(
+        t for t in target_shot["videoTakes"] if ":preview" in str(t.get("profile") or "")
+    )
+    adopt = await session.post(
+        f"{BASE}/action",
+        json={
+            "type": "decideVideoTake",
+            "args": [
+                sid,
+                {
+                    "action": "adopt",
+                    "url": preview_take["url"],
+                    "current": target_shot["videoUrl"],
+                    "acknowledgeFrame": target_shot.get("imageUrl") or "",
+                    "reason": "验证预览不可导出",
+                },
+            ],
+        },
+    )
+    assert adopt.status_code == 200, adopt.text
+    for idx in range(4):
+        await session.post(f"{BASE}/action", json={"type": "toggleQA", "args": [idx]})
+    comp = await session.post(f"{BASE}/action", json={"type": "preview-film", "args": []})
+    assert comp.status_code == 200, comp.text
+    after_comp = (await session.get(f"{BASE}/state")).json()
+    p_comp = next(x for x in after_comp["projects"] if x["id"] == after_comp["activeProjectId"])
+    assert p_comp["film"]["previewOnly"] is True
+    exp = await session.post(f"{BASE}/action", json={"type": "exportFilm", "args": []})
+    assert exp.status_code == 409
+    assert exp.json()["error"] == "film_preview_only"

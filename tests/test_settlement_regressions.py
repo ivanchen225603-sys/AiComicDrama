@@ -422,15 +422,14 @@ async def test_export_film_requires_a_real_film_once_provider_is_remote(made_big
     assert exc.value.code == "film_missing"
     assert exc.value.status == 409
 
-    # 合成之后导出才成立，并且记录指向真实视频文件。
-    # 每个镜头都要先有视频轨：缺镜头的成片不完整，导出会被拒（film_incomplete）。
+    # 有文件路径也可能是损坏的成片。EchoProvider 的桩只产出 MP4 文件头。
     for item in project_of({"state": state})["shots"]:
         await act(service, "image-to-video", item["id"], "", project_id=pid)
     await act(service, "preview-film", project_id=pid)
-    body = await act(service, "exportFilm", project_id=pid)
-    record = body["result"]
-    assert record["filmUrl"].startswith("/api/v1/drama/assets/")
-    assert record["artifact"].startswith("成片")
+    with pytest.raises(AppError) as exc:
+        await act(service, "exportFilm", project_id=pid)
+    assert exc.value.code == "film_spec_unavailable"
+    assert project_of({"state": await service.state("local")})["exports"] == []
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="离线示例成片依赖本机 FFmpeg")
@@ -621,13 +620,78 @@ async def test_cancel_task_refunds_the_reserve(made):
 
     cancelled = await act(service, "cancelTask", task["id"], "改主意了", project_id=seed)
     after = cancelled["state"]["ledger"]
-    assert next(t for t in cancelled["state"]["tasks"] if t["id"] == task["id"])["state"] == (
-        "cancelled"
-    )
+    final_task = next(t for t in cancelled["state"]["tasks"] if t["id"] == task["id"])
+    assert (final_task["state"], final_task["reserve"]) == ("cancelled", 0)
     assert after["frozen"] == 0
     assert after["balance"] == before["balance"]  # 预占原路退回，没扣钱
     # 取消写的是 release 而不是 refund：语义是「预占释放」而非「结算退差」
     assert [t["kind"] for t in after["tx"]][-1] == "release"
+    with pytest.raises(AppError) as exc:
+        await act(service, "injectFault", task["id"], "reject", project_id=seed)
+    assert exc.value.code == "invalid_fault_state" and exc.value.status == 409
+    assert (await service.state("local"))["ledger"] == after
+
+
+async def test_fault_rejection_refunds_once_and_clears_the_reserve(made):
+    service, _ = made
+    seed = (await service.state("local"))["activeProjectId"]
+    shot = await lock_one_shot(service, seed)
+    before = (await service.state("local"))["ledger"]
+    submit = await act(service, "submitTasks", [shot], project_id=seed)
+    task = submit["state"]["tasks"][-1]
+    assert task["reserve"] > 0
+
+    service.store.run(
+        lambda db: db.execute("UPDATE drama_tasks SET state='in_flight' WHERE id=?", (task["id"],))
+    )
+    with pytest.raises(AppError) as running:
+        await act(service, "injectFault", task["id"], "reject", project_id=seed)
+    assert running.value.code == "invalid_fault_state" and running.value.status == 409
+    assert (await service.state("local"))["ledger"] == submit["state"]["ledger"]
+    service.store.run(
+        lambda db: db.execute("UPDATE drama_tasks SET state='queued' WHERE id=?", (task["id"],))
+    )
+
+    failed = await act(service, "injectFault", task["id"], "reject", project_id=seed)
+    assert (failed["state"]["tasks"][-1]["state"], failed["state"]["tasks"][-1]["reserve"]) == (
+        "failed",
+        0,
+    )
+    after = ledger_of(failed)
+    assert after["balance"] == before["balance"] and after["frozen"] == before["frozen"]
+    with pytest.raises(AppError) as repeated:
+        await act(service, "injectFault", task["id"], "reject", project_id=seed)
+    assert repeated.value.code == "invalid_fault_state" and repeated.value.status == 409
+    assert (await service.state("local"))["ledger"] == after
+
+
+async def test_demo_actions_are_available_to_demo_accounts_and_gated_for_remote_users(made):
+    service, _ = made
+    owner = "ordinary"
+    p = project_of({"state": await service.state(owner)})
+    shot = p["shots"][0]["id"]
+    queued = await act(service, "submitTasks", [shot], owner=owner, project_id=p["id"])
+    task_id = queued["state"]["tasks"][-1]["id"]
+    await act(service, "injectFault", task_id, "lost", owner=owner, project_id=p["id"])
+
+    png = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+    for name in ("local", owner):
+        await service.upload(name, "reference", "frame.png", png)
+    assert (await service.state(owner))["uploads"]
+    service.set_provider(RemoteEcho([service]))
+    for action in (
+        lambda: act(service, "injectFault", task_id, "reject", owner=owner, project_id=p["id"]),
+        lambda: service.reset(owner),
+    ):
+        with pytest.raises(AppError) as denied:
+            await action()
+        assert denied.value.status == 403
+    assert (await service.state(owner))["uploads"]
+    assert not (await service.reset("local"))["uploads"]
+    service.dev_tools = True
+    await act(service, "injectFault", task_id, "reject", owner=owner, project_id=p["id"])
+    service.set_provider(MockDramaProvider())
+    assert not (await service.reset(owner))["uploads"]
 
 
 @pytest.mark.needs_ffmpeg
@@ -798,6 +862,37 @@ def test_reconcile_summarises_the_ledger():
     assert doc["drama"]["totalBalance"] == 1029
     assert doc["drama"]["dailyUsed"] == 53
     assert doc["pointsPerCny"] == POINTS_PER_CNY
+
+
+def test_reconcile_counts_settled_tasks_and_displays_held_tasks():
+    from comicdrama.reconcile import reconcile_doc
+
+    doc = reconcile_doc(
+        "local",
+        {
+            "charges": [{"id": "C1", "state": "settled", "cost": 20, "upstreamPoints": 5}],
+            "tasks": [
+                {
+                    "id": "T1",
+                    "state": "succeeded",
+                    "settled": True,
+                    "cost": 300,
+                    "upstreamPoints": 230,
+                },
+                {"id": "T2", "state": "succeeded", "settled": True, "cost": 30},
+                {"id": "T3", "state": "held", "kind": "video", "cost": 300, "upstreamPoints": 42},
+                {"id": "T4", "state": "queued", "cost": 30},
+            ],
+        },
+    )["drama"]
+    assert doc["settledCharges"] == 3
+    assert doc["settledCost"] == 350
+    assert doc["upstreamPointsTotal"] == 235
+    assert doc["unknownUpstreamCount"] == 1
+    assert doc["marginPointsTotal"] == 85
+    assert doc["pendingReview"] == [
+        {"id": "T3", "action": "image-to-video", "cost": 300, "upstreamPoints": 42},
+    ]
 
 
 # ---------------------------------------------------------------- held 重试
