@@ -509,14 +509,113 @@
     if(A.DB.ui.selectedShot === id) A.DB.ui.selectedShot = p.shots[0] ? p.shots[0].id : null;
     A.save();
   };
+  function parseClockSec(raw){
+    var text = String(raw == null ? "" : raw).trim();
+    if(!/^\d+(?::[0-5]?\d){0,2}$/.test(text)) return null;
+    var sec = text.split(":").reduce(function(total, part){ return total * 60 + Number(part); }, 0);
+    return Number.isSafeInteger(sec) ? sec : null;
+  }
+  function formatClockSec(seconds){
+    var sec = Math.max(0, Math.floor(Number(seconds) || 0));
+    if(sec >= 3600){
+      var hh = Math.floor(sec / 3600);
+      var rem = sec % 3600;
+      return String(hh).padStart(2, "0") + ":" + String(Math.floor(rem / 60)).padStart(2, "0")
+        + ":" + String(rem % 60).padStart(2, "0");
+    }
+    return String(Math.floor(sec / 60)).padStart(2, "0") + ":" + String(sec % 60).padStart(2, "0");
+  }
+  function syncSubtitlesForOrder(p, oldOrder, newOrder){
+    var shots = {};
+    (p.shots || []).forEach(function(s){ if(s && s.id) shots[String(s.id)] = s; });
+    var shotIds = Object.keys(shots);
+    if(!shotIds.length) return;
+    function normalize(raw){
+      var seen = new Set(), out = [];
+      (raw || []).forEach(function(sid){
+        var k = String(sid);
+        if(shots[k] && !seen.has(k)){ seen.add(k); out.push(k); }
+      });
+      shotIds.forEach(function(k){ if(!seen.has(k)){ seen.add(k); out.push(k); } });
+      return out;
+    }
+    var oldSeq = normalize(oldOrder), newSeq = normalize(newOrder);
+    if(oldSeq.length === newSeq.length && oldSeq.every(function(id, idx){ return id === newSeq[idx]; })) return [];
+    var subs = p.audio && p.audio.subtitles;
+    if(!Array.isArray(subs) || !subs.length) return [];
+    var oldWindows = [], cursor = 0;
+    oldSeq.forEach(function(sid){
+      var dur = Math.max(0, Math.floor(Number(shots[sid].dur) || 0));
+      oldWindows.push([sid, cursor, cursor + dur]);
+      cursor += dur;
+    });
+    var newWindows = [], newStarts = {}; cursor = 0;
+    newSeq.forEach(function(sid){
+      var dur = Math.max(0, Math.floor(Number(shots[sid].dur) || 0));
+      newStarts[sid] = cursor;
+      newWindows.push([sid, cursor, cursor + dur]);
+      cursor += dur;
+    });
+    var totalSec = cursor;
+    function covered(windows, sSec, eSec){
+      return windows
+        .filter(function(w){ return w[2] > w[1] && w[2] > sSec && w[1] < eSec; })
+        .map(function(w){ return w[0]; });
+    }
+    var warnings = [];
+    subs.forEach(function(sub){
+      if(!sub || typeof sub !== "object") return;
+      var sSec = parseClockSec(sub.in), eSec = parseClockSec(sub.out);
+      if(sSec === null || eSec === null || eSec <= sSec) return;
+      for(var k=0;k<oldWindows.length;k++){
+        var w = oldWindows[k];
+        if(sSec >= w[1] && sSec < w[2]){
+          var oldCovered = covered(oldWindows, sSec, eSec);
+          var delta = newStarts[w[0]] - w[1];
+          var nextIn = Math.max(0, sSec + delta);
+          var nextOut = Math.max(nextIn + 1, eSec + delta);
+          if(delta){
+            sub.in = formatClockSec(nextIn);
+            sub.out = formatClockSec(nextOut);
+          }
+          var newCovered = covered(newWindows, nextIn, nextOut);
+          var crossed = eSec > w[2] || oldCovered.length > 1;
+          var overflowed = nextOut > totalSec && totalSec > 0;
+          var spanChanged = oldCovered.length !== newCovered.length
+            || oldCovered.some(function(id, idx){ return id !== newCovered[idx]; });
+          if(overflowed || (crossed && (delta !== 0 || spanChanged))){
+            sub.checked = false;
+            sub.realignHint = overflowed
+              ? "移至片尾后超出总时长（" + formatClockSec(totalSec) + "），合成时会被截断，请重新对齐"
+              : "原字幕跨镜头边界，重排后所覆盖画面已变化，请重新核对时间轴";
+            warnings.push(sub.in + "–" + sub.out + " " + String(sub.text || "").slice(0, 16));
+          } else if(delta){
+            delete sub.realignHint;
+          }
+          break;
+        }
+      }
+    });
+    var indexed = subs.map(function(sub, idx){
+      var sec = sub && typeof sub === "object" ? parseClockSec(sub.in) : 0;
+      return {sub: sub, key: sec == null ? 0 : sec, idx: idx};
+    });
+    indexed.sort(function(a, b){ return a.key !== b.key ? a.key - b.key : a.idx - b.idx; });
+    p.audio.subtitles = indexed.map(function(x){ return x.sub; });
+    return warnings;
+  }
   localActs.moveShot = function(id, dir){
     var p = A.project(), arr = p.shots;
     var i = arr.map(function(s){return s.id;}).indexOf(id);
     var j = i + dir;
     if(i < 0 || j < 0 || j >= arr.length) return;
+    var oldOrder = (p.timeline && Array.isArray(p.timeline.order))
+      ? p.timeline.order.slice() : arr.map(function(s){return s.id;});
     var tmp = arr[i]; arr[i] = arr[j]; arr[j] = tmp;
     p.timeline.order = arr.map(function(s){return s.id;});
+    var warnings = syncSubtitlesForOrder(p, oldOrder, p.timeline.order);
     A.save();
+    return warnings.length ? {realignWarnings: warnings} : undefined;
   };
   localActs.toggleShotLock = function(id){
     var p = A.project(), s = A.shotById(p, id);
@@ -989,8 +1088,11 @@
     if(!sub) throw new Error("字幕不存在");
     var text = String(f.text || "").trim();
     if(!text) throw new Error("字幕文本不能为空");
+    var timeChanged = parseClockSec(sub.in) !== parseClockSec(f.in)
+      || parseClockSec(sub.out) !== parseClockSec(f.out);
     if(text !== sub.text) clearSubtitleAudio(audio,sub);
     if(text !== sub.text || f.in !== sub.in || f.out !== sub.out) sub.checked = false;
+    if(timeChanged) delete sub.realignHint;
     sub.text = text; sub.in = f.in; sub.out = f.out;
     A.save();
   };
@@ -1015,13 +1117,24 @@
                    url:f.url||prev.url||"", uploadId:f.uploadId||prev.uploadId||""};
     A.save();
   };
-  localActs.moveClip = function(shotId, dir){
+  localActs.moveClip = function(shotId, dir, targetIndex){
     var p = A.project(), order = p.timeline.order;
-    var i = order.indexOf(shotId), j = i + dir;
-    if(i < 0 || j < 0 || j >= order.length) return;
-    var tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+    var i = order.indexOf(shotId);
+    if(i < 0) return;
+    var oldOrder = order.slice();
+    if(typeof targetIndex === "number" && Number.isInteger(targetIndex)){
+      if(targetIndex < 0 || targetIndex >= order.length || targetIndex === i) return;
+      var moved = order.splice(i, 1)[0];
+      order.splice(targetIndex, 0, moved);
+    } else {
+      var j = i + dir;
+      if(j < 0 || j >= order.length) return;
+      var tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+    }
     p.shots.sort(function(a,b){ return order.indexOf(a.id) - order.indexOf(b.id); });
+    var warnings = syncSubtitlesForOrder(p, oldOrder, order);
     A.save();
+    return warnings.length ? {realignWarnings: warnings} : undefined;
   };
   localActs.addNote = function(text){
     var p = A.project();

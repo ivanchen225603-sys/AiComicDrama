@@ -3664,6 +3664,119 @@ class DramaService:
             return bool(caps.get(kind))
         return getattr(prov, "name", "") == "mock"
 
+    @staticmethod
+    def _format_clock(seconds: int) -> str:
+        """秒数转为 `MM:SS` / `HH:MM:SS` 时钟字符串，供字幕与配音同步使用。"""
+        sec = max(0, int(seconds))
+        if sec >= 3600:
+            hh, rem = divmod(sec, 3600)
+            mm, ss = divmod(rem, 60)
+            return f"{hh:02d}:{mm:02d}:{ss:02d}"
+        mm, ss = divmod(sec, 60)
+        return f"{mm:02d}:{ss:02d}"
+
+    @classmethod
+    def _sync_subtitles_for_order(
+        cls, proj: dict[str, Any], old_order: list[str], new_order: list[str]
+    ) -> list[str]:
+        """重排镜头或时间线片段后，按镜头原时间窗口迁移随镜头走的对白字幕与逐句配音。
+
+        BGM 等全片轨道保持原时间轴不动；跨镜或移至片尾后超出总时长的字幕会标出重对齐提示。
+        """
+        shots = {str(s["id"]): s for s in proj.get("shots") or [] if isinstance(s, dict)}
+        if not shots:
+            return []
+
+        def normalize(raw: list[str]) -> list[str]:
+            seen: set[str] = set()
+            ordered: list[str] = []
+            for sid in raw:
+                key = str(sid)
+                if key in shots and key not in seen:
+                    seen.add(key)
+                    ordered.append(key)
+            for sid in shots:
+                if sid not in seen:
+                    seen.add(sid)
+                    ordered.append(sid)
+            return ordered
+
+        old_seq = normalize(old_order)
+        new_seq = normalize(new_order)
+        if old_seq == new_seq:
+            return []
+
+        audio = proj.get("audio") or {}
+        subtitles = audio.get("subtitles")
+        if not isinstance(subtitles, list) or not subtitles:
+            return []
+
+        old_windows: list[tuple[str, int, int]] = []
+        cursor = 0
+        for sid in old_seq:
+            dur = max(0, int(shots[sid].get("dur") or 0))
+            old_windows.append((sid, cursor, cursor + dur))
+            cursor += dur
+
+        new_windows: list[tuple[str, int, int]] = []
+        new_starts: dict[str, int] = {}
+        cursor = 0
+        for sid in new_seq:
+            dur = max(0, int(shots[sid].get("dur") or 0))
+            new_starts[sid] = cursor
+            new_windows.append((sid, cursor, cursor + dur))
+            cursor += dur
+        total_sec = cursor
+
+        def covered(windows: list[tuple[str, int, int]], s_sec: int, e_sec: int) -> list[str]:
+            return [sid for sid, ws, we in windows if we > ws and we > s_sec and ws < e_sec]
+
+        warnings: list[str] = []
+        for sub in subtitles:
+            if not isinstance(sub, dict):
+                continue
+            start_sec = parse_clock(sub.get("in")) // 1000
+            end_sec = parse_clock(sub.get("out")) // 1000
+            if end_sec <= start_sec:
+                continue
+            for sid, w_start, w_end in old_windows:
+                if w_start <= start_sec < w_end:
+                    old_covered = covered(old_windows, start_sec, end_sec)
+                    delta = new_starts[sid] - w_start
+                    new_in = max(0, start_sec + delta)
+                    new_out = max(new_in + 1, end_sec + delta)
+                    if delta:
+                        sub["in"] = cls._format_clock(new_in)
+                        sub["out"] = cls._format_clock(new_out)
+                    new_covered = covered(new_windows, new_in, new_out)
+                    crossed = end_sec > w_end or len(old_covered) > 1
+                    overflowed = new_out > total_sec > 0
+                    span_changed = old_covered != new_covered
+                    if overflowed or (crossed and (delta != 0 or span_changed)):
+                        sub["checked"] = False
+                        sub["realignHint"] = (
+                            f"移至片尾后超出总时长（{cls._format_clock(total_sec)}），"
+                            "合成时会被截断，请重新对齐"
+                            if overflowed
+                            else "原字幕跨镜头边界，重排后所覆盖画面已变化，请重新核对时间轴"
+                        )
+                        warnings.append(
+                            f"{sub['in']}–{sub['out']} {str(sub.get('text') or '')[:16]}"
+                        )
+                    elif delta:
+                        sub.pop("realignHint", None)
+                    break
+
+        indexed = list(enumerate(subtitles))
+        indexed.sort(
+            key=lambda pair: (
+                parse_clock(pair[1].get("in")) if isinstance(pair[1], dict) else 0,
+                pair[0],
+            )
+        )
+        subtitles[:] = [pair[1] for pair in indexed]
+        return warnings
+
     @classmethod
     def _kind_label(cls, task: dict[str, Any]) -> str:
         """资金流水 / 任务备注里给用户看的中文名。"""
@@ -4872,8 +4985,13 @@ class DramaService:
             i = ids.index(arg(0)) if arg(0) in ids else -1
             j = i + offset if i >= 0 else -1
             if 0 <= j < len(proj["shots"]):
+                old_order = list(proj["timeline"]["order"])
                 proj["shots"][i], proj["shots"][j] = proj["shots"][j], proj["shots"][i]
                 proj["timeline"]["order"] = [x["id"] for x in proj["shots"]]
+                warnings = self._sync_subtitles_for_order(
+                    proj, old_order, list(proj["timeline"]["order"])
+                )
+                return {"realignWarnings": warnings} if warnings else None
             return None
         if name == "toggleShotLock":
             proj = need_project()
@@ -5843,10 +5961,15 @@ class DramaService:
                 sub = next((x for x in audio["subtitles"] if x["id"] == arg(0)), None)
                 if sub is None:
                     _fail("subtitle_missing", "字幕不存在", 404)
+                time_changed = parse_clock(sub.get("in")) != parse_clock(start) or parse_clock(
+                    sub.get("out")
+                ) != parse_clock(end)
                 if sub["text"] != text:
                     _clear_subtitle_audio(audio, sub)
                 if any(sub.get(k) != v for k, v in data.items()):
                     sub.update(data, checked=False)
+                if time_changed:
+                    sub.pop("realignHint", None)
             else:
                 audio["subtitles"].append({"id": _uid("st"), **data, "checked": False})
             return None
@@ -5913,6 +6036,18 @@ class DramaService:
             proj = need_project()
             order = proj["timeline"]["order"]
             i = order.index(arg(0)) if arg(0) in order else -1
+            target = arg(2)
+            if target is not None:
+                target_idx = _as_int(target, "targetIndex", 0)
+                if i >= 0 and 0 <= target_idx < len(order) and target_idx != i:
+                    old_order = list(order)
+                    moved = order.pop(i)
+                    order.insert(target_idx, moved)
+                    positions = {sid: n for n, sid in enumerate(order)}
+                    proj["shots"].sort(key=lambda x: positions.get(x["id"], 0))
+                    warnings = self._sync_subtitles_for_order(proj, old_order, list(order))
+                    return {"realignWarnings": warnings} if warnings else None
+                return None
             # offset 允许 **-1**：上移就是这个值。之前 `_as_int(..., 0)` 的下限是 0，
             # 于是「↑」永远返回 invalid_field「offset 不能小于 0」——本地先乐观移动、
             # 服务端再拒绝，界面就表现为「提示参数不合法且顺序没变」。
@@ -5921,9 +6056,12 @@ class DramaService:
                 offset = 0
             j = i + offset if i >= 0 else -1
             if 0 <= j < len(order):
+                old_order = list(order)
                 order[i], order[j] = order[j], order[i]
                 positions = {sid: n for n, sid in enumerate(order)}
                 proj["shots"].sort(key=lambda x: positions.get(x["id"], 0))
+                warnings = self._sync_subtitles_for_order(proj, old_order, list(order))
+                return {"realignWarnings": warnings} if warnings else None
             return None
         if name == "addNote":
             proj = need_project()

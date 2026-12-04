@@ -87,18 +87,214 @@
     }); });
     return false;
   };
+  function safeImageUrl(url){
+    return /^\/api\/v1\/drama\/assets\/[0-9a-f]{16}$/.test(url || "")
+      || (/^assets\/[a-zA-Z0-9_./-]+\.(?:webp|png|jpe?g)$/.test(url || "") && !String(url).includes(".."));
+  }
+  function collectGallery(el, currentUrl, currentLabel){
+    var items = [], seen = new Set();
+    function add(url, label){
+      if(!safeImageUrl(url) || seen.has(url)) return;
+      seen.add(url);
+      items.push({url: url, label: label || "参考图"});
+    }
+    if(el && el.closest){
+      var g = el.dataset && el.dataset.gallery;
+      var scope = g
+        ? (el.closest(".bench-media, .reference-library, .asset-grid, .take-compare, .character-compare, #view") || document)
+        : el.closest(".asset-grid, .reference-library, .bench-media, .candidate-grid, .take-compare, .character-compare");
+      if(scope){
+        var sel = g ? '[data-act="zoom-reference"][data-gallery="' + g + '"]' : '[data-act="zoom-reference"]';
+        scope.querySelectorAll(sel).forEach(function(node){
+          add(node.dataset.url, node.dataset.label);
+        });
+      }
+    }
+    add(currentUrl, currentLabel);
+    return items;
+  }
   A.ACTIONS["zoom-reference"] = function(el,d){
-    if(!/^\/api\/v1\/drama\/assets\/[0-9a-f]{16}$/.test(d.url || "")) return false;
+    if(!safeImageUrl(d.url)) return false;
+    var items = collectGallery(el, d.url, d.label || "参考图");
+    var idx = items.findIndex(function(it){ return it.url === d.url; });
+    if(idx < 0) idx = 0;
+    var compareIdx = items.length >= 2 ? (idx === 0 ? 1 : 0) : 0;
+    var mode = (d.compare === "1" && items.length >= 2) ? "split" : "single";
+    var flickerHold = false;
+    var curtainPos = 50;
+
     var viewer = document.createElement("dialog");
     viewer.className = "reference-viewer";
-    viewer.setAttribute("aria-label", d.label || "参考图");
-    viewer.innerHTML = '<div class="row-actions"><button type="button" class="btn sm">关闭</button>'
-      +'<a class="btn sm" href="'+esc(d.url)+'" target="_blank" rel="noopener">查看原图</a></div>'
-      +'<img src="'+esc(d.url)+'" alt="'+esc(d.label || "参考图")+'">';
-    viewer.querySelector("button").addEventListener("click", function(){ viewer.close(); });
-    viewer.addEventListener("keydown", function(event){ if(event.key === "Escape") event.stopPropagation(); });
+    viewer.setAttribute("aria-label", d.label || "灯箱预览");
+    viewer.innerHTML = '<div class="viewer-bar">'
+      + '<div class="viewer-meta"><span class="viewer-counter"></span><b class="viewer-title"></b></div>'
+      + '<div class="row-actions viewer-controls">'
+      + '<button type="button" class="btn sm viewer-prev" aria-label="上一张">‹ 上一张</button>'
+      + '<button type="button" class="btn sm viewer-next" aria-label="下一张">下一张 ›</button>'
+      + '<div class="ops-scope viewer-modes" role="group" aria-label="对比模式">'
+      + '<button type="button" data-mode="single">单图</button>'
+      + '<button type="button" data-mode="split">双图并排</button>'
+      + '<button type="button" data-mode="curtain">卷帘对比</button>'
+      + '<button type="button" data-mode="flicker">闪切对比</button>'
+      + '</div>'
+      + '<select class="viewer-compare-select" aria-label="选择对比图"></select>'
+      + '<a class="btn sm viewer-raw" target="_blank" rel="noopener">查看原图</a>'
+      + '<button type="button" class="btn sm viewer-close">关闭</button>'
+      + '</div></div>'
+      + '<div class="viewer-stage"></div>'
+      + '<div class="viewer-curtain-bar" hidden>'
+      + '<label class="viewer-curtain-label">卷帘位置 <input type="range" class="viewer-curtain-range" min="0" max="100" step="2" value="50" aria-label="卷帘对比位置"></label>'
+      + '<span class="hint viewer-curtain-status"></span>'
+      + '</div>'
+      + '<div class="viewer-flicker-bar" hidden>'
+      + '<button type="button" class="btn sm accent viewer-flicker-btn">按住看对比图（或按住空格键）</button>'
+      + '<span class="hint viewer-flicker-status"></span>'
+      + '</div>';
+
+    var counterEl = viewer.querySelector(".viewer-counter");
+    var titleEl = viewer.querySelector(".viewer-title");
+    var prevBtn = viewer.querySelector(".viewer-prev");
+    var nextBtn = viewer.querySelector(".viewer-next");
+    var modesBox = viewer.querySelector(".viewer-modes");
+    var compareSel = viewer.querySelector(".viewer-compare-select");
+    var rawLink = viewer.querySelector(".viewer-raw");
+    var closeBtn = viewer.querySelector(".viewer-close");
+    var stageEl = viewer.querySelector(".viewer-stage");
+    var curtainBar = viewer.querySelector(".viewer-curtain-bar");
+    var curtainRange = viewer.querySelector(".viewer-curtain-range");
+    var curtainStatus = viewer.querySelector(".viewer-curtain-status");
+    var flickerBar = viewer.querySelector(".viewer-flicker-bar");
+    var flickerBtn = viewer.querySelector(".viewer-flicker-btn");
+    var flickerStatus = viewer.querySelector(".viewer-flicker-status");
+
+    function snapCurtain(pct){
+      var clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+      return Math.round(clamped / 2) * 2;
+    }
+    function updateCurtainPos(nextPos){
+      curtainPos = snapCurtain(nextPos);
+      var curtainEl = stageEl.querySelector(".viewer-curtain");
+      if(curtainEl) curtainEl.setAttribute("data-pos", String(curtainPos));
+      curtainRange.value = String(curtainPos);
+      curtainStatus.textContent = "左 " + curtainPos + "% · 右 " + (100 - curtainPos) + "%";
+    }
+
+    function renderViewer(){
+      var cur = items[idx];
+      var multi = items.length >= 2;
+      if(compareIdx === idx && multi) compareIdx = (idx + 1) % items.length;
+      var cmp = items[compareIdx] || cur;
+      counterEl.textContent = multi ? ((idx + 1) + " / " + items.length) : "1 / 1";
+      titleEl.textContent = cur.label;
+      rawLink.href = cur.url;
+      prevBtn.hidden = !multi;
+      nextBtn.hidden = !multi;
+      modesBox.hidden = !multi;
+      compareSel.hidden = !multi || mode === "single";
+      curtainBar.hidden = !multi || mode !== "curtain";
+      flickerBar.hidden = !multi || mode !== "flicker";
+      if(multi){
+        compareSel.innerHTML = items.map(function(it, i){
+          return '<option value="' + i + '"' + (i === compareIdx ? ' selected' : '') + '>对比：' + esc(it.label) + '</option>';
+        }).join("");
+      }
+      modesBox.querySelectorAll("button").forEach(function(b){
+        b.setAttribute("aria-pressed", String(b.dataset.mode === mode));
+      });
+      stageEl.className = "viewer-stage"
+        + (mode === "split" && multi ? " is-split"
+          : mode === "curtain" && multi ? " is-curtain"
+          : mode === "flicker" && multi ? " is-flicker" : "");
+      if(mode === "split" && multi){
+        stageEl.innerHTML = '<figure class="viewer-figure"><img src="' + esc(cur.url) + '" alt="' + esc(cur.label) + '"><figcaption>' + esc(cur.label) + '</figcaption></figure>'
+          + '<figure class="viewer-figure"><img src="' + esc(cmp.url) + '" alt="' + esc(cmp.label) + '"><figcaption>对比 · ' + esc(cmp.label) + '</figcaption></figure>';
+      } else if(mode === "curtain" && multi){
+        stageEl.innerHTML = '<div class="viewer-curtain" data-pos="' + curtainPos + '">'
+          + '<img class="viewer-curtain-base" src="' + esc(cmp.url) + '" alt="' + esc(cmp.label) + '" draggable="false">'
+          + '<img class="viewer-curtain-top" src="' + esc(cur.url) + '" alt="' + esc(cur.label) + '" draggable="false">'
+          + '<div class="viewer-curtain-handle" aria-hidden="true"><span>↔</span></div>'
+          + '<span class="viewer-curtain-tag left">主图 · ' + esc(cur.label) + '</span>'
+          + '<span class="viewer-curtain-tag right">对比 · ' + esc(cmp.label) + '</span>'
+          + '</div>';
+        curtainRange.value = String(curtainPos);
+        curtainStatus.textContent = "左 " + curtainPos + "% · 右 " + (100 - curtainPos) + "%";
+      } else if(mode === "flicker" && multi){
+        var shown = flickerHold ? cmp : cur;
+        stageEl.innerHTML = '<figure class="viewer-figure"><img src="' + esc(shown.url) + '" alt="' + esc(shown.label) + '"><figcaption>'
+          + esc((flickerHold ? "对比图 · " : "主图 · ") + shown.label) + '</figcaption></figure>';
+        flickerStatus.textContent = "正在显示：" + (flickerHold ? "对比图（" + cmp.label + "）" : "主图（" + cur.label + "）");
+      } else {
+        stageEl.innerHTML = '<figure class="viewer-figure"><img src="' + esc(cur.url) + '" alt="' + esc(cur.label) + '"></figure>';
+      }
+    }
+
+    function step(delta){
+      if(items.length < 2) return;
+      flickerHold = false;
+      idx = (idx + delta + items.length) % items.length;
+      renderViewer();
+    }
+    prevBtn.addEventListener("click", function(){ step(-1); });
+    nextBtn.addEventListener("click", function(){ step(1); });
+    modesBox.addEventListener("click", function(event){
+      var btn = event.target.closest("button[data-mode]");
+      if(!btn) return;
+      mode = btn.dataset.mode;
+      flickerHold = false;
+      renderViewer();
+    });
+    compareSel.addEventListener("change", function(){
+      compareIdx = Number(compareSel.value) || 0;
+      flickerHold = false;
+      renderViewer();
+    });
+    var draggingCurtain = false;
+    function moveCurtainByEvent(event){
+      var curtainEl = stageEl.querySelector(".viewer-curtain");
+      if(!curtainEl) return;
+      var rect = curtainEl.getBoundingClientRect();
+      if(!rect.width) return;
+      updateCurtainPos(((event.clientX - rect.left) / rect.width) * 100);
+    }
+    stageEl.addEventListener("pointerdown", function(event){
+      var curtainEl = event.target.closest(".viewer-curtain");
+      if(!curtainEl) return;
+      draggingCurtain = true;
+      if(curtainEl.setPointerCapture) curtainEl.setPointerCapture(event.pointerId);
+      moveCurtainByEvent(event);
+    });
+    stageEl.addEventListener("pointermove", function(event){
+      if(!draggingCurtain) return;
+      moveCurtainByEvent(event);
+    });
+    stageEl.addEventListener("pointerup", function(){ draggingCurtain = false; });
+    stageEl.addEventListener("pointercancel", function(){ draggingCurtain = false; });
+    curtainRange.addEventListener("input", function(){ updateCurtainPos(Number(curtainRange.value)); });
+    flickerBtn.addEventListener("pointerdown", function(){ flickerHold = true; renderViewer(); });
+    flickerBtn.addEventListener("pointerup", function(){ flickerHold = false; renderViewer(); });
+    flickerBtn.addEventListener("pointerleave", function(){ if(flickerHold){ flickerHold = false; renderViewer(); } });
+    closeBtn.addEventListener("click", function(){ viewer.close(); });
+
+    viewer.addEventListener("keydown", function(event){
+      if(event.key === "Escape"){ event.stopPropagation(); return; }
+      var tag = event.target && event.target.tagName;
+      if(tag === "SELECT" || tag === "INPUT") return;
+      if(event.key === "ArrowLeft"){ event.preventDefault(); step(-1); }
+      else if(event.key === "ArrowRight"){ event.preventDefault(); step(1); }
+      else if(event.key === " " && mode === "flicker" && tag !== "BUTTON"){
+        event.preventDefault();
+        if(!flickerHold){ flickerHold = true; renderViewer(); }
+      }
+    });
+    viewer.addEventListener("keyup", function(event){
+      if(event.key === " " && mode === "flicker" && flickerHold){
+        flickerHold = false;
+        renderViewer();
+      }
+    });
     viewer.addEventListener("close", function(){ viewer.remove(); if(el && el.isConnected) el.focus(); });
     document.body.appendChild(viewer);
+    renderViewer();
     viewer.showModal();
     return false;
   };

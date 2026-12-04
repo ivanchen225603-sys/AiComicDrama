@@ -2094,9 +2094,28 @@ test('通用参考卡区分待审、已采用、缺道具卡，并按剪辑顺�
   assert.match(a.continuityWarnings(p)[0],/台面.*向导左手/);
 });
 
-test('快速预览档位可提交任务，预览候选可查看但不能正式导出', async () => {
+test('分镜墙切换、时间线首帧拖拽、快速预览档位与灯箱双图对比', () => {
   const a = harness(), p = a.project();
-  const s0 = p.shots[0];
+  assert.match(a.pages.storyboard(p), /data-act="storyboard-view" data-view="wall"/);
+  a.ACTIONS['storyboard-view'](null, {view: 'wall'});
+  const wallHtml = a.pages.storyboard(p);
+  assert.match(wallHtml, /class="storyboard-wall /);
+  assert.match(wallHtml, /class="wall-card/);
+  a.ACTIONS['open-shot-monitor'](null, {id: p.shots[1].id});
+  assert.equal(a.DB.ui.storyboardView, 'monitor');
+  assert.equal(a.DB.ui.selectedShot, p.shots[1].id);
+
+  // 时间线首帧缩略图与拖拽目标重排
+  p.shots[0].imageUrl = '/api/v1/drama/assets/0000000000000001';
+  p.shots[1].imageUrl = '/api/v1/drama/assets/0000000000000002';
+  const beforeOrder = p.timeline.order.slice();
+  const tlHtml = a.pages.timeline(p);
+  assert.match(tlHtml, /draggable="true"/);
+  assert.match(tlHtml, /class="clip-thumb"/);
+  a.act.moveClip(beforeOrder[0], 0, 2);
+  assert.deepEqual(Array.from(p.timeline.order.slice(0, 3)), [beforeOrder[1], beforeOrder[2], beforeOrder[0]]);
+
+  // 渲染档位切换（正式渲染 <-> 快速预览）
   a.ACTIONS['set-render-quality'](null, {quality: 'preview'});
   const genHtml = a.pages.generate(p);
   assert.match(genHtml, /data-act="set-render-quality" data-quality="preview" aria-pressed="true"/);
@@ -2106,6 +2125,35 @@ test('快速预览档位可提交任务，预览候选可查看但不能正式�
   assert.match(a.DB.tasks.at(-1).type, /预览/);
   assert.equal(a.DB.tasks.at(-1).videoInput.quality, 'preview');
 
+  // 镜头产物双图对比灯箱入口（无嵌套按钮）
+  p.shots[0].mediaHistory = [
+    {kind: 'image', url: '/api/v1/drama/assets/0000000000000001'},
+    {kind: 'image', url: '/api/v1/drama/assets/0000000000000002'}
+  ];
+  const cmpHtml = a.pages.generate(p);
+  assert.match(cmpHtml, /data-act="zoom-reference" data-gallery="shot-media" data-compare="1"/);
+  assert.doesNotMatch(cmpHtml, /<button[^>]*>(?:(?!<\/button>)[\s\S])*?<button/);
+});
+
+test('重排片段同步字幕时间、预览档不阻断正式批次且单图灯箱支持资产对比与卷帘模式', async () => {
+  const nodes = new Map();
+  const a = harness(nodes), p = a.project();
+  const s0 = p.shots[0], s1 = p.shots[1], s2 = p.shots[2];
+  p.audio.bgm = {name: '雨夜主题', url: '/api/v1/drama/assets/aaaaaaaaaaaaaaaa', voiceLevel: 100, bgmLevel: 25};
+  p.audio.subtitles = [
+    {id: 'sub1', in: '00:00', out: '00:0' + s0.dur, text: '开场旁白', audio_url: '/api/v1/drama/assets/bbbbbbbbbbbbbbbb'},
+    {id: 'sub2', in: '00:0' + s0.dur, out: '00:0' + (s0.dur + s1.dur), text: '第二镜台词'},
+  ];
+  a.act.moveClip(s0.id, 0, 2);
+  assert.equal(p.audio.subtitles[0].text, '第二镜台词');
+  assert.equal(p.audio.subtitles[0].in, '00:00');
+  const expectedStart = s1.dur + s2.dur;
+  assert.equal(p.audio.subtitles[1].text, '开场旁白');
+  assert.equal(p.audio.subtitles[1].in, '00:' + String(expectedStart).padStart(2, '0'));
+  assert.equal(p.audio.subtitles[1].audio_url, '/api/v1/drama/assets/bbbbbbbbbbbbbbbb');
+  assert.equal(p.audio.bgm.name, '雨夜主题');
+
+  // 预览视频不阻断正式批量提交；采用预览版时禁止导出
   s0.imageUrl = '/api/v1/drama/assets/0000000000000001';
   a.act.submitVideoTasks([s0.id], {quality: 'preview'});
   a.DB.tasks.at(-1).state = 'succeeded';
@@ -2133,9 +2181,32 @@ test('快速预览档位可提交任务，预览候选可查看但不能正式�
   assert.match(videoModal.body, /name="quality"/);
   await videoModal.onSubmit({assetId: '', quality: 'preview'});
   assert.equal(called[0][3], 'preview');
+
+  // 资产「查看新图」对比弹窗使用 .take-compare，并收集当前+候选两张图；卷帘模式无行内 style=
+  const actor = p.assets.characters[0];
+  actor.imageUrl = '/api/v1/drama/assets/3333333333333333';
+  const candUrl = '/api/v1/drama/assets/4444444444444444';
+  a.DB.charges = [{
+    id: 'ch-cand', action: 'queueAssetGeneration', projectId: p.id, target: 'asset:' + actor.id,
+    state: 'settled', result: {assetGeneration: {status: 'ready', url: candUrl, assetType: 'characters'}},
+  }];
+  let cmpModal;
+  a.openModal = cfg => { cmpModal = cfg; };
+  a.ACTIONS['compare-asset-image'](null, {id: 'ch-cand'});
+  assert.match(cmpModal.body, /class="take-compare"/);
+  assert.match(cmpModal.body, /4444444444444444/);
+
+  // 检验 references.js 与 styles.css 对 .take-compare、单图隐藏和 CSP 规则
+  const refJs = readFileSync(new URL('../comicdrama/web/js/references.js', import.meta.url), 'utf8');
+  const css = readFileSync(new URL('../comicdrama/web/assets/styles.css', import.meta.url), 'utf8');
+  assert.match(refJs, /\.take-compare/);
+  assert.match(refJs, /data-mode="curtain"/);
+  assert.doesNotMatch(refJs, /\.style\.|style="/);
+  assert.match(css, /\.reference-viewer \[hidden\]\{display:none\}/);
+  assert.match(css, /\.viewer-curtain\[data-pos="50"\]/);
 });
 
-test('预览片下载标记与生成档位按配置生效', () => {
+test('预览成片下载标明 preview、跨镜对白重排标出重对齐提示、不支持预览的通道隐藏档位开关', () => {
   const createdLinks = [];
   const bodyNode = element('body');
   bodyNode.appendChild = node => createdLinks.push(node);
@@ -2159,7 +2230,7 @@ test('预览片下载标记与生成档位按配置生效', () => {
   const p = a.project();
   p.name = '海港来信';
 
-  // 预览成片下载区分「下载预览片」与 `-preview.mp4`；正式成片（previewOnly=false）即使后续镜头切换预览候选仍按正式片名下载
+  // 1) 预览成片下载区分「下载预览片」与 `-preview.mp4`；正式成片（previewOnly=false）即使后续镜头切换预览候选仍按正式片名下载
   p.shots.forEach(s => {
     s.videoUrl = '/api/v1/drama/assets/1111111111111111';
     s.videoTakes = [{url: s.videoUrl, profile: 'mock:preview', quality: 'preview'}];
@@ -2182,7 +2253,29 @@ test('预览片下载标记与生成档位按配置生效', () => {
   a.ACTIONS['download-film']();
   assert.equal(createdLinks.at(-1).download, '海港来信.mp4');
 
-  // LibLib（preview_capabilities=false）隐藏快速预览开关与弹窗档位选项
+  // 2) 跨镜对白交换后续镜头会覆盖不同画面并触发重对齐提示；只改文字保留提示，改时间后清除
+  p.shots = p.shots.slice(0, 3);
+  p.shots.forEach(s => { s.dur = 3; });
+  p.timeline.order = p.shots.map(s => s.id);
+  p.audio.subtitles = [{id: 'cross1', in: '00:02', out: '00:05', text: '跨镜台词', checked: true}];
+  const swapRes = a.act.moveClip(p.shots[1].id, 1);
+  assert.ok(swapRes && swapRes.realignWarnings && swapRes.realignWarnings.length === 1);
+  assert.equal(p.audio.subtitles[0].checked, false);
+  assert.match(p.audio.subtitles[0].realignHint, /画面已变化/);
+  a.act.updateSubtitle('cross1', {in: '00:02', out: '00:05', text: '只改文字'});
+  assert.equal(a.subtitleAlignmentWarnings(p).length, 1);
+
+  const moveRes = a.act.moveClip(p.shots[0].id, 0, 2);
+  assert.ok(moveRes.realignWarnings && moveRes.realignWarnings.length === 1);
+  assert.equal(p.audio.subtitles[0].in, '00:08');
+  assert.equal(p.audio.subtitles[0].out, '00:11');
+  assert.equal(p.audio.subtitles[0].checked, false);
+  assert.match(a.pages.timeline(p), /需要重新对齐/);
+  assert.match(a.pages.audio(p), /需要重新对齐/);
+  a.act.updateSubtitle('cross1', {in: '00:06', out: '00:09', text: '跨镜台词'});
+  assert.equal(a.subtitleAlignmentWarnings(p).length, 0);
+
+  // 3) LibLib（preview_capabilities=false）隐藏快速预览开关与弹窗档位选项
   a.DB.ui.renderQuality = 'preview';
   a.DB.server = {
     config: {

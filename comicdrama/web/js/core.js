@@ -593,6 +593,35 @@ App.effectiveRenderQuality = function(kind){
     && App.DB && App.DB.ui && App.DB.ui.renderQuality === "preview"
     ? "preview" : "final";
 };
+App.subtitleAlignmentWarnings = function(p){
+  var subs = (p && p.audio && p.audio.subtitles) || [];
+  if(!subs.length) return [];
+  var totalSec = ((p && p.shots) || []).reduce(function(sum, s){
+    return sum + Math.max(0, Math.floor(Number(s && s.dur) || 0));
+  }, 0);
+  function toSec(raw){
+    if(App.cueSeconds) return App.cueSeconds(raw);
+    var t = String(raw == null ? "" : raw).trim();
+    if(!/^\d+(?::[0-5]?\d){0,2}$/.test(t)) return null;
+    return t.split(":").reduce(function(acc, part){ return acc * 60 + Number(part); }, 0);
+  }
+  var out = [];
+  subs.forEach(function(sub){
+    if(!sub || typeof sub !== "object") return;
+    var hint = String(sub.realignHint || "").trim();
+    var endSec = toSec(sub.out);
+    var overflows = totalSec > 0 && endSec !== null && endSec > totalSec;
+    if(!hint && !overflows) return;
+    out.push({
+      id: sub.id,
+      in: sub["in"],
+      out: sub.out,
+      text: sub.text || "",
+      reason: hint || ("超出片尾总时长（" + totalSec + "s），合成时会被截断，请重新对齐")
+    });
+  });
+  return out;
+};
 App.filmStale = function(p){
   return !!(p && p.film && p.film.videoUrl && p.film.stale);
 };

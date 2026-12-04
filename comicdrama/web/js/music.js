@@ -61,7 +61,7 @@
       : !configured() ? "音乐服务尚未配置，可上传自己的音乐。"
       : held && held.status === "unknown" ? "请先处理下方待核对的配乐。"
       : held ? "可切换页面，回来后在此试听。" : "按本集剧情和时长生成纯音乐，试听后由你决定是否采用。";
-    return '<button type="button" class="btn primary sm" data-act="queue-music" data-project="' + A.esc(p.id)
+    return '<button type="button" class="btn accent sm" data-act="queue-music" data-project="' + A.esc(p.id)
       + '"' + (disabled ? ' disabled' : '') + '>' + (retry ? "找回上次提交" : "生成配乐") + '</button>'
       + '<span class="hint">' + hint + '</span>';
   }

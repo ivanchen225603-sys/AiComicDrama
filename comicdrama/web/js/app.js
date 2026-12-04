@@ -771,6 +771,17 @@
     return false;
   };
   A.ACTIONS["select-shot"] = function(el,d){ stopBoardPreview(); A.DB.ui.selectedShot = d.id; A.save(); };
+  A.ACTIONS["storyboard-view"] = function(el,d){
+    stopBoardPreview();
+    A.DB.ui.storyboardView = d.view === "wall" ? "wall" : "monitor";
+    A.save();
+  };
+  A.ACTIONS["open-shot-monitor"] = function(el,d){
+    stopBoardPreview();
+    A.DB.ui.selectedShot = d.id;
+    A.DB.ui.storyboardView = "monitor";
+    A.save();
+  };
   A.ACTIONS["production-tab"] = function(el,d){ A.DB.ui.productionTab = d.tab; A.save(); };
   A.ACTIONS["set-render-quality"] = function(el,d){
     A.DB.ui.renderQuality = d.quality === "preview" ? "preview" : "final";
@@ -796,7 +807,11 @@
   };
   A.ACTIONS["edit-shot"] = function(el,d){ modalShot(d.id); return false; };
   A.ACTIONS["delete-shot"] = function(el,d){ A.act.deleteShot(d.id); A.toast("镜头已删除"); };
-  A.ACTIONS["move-shot"] = function(el,d){ A.act.moveShot(d.id, Number(d.dir)); };
+  A.ACTIONS["move-shot"] = function(el,d){
+    A.act.moveShot(d.id, Number(d.dir));
+    var w = A.subtitleAlignmentWarnings(A.project());
+    if(w.length) A.toast("已调整镜头顺序；有 " + w.length + " 条跨镜或超出片尾的对白需要重新对齐");
+  };
   A.ACTIONS["toggle-shot-lock"] = function(el,d){ A.act.toggleShotLock(d.id); };
   A.ACTIONS["resplit-shots"] = function(){ A.act.resplitShots(); A.toast("已按剧本标记需要更新的分镜"); };
   /* 批量关键帧。候选张数取页面上的下拉：id 与 name 两种选择器都试，
@@ -1256,7 +1271,11 @@
       onSubmit:async function(){ await A.removeUpload(d.id); A.toast("已删除上传文件"); }});
     return false;
   };
-  A.ACTIONS["move-clip"] = function(el,d){ A.act.moveClip(d.id, Number(d.dir)); };
+  A.ACTIONS["move-clip"] = function(el,d){
+    A.act.moveClip(d.id, Number(d.dir));
+    var w = A.subtitleAlignmentWarnings(A.project());
+    if(w.length) A.toast("已调整片段顺序；有 " + w.length + " 条跨镜或超出片尾的对白需要重新对齐");
+  };
   A.ACTIONS["add-note"] = function(){
     A.openModal({title:"添加批注",
       body:A.fTextarea("批注内容", "text", "", 3),
@@ -2024,6 +2043,66 @@
       }
     });
     document.addEventListener("submit", function(e){ e.preventDefault(); });
+    var dragClip = null;
+    function clearDragMarkers(){
+      document.querySelectorAll(".editing-tracks .clip").forEach(function(n){
+        n.classList.remove("dragging","drag-over-before","drag-over-after");
+      });
+    }
+    document.addEventListener("dragstart", function(e){
+      var el = e.target && e.target.closest ? e.target.closest('.editing-tracks .clip[draggable="true"]') : null;
+      if(!el) return;
+      dragClip = {id: el.dataset.clipId, index: Number(el.dataset.clipIndex)};
+      el.classList.add("dragging");
+      if(e.dataTransfer){
+        e.dataTransfer.effectAllowed = "move";
+        try { e.dataTransfer.setData("text/plain", dragClip.id || ""); } catch(_){}
+      }
+    });
+    document.addEventListener("dragover", function(e){
+      if(!dragClip) return;
+      var el = e.target && e.target.closest ? e.target.closest('.editing-tracks .clip[draggable="true"]') : null;
+      if(!el) return;
+      e.preventDefault();
+      if(e.dataTransfer) e.dataTransfer.dropEffect = "move";
+      document.querySelectorAll(".editing-tracks .clip").forEach(function(n){
+        if(n !== el) n.classList.remove("drag-over-before","drag-over-after");
+      });
+      var rect = el.getBoundingClientRect();
+      var after = (e.clientX - rect.left) > rect.width / 2;
+      el.classList.toggle("drag-over-before", !after);
+      el.classList.toggle("drag-over-after", after);
+    });
+    document.addEventListener("dragleave", function(e){
+      var el = e.target && e.target.closest ? e.target.closest('.editing-tracks .clip[draggable="true"]') : null;
+      if(el && (!e.relatedTarget || !el.contains(e.relatedTarget))){
+        el.classList.remove("drag-over-before","drag-over-after");
+      }
+    });
+    document.addEventListener("drop", function(e){
+      if(!dragClip) return;
+      var el = e.target && e.target.closest ? e.target.closest('.editing-tracks .clip[draggable="true"]') : null;
+      if(!el){ clearDragMarkers(); dragClip = null; return; }
+      e.preventDefault();
+      var fromIdx = dragClip.index;
+      var overIdx = Number(el.dataset.clipIndex);
+      var rect = el.getBoundingClientRect();
+      var after = (e.clientX - rect.left) > rect.width / 2;
+      var toIdx = overIdx + (after ? 1 : 0);
+      if(fromIdx < toIdx) toIdx -= 1;
+      var id = dragClip.id;
+      clearDragMarkers();
+      dragClip = null;
+      if(id && Number.isInteger(toIdx) && toIdx !== fromIdx){
+        A.act.moveClip(id, 0, toIdx);
+        var alignWarns = A.subtitleAlignmentWarnings(A.project());
+        A.render();
+        A.toast(alignWarns.length
+          ? "已调整片段顺序；有 " + alignWarns.length + " 条跨镜或超出片尾的对白需要重新对齐"
+          : "已调整片段顺序");
+      }
+    });
+    document.addEventListener("dragend", function(){ clearDragMarkers(); dragClip = null; });
     document.addEventListener("keydown", function(e){
       if(e.key === "Escape"){ A.closeModal(); A.closeDrawer(); A.closeNav(); }
       if(e.key !== "Tab" || !e.target.closest("#modal") || e.target.closest("dialog")) return;

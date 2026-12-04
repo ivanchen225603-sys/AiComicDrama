@@ -1136,6 +1136,104 @@ async def test_moving_a_clip_up_and_down_swaps_the_order(client):
     assert project["timeline"]["order"][:2] == [order[0], order[1]]
 
 
+async def test_dragging_a_clip_to_target_index_reorders_timeline_and_shots(client):
+    session, _ = client
+    state = (await session.get(f"{BASE}/state")).json()
+    project = next(x for x in state["projects"] if x["id"] == state["activeProjectId"])
+    order = list(project["timeline"]["order"])
+    assert len(order) >= 3
+
+    moved = await session.post(
+        f"{BASE}/action", json={"type": "moveClip", "args": [order[0], 0, 2]}
+    )
+    assert moved.status_code == 200, moved.text
+    after = (await session.get(f"{BASE}/state")).json()
+    p_after = next(x for x in after["projects"] if x["id"] == after["activeProjectId"])
+    assert p_after["timeline"]["order"][:3] == [order[1], order[2], order[0]]
+    assert [s["id"] for s in p_after["shots"][:3]] == [order[1], order[2], order[0]]
+
+    # Also test submitting preview quality tasks via HTTP action.
+    for shot in p_after["shots"]:
+        await session.post(f"{BASE}/action", json={"type": "toggleShotLock", "args": [shot["id"]]})
+    sub = await session.post(
+        f"{BASE}/action", json={"type": "submitTasks", "args": [[order[0]], 1, "preview"]}
+    )
+    assert sub.status_code == 200, sub.text
+    tasks = (await session.get(f"{BASE}/state")).json()["tasks"]
+    assert any(
+        "预览" in t["type"] and (t.get("videoInput") or {}).get("quality") == "preview"
+        for t in tasks
+    )
+
+
+async def test_reorder_syncs_subtitles_and_tts_while_bgm_unchanged(client):
+    session, _ = client
+    state = (await session.get(f"{BASE}/state")).json()
+    project = next(x for x in state["projects"] if x["id"] == state["activeProjectId"])
+    for old_sub in list(project["audio"]["subtitles"]):
+        await session.post(
+            f"{BASE}/action", json={"type": "deleteSubtitle", "args": [old_sub["id"]]}
+        )
+    shots = list(project["shots"])
+    assert len(shots) >= 4
+    d0 = int(shots[0]["dur"])
+    d1 = int(shots[1]["dur"])
+    d2 = int(shots[2]["dur"])
+
+    await session.post(
+        f"{BASE}/action",
+        json={"type": "saveBgm", "args": [{"name": "全片配乐", "voiceLevel": 90, "bgmLevel": 30}]},
+    )
+    await session.post(
+        f"{BASE}/action",
+        json={
+            "type": "addSubtitle",
+            "args": [
+                {
+                    "in": "00:00",
+                    "out": f"00:{min(59, max(1, d0)):02d}",
+                    "text": "第一镜开场旁白",
+                }
+            ],
+        },
+    )
+    await session.post(
+        f"{BASE}/action",
+        json={
+            "type": "addSubtitle",
+            "args": [
+                {
+                    "in": f"00:{min(59, d0):02d}",
+                    "out": f"00:{min(59, d0 + max(1, d1)):02d}",
+                    "text": "第二镜对白",
+                }
+            ],
+        },
+    )
+    # 拖动第 1 镜到第 4 位（index 3）
+    moved = await session.post(
+        f"{BASE}/action", json={"type": "moveClip", "args": [shots[0]["id"], 0, 3]}
+    )
+    assert moved.status_code == 200, moved.text
+    after = (await session.get(f"{BASE}/state")).json()
+    p_after = next(x for x in after["projects"] if x["id"] == after["activeProjectId"])
+    assert p_after["timeline"]["order"][:4] == [
+        shots[1]["id"],
+        shots[2]["id"],
+        shots[3]["id"],
+        shots[0]["id"],
+    ]
+    subs = {x["text"]: x for x in p_after["audio"]["subtitles"]}
+    expected_start = d1 + d2 + int(shots[3]["dur"])
+    assert subs["第二镜对白"]["in"] == "00:00"
+    assert subs["第一镜开场旁白"]["in"] == f"{expected_start // 60:02d}:{expected_start % 60:02d}"
+    assert [x["text"] for x in p_after["audio"]["subtitles"]] == [
+        "第二镜对白",
+        "第一镜开场旁白",
+    ]
+    assert p_after["audio"]["bgm"]["name"] == "全片配乐"
+
+
 @pytest.mark.needs_ffmpeg
 async def test_preview_video_stays_candidate_and_allows_formal_batch(client):
     session, _ = client
@@ -1221,3 +1319,89 @@ async def test_preview_video_stays_candidate_and_allows_formal_batch(client):
     exp = await session.post(f"{BASE}/action", json={"type": "exportFilm", "args": []})
     assert exp.status_code == 409
     assert exp.json()["error"] == "film_preview_only"
+
+
+async def test_cross_shot_or_overflowing_subtitle_flags_realign_hint(client):
+    session, _ = client
+    state = (await session.get(f"{BASE}/state")).json()
+    project = next(x for x in state["projects"] if x["id"] == state["activeProjectId"])
+    shots = list(project["shots"])
+    for extra in shots[3:]:
+        await session.post(f"{BASE}/action", json={"type": "deleteShot", "args": [extra["id"]]})
+    for old_sub in list(project["audio"]["subtitles"]):
+        await session.post(
+            f"{BASE}/action", json={"type": "deleteSubtitle", "args": [old_sub["id"]]}
+        )
+    # 设定 3 个镜头各 3 秒（总计 9 秒），构造跨第一/二镜的 00:02–00:05 对白
+    for s in shots[:3]:
+        await session.post(
+            f"{BASE}/action", json={"type": "updateShot", "args": [s["id"], {"dur": 3}]}
+        )
+    await session.post(
+        f"{BASE}/action",
+        json={"type": "addSubtitle", "args": [{"in": "00:02", "out": "00:05", "text": "跨镜台词"}]},
+    )
+    sub_id = (await session.get(f"{BASE}/state")).json()["projects"][0]["audio"]["subtitles"][0][
+        "id"
+    ]
+    await session.post(f"{BASE}/action", json={"type": "toggleSubtitle", "args": [sub_id]})
+
+    # 交换第二与第三镜：首镜位置未变，但 00:02–00:05 覆盖的后半段画面已换镜，应标出重对齐提示
+    swapped = await session.post(
+        f"{BASE}/action", json={"type": "moveClip", "args": [shots[1]["id"], 1]}
+    )
+    assert swapped.status_code == 200, swapped.text
+    assert swapped.json()["result"]["realignWarnings"]
+    after_swap = (await session.get(f"{BASE}/state")).json()
+    p_swap = next(x for x in after_swap["projects"] if x["id"] == after_swap["activeProjectId"])
+    sub_swap = next(x for x in p_swap["audio"]["subtitles"] if x["id"] == sub_id)
+    assert sub_swap["in"] == "00:02" and sub_swap["out"] == "00:05"
+    assert sub_swap["checked"] is False
+    assert "画面已变化" in sub_swap["realignHint"]
+
+    # 仅改字幕文字、起止时间未变时，必须保留 realignHint
+    text_only = await session.post(
+        f"{BASE}/action",
+        json={
+            "type": "updateSubtitle",
+            "args": [sub_id, {"in": "00:02", "out": "00:05", "text": "只改文案"}],
+        },
+    )
+    assert text_only.status_code == 200, text_only.text
+    after_text = (await session.get(f"{BASE}/state")).json()
+    p_text = next(x for x in after_text["projects"] if x["id"] == after_text["activeProjectId"])
+    sub_text = next(x for x in p_text["audio"]["subtitles"] if x["id"] == sub_id)
+    assert sub_text["text"] == "只改文案"
+    assert "realignHint" in sub_text
+
+    # 将首镜拖到第 3 位，触发超出总时长提示；再修改时间后清除
+    moved = await session.post(
+        f"{BASE}/action", json={"type": "moveClip", "args": [shots[0]["id"], 0, 2]}
+    )
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["result"]["realignWarnings"]
+
+    after = (await session.get(f"{BASE}/state")).json()
+    p_after = next(x for x in after["projects"] if x["id"] == after["activeProjectId"])
+    sub = next(x for x in p_after["audio"]["subtitles"] if x["id"] == sub_id)
+    assert sub["in"] == "00:08" and sub["out"] == "00:11"
+    assert sub["checked"] is False
+    assert "超出总时长" in sub["realignHint"]
+
+    # 用户手动重新对齐后，重对齐提示应清除
+    upd = await session.post(
+        f"{BASE}/action",
+        json={
+            "type": "updateSubtitle",
+            "args": [sub["id"], {"in": "00:06", "out": "00:09", "text": "跨镜台词"}],
+        },
+    )
+    assert upd.status_code == 200, upd.text
+    cleaned = (await session.get(f"{BASE}/state")).json()
+    p_clean = next(x for x in cleaned["projects"] if x["id"] == cleaned["activeProjectId"])
+    sub_clean = next(x for x in p_clean["audio"]["subtitles"] if x["id"] == sub_id)
+    assert "realignHint" not in sub_clean
+
+    # /config 暴露 preview_capabilities
+    cfg = (await session.get(f"{BASE}/config")).json()
+    assert cfg["preview_capabilities"] == {"keyframe": True, "image-to-video": True}
