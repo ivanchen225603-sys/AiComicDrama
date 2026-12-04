@@ -37,6 +37,16 @@ class HybridDramaProvider:
         base["voice"] = "tts" if self.tts is not None else "builtin"
         return base
 
+    @property
+    def preview_capabilities(self) -> dict[str, bool]:
+        caps = getattr(self.media, "preview_capabilities", None)
+        if isinstance(caps, dict):
+            return {
+                "keyframe": bool(caps.get("keyframe")),
+                "image-to-video": bool(caps.get("image-to-video")),
+            }
+        return {"keyframe": False, "image-to-video": False}
+
     def _text(self) -> Any:
         return self.text if self.text is not None else self.fallback
 

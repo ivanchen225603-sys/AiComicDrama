@@ -2093,3 +2093,125 @@ test('通用参考卡区分待审、已采用、缺道具卡，并按剪辑顺�
   end.propBeats[0].location="向导左手";
   assert.match(a.continuityWarnings(p)[0],/台面.*向导左手/);
 });
+
+test('快速预览档位可提交任务，预览候选可查看但不能正式导出', async () => {
+  const a = harness(), p = a.project();
+  const s0 = p.shots[0];
+  a.ACTIONS['set-render-quality'](null, {quality: 'preview'});
+  const genHtml = a.pages.generate(p);
+  assert.match(genHtml, /data-act="set-render-quality" data-quality="preview" aria-pressed="true"/);
+  assert.match(genHtml, /快速预览（低步数）/);
+  p.shots.forEach(s => { s.state = 'locked'; });
+  a.act.submitTasks([p.shots[0].id], 1, 'preview');
+  assert.match(a.DB.tasks.at(-1).type, /预览/);
+  assert.equal(a.DB.tasks.at(-1).videoInput.quality, 'preview');
+
+  s0.imageUrl = '/api/v1/drama/assets/0000000000000001';
+  a.act.submitVideoTasks([s0.id], {quality: 'preview'});
+  a.DB.tasks.at(-1).state = 'succeeded';
+  const formalBatch = a.act.submitVideoTasks([s0.id], {quality: 'final'});
+  assert.equal(formalBatch.queued, 1);
+
+  p.shots.forEach(s => {
+    s.videoUrl = '/api/v1/drama/assets/1111111111111111';
+    s.videoTakes = [{url: s.videoUrl, profile: 'mock:preview', quality: 'preview'}];
+  });
+  p.film = {videoUrl: '/api/v1/drama/assets/2222222222222222', stale: false};
+  p.qa = [true, true, true, true];
+  assert.equal(a.shotsWithPreviewVideo(p), p.shots.length);
+  const qaHtml = a.pages.qa(p);
+  assert.match(qaHtml, /快速预览视频/);
+  assert.match(qaHtml, /data-act="export-film" disabled/);
+
+  // 模拟模式单镜视频弹窗含档位选择并透传 quality
+  let videoModal;
+  a.openModal = cfg => { videoModal = cfg; };
+  a.remoteMode = () => false;
+  const called = [];
+  a.act['image-to-video'] = async (...args) => { called.push(args); return {video_url: null}; };
+  a.ACTIONS['image-to-video'](null, {id: s0.id});
+  assert.match(videoModal.body, /name="quality"/);
+  await videoModal.onSubmit({assetId: '', quality: 'preview'});
+  assert.equal(called[0][3], 'preview');
+});
+
+test('预览片下载标记与生成档位按配置生效', () => {
+  const createdLinks = [];
+  const bodyNode = element('body');
+  bodyNode.appendChild = node => createdLinks.push(node);
+  const a = harness(new Map(), {
+    document: {
+      getElementById: () => element(),
+      querySelector: () => element(),
+      querySelectorAll: () => [],
+      addEventListener() {},
+      createElement: tag => {
+        const el = element(tag);
+        el.click = () => {};
+        el.remove = () => {};
+        return el;
+      },
+      body: bodyNode,
+      activeElement: null,
+      documentElement: element('html'),
+    },
+  });
+  const p = a.project();
+  p.name = '海港来信';
+
+  // 预览成片下载区分「下载预览片」与 `-preview.mp4`；正式成片（previewOnly=false）即使后续镜头切换预览候选仍按正式片名下载
+  p.shots.forEach(s => {
+    s.videoUrl = '/api/v1/drama/assets/1111111111111111';
+    s.videoTakes = [{url: s.videoUrl, profile: 'mock:preview', quality: 'preview'}];
+  });
+  p.film = {videoUrl: '/api/v1/drama/assets/2222222222222222', stale: false, previewOnly: true};
+  assert.match(a.pages.timeline(p), /下载预览片/);
+  a.ACTIONS['download-film']();
+  assert.equal(createdLinks.at(-1).download, '海港来信-preview.mp4');
+
+  p.film = {videoUrl: '/api/v1/drama/assets/2222222222222222', stale: true, previewOnly: false};
+  assert.equal(a.filmUsesPreview(p), false);
+  assert.match(a.pages.timeline(p), />.*下载<\/button>/);
+  assert.doesNotMatch(a.pages.timeline(p), /下载预览片/);
+  a.ACTIONS['download-film']();
+  assert.equal(createdLinks.at(-1).download, '海港来信.mp4');
+
+  // 旧成片缺少档位字段，当前分镜采用预览候选也不改变已有文件的命名。
+  delete p.film.previewOnly;
+  assert.doesNotMatch(a.pages.timeline(p), /下载预览片/);
+  a.ACTIONS['download-film']();
+  assert.equal(createdLinks.at(-1).download, '海港来信.mp4');
+
+  // LibLib（preview_capabilities=false）隐藏快速预览开关与弹窗档位选项
+  a.DB.ui.renderQuality = 'preview';
+  a.DB.server = {
+    config: {
+      offline: false,
+      channels: {keyframe: 'workflow', 'image-to-video': 'workflow'},
+      preview_capabilities: {keyframe: false, 'image-to-video': false},
+    },
+  };
+  assert.equal(a.supportsPreviewQuality('image-to-video'), false);
+  a.DB.ui.productionTab = 'video';
+  const libGenHtml = a.pages.generate(p);
+  assert.doesNotMatch(libGenHtml, /set-render-quality/);
+  assert.doesNotMatch(libGenHtml, /快速预览（低步数）/);
+
+  let modal;
+  a.openModal = cfg => { modal = cfg; };
+  a.remoteMode = () => false;
+  a.ACTIONS['image-to-video'](null, {id: p.shots[0].id});
+  assert.doesNotMatch(modal.body, /name="quality"/);
+
+  a.remoteMode = () => true;
+  p.shots[0].imageUrl = '/api/v1/drama/assets/0000000000000001';
+  a.openTakeRequest(p.shots[0]);
+  assert.doesNotMatch(modal.body, /name="quality"/);
+
+  // 自定义图生图关闭关键帧预览，独立的视频预览能力仍可用。
+  a.DB.server.config.preview_capabilities['image-to-video'] = true;
+  a.DB.ui.productionTab = 'image';
+  assert.doesNotMatch(a.pages.generate(p), /set-render-quality/);
+  a.DB.ui.productionTab = 'video';
+  assert.match(a.pages.generate(p), /set-render-quality/);
+});

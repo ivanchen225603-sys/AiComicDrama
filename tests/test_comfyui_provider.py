@@ -14,9 +14,11 @@ from websockets.sync.server import serve
 from comicdrama.app import _build_service
 from comicdrama.config import Settings
 from comicdrama.errors import AppError
+from comicdrama.media_store import DramaMediaStore
 from comicdrama.providers import comfyui
 from comicdrama.providers.comfy_progress import PromptProgress, progress_socket
 from comicdrama.providers.comfyui import ComfyUIProvider
+from comicdrama.providers.remote import RemoteDramaConfig
 from comicdrama.sample_media import sample_image_bytes
 from scripts import smoke_comfyui_sample
 
@@ -755,3 +757,145 @@ async def test_candidate_reconnect_uses_original_prompt_and_reserve(
         assert len([p for p in calls if p.startswith("/view?")]) == 1
     finally:
         reopened.store.close()
+
+
+def test_preview_quality_scales_only_bundled_workflows(tmp_path, monkeypatch):
+    default_cfg = Settings(_env_file=None, data_dir=tmp_path)
+    store = DramaMediaStore(tmp_path / "media")
+    posted: list[tuple[str, dict]] = []
+
+    def fake_render(profile: str, mode: str, quality: str, workflows: dict[str, str] | None = None):
+        provider = ComfyUIProvider(
+            RemoteDramaConfig(
+                llm_base_url="",
+                llm_model="",
+                require_llm=False,
+                require_liblib_media=False,
+                media_timeout=10,
+                poll_seconds=0.01,
+            ),
+            store,
+            "http://127.0.0.1:9",
+            video_profile=profile,
+            workflows=workflows,
+        )
+        monkeypatch.setattr(provider, "_upload", lambda data: "uploaded.png")
+
+        def fake_prompt(request, timeout):
+            posted.append((f"{profile}:{mode}:{quality}", request["prompt"]))
+            return f"job-{len(posted)}"
+
+        monkeypatch.setattr(provider, "_submit_prompt", fake_prompt)
+        monkeypatch.setattr(
+            provider,
+            "_collect_job",
+            lambda job_id, output_node, m, owner, tracker=None: {
+                "asset_id": "0" * 16,
+                "url": "/api/v1/drama/assets/" + "0" * 16,
+                "execution_seconds": 1.2,
+            },
+        )
+        req = {
+            "prompt": "咖啡厅窗边特写",
+            "dur": 4,
+            "seed": 123,
+            "quality": quality,
+            "project_settings": {"ratio": "9:16 竖屏", "res": "1080 × 1920 / 24fps"},
+        }
+        return provider._render(
+            mode, req, "local", None if mode == "t2i" else sample_image_bytes("frame"), stage=mode
+        )
+
+    assert default_cfg is not None
+    t2i_final = fake_render("wan22_5b", "t2i", "final")
+    t2i_prev = fake_render("wan22_5b", "t2i", "preview")
+    assert t2i_final["quality"] == "final" and t2i_prev["quality"] == "preview"
+    assert posted[0][1]["7"]["inputs"]["steps"] == 4
+    assert posted[1][1]["7"]["inputs"]["steps"] == 2
+    assert posted[1][1]["6"]["inputs"]["width"] < posted[0][1]["6"]["inputs"]["width"]
+
+    i2v_5b_final = fake_render("wan22_5b", "i2v", "final")
+    i2v_5b_prev = fake_render("wan22_5b", "i2v", "preview")
+    assert i2v_5b_final["video_profile"] == "wan22_5b"
+    assert i2v_5b_prev["video_profile"] == "wan22_5b:preview"
+    assert posted[2][1]["9"]["inputs"]["steps"] == 28
+    assert posted[3][1]["9"]["inputs"]["steps"] < 28
+    assert posted[3][1]["5"]["inputs"]["width"] < posted[2][1]["5"]["inputs"]["width"]
+
+    i2v_14b_prev = fake_render("wan22_14b_fp8", "i2v", "preview")
+    assert i2v_14b_prev["video_profile"] == "wan22_14b_fp8:preview"
+    g14 = posted[4][1]
+    assert g14["9"]["inputs"]["steps"] == 16 and g14["16"]["inputs"]["steps"] == 16
+    assert g14["9"]["inputs"]["end_at_step"] == g14["16"]["inputs"]["start_at_step"]
+    assert g14["16"]["inputs"]["end_at_step"] == 16
+
+    custom_i2i = tmp_path / "custom-i2i.json"
+    custom_i2i.write_bytes((comfyui.WORKFLOWS / "i2i.json").read_bytes())
+    workflows = {"i2i": str(custom_i2i)}
+    assert fake_render("wan22_5b", "i2i", "final", workflows)["quality"] == "final"
+    assert fake_render("wan22_5b", "i2i", "preview", workflows)["quality"] == "final"
+    assert posted[-1][1] == posted[-2][1]
+
+
+@pytest.mark.parametrize("media_kind", ["liblib", "custom_i2i"])
+async def test_preview_capabilities_restricted_to_supported_providers(tmp_path, media_kind):
+    from comicdrama.providers.hybrid import HybridDramaProvider
+    from comicdrama.providers.mock import MockDramaProvider
+    from comicdrama.providers.remote import RemoteDramaProvider
+    from comicdrama.service import DramaService
+
+    rcfg = RemoteDramaConfig(
+        llm_base_url="",
+        llm_model="",
+        require_llm=False,
+        require_liblib_media=False,
+    )
+    assert MockDramaProvider().preview_capabilities == {"keyframe": True, "image-to-video": True}
+    custom_wf = tmp_path / "custom.json"
+    custom_wf.write_text("{}", encoding="utf-8")
+    bundled = ComfyUIProvider(rcfg, DramaMediaStore(tmp_path / "m"), "http://127.0.0.1:8188")
+    custom = ComfyUIProvider(
+        rcfg,
+        DramaMediaStore(tmp_path / "m2"),
+        "http://127.0.0.1:8188",
+        workflows={"i2v": str(custom_wf)},
+    )
+    custom_i2i = ComfyUIProvider(
+        rcfg,
+        DramaMediaStore(tmp_path / "custom-i2i"),
+        "http://127.0.0.1:8188",
+        workflows={"i2i": str(custom_wf)},
+    )
+    assert bundled.preview_capabilities == {"keyframe": True, "image-to-video": True}
+    assert custom.preview_capabilities == {"keyframe": True, "image-to-video": False}
+    assert custom_i2i.preview_capabilities == {"keyframe": False, "image-to-video": True}
+
+    remote = RemoteDramaProvider(
+        rcfg,
+        DramaMediaStore(tmp_path / "r"),
+    )
+    assert remote.preview_capabilities == {"keyframe": False, "image-to-video": False}
+    media = remote if media_kind == "liblib" else custom_i2i
+    hybrid = HybridDramaProvider(media, MockDramaProvider())
+
+    # LibLib / 自定义流程提交 preview 档位时，后端收口回正式渲染且 /config 如实下发 preview_capabilities
+    service = DramaService(tmp_path / "db.sqlite", provider=hybrid, autopump=False)
+    await service.start()
+    try:
+        cfg = await service.config("local")
+        assert cfg["preview_capabilities"] == {
+            "keyframe": False,
+            "image-to-video": media_kind == "custom_i2i",
+        }
+        state = await service.state("local")
+        pid = state["activeProjectId"]
+        proj = next(p for p in state["projects"] if p["id"] == pid)
+        sid = proj["shots"][0]["id"]
+        if proj["shots"][0]["state"] != "locked":
+            await service.action("local", "toggleShotLock", [sid], pid)
+        await service.action("local", "submitTasks", [[sid], 1, "preview"], pid)
+        task = (await service.state("local"))["tasks"][-1]
+        assert "预览" not in task["type"]
+        assert (task.get("videoInput") or {}).get("quality") != "preview"
+    finally:
+        await service.close()

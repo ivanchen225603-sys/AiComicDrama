@@ -1134,3 +1134,90 @@ async def test_moving_a_clip_up_and_down_swaps_the_order(client):
     back = (await session.get(f"{BASE}/state")).json()
     project = next(x for x in back["projects"] if x["id"] == back["activeProjectId"])
     assert project["timeline"]["order"][:2] == [order[0], order[1]]
+
+
+@pytest.mark.needs_ffmpeg
+async def test_preview_video_stays_candidate_and_allows_formal_batch(client):
+    session, _ = client
+    state = (await session.get(f"{BASE}/state")).json()
+    project = next(x for x in state["projects"] if x["id"] == state["activeProjectId"])
+    shots = list(project["shots"])
+    sid = shots[0]["id"]
+    for extra in shots[1:]:
+        await session.post(f"{BASE}/action", json={"type": "deleteShot", "args": [extra["id"]]})
+    if shots[0]["state"] != "locked":
+        await session.post(f"{BASE}/action", json={"type": "toggleShotLock", "args": [sid]})
+
+    await session.post(f"{BASE}/action", json={"type": "submitTasks", "args": [[sid], 1, "final"]})
+    for _ in range(8):
+        await session.post(f"{BASE}/action", json={"type": "tick", "args": []})
+        cur = (await session.get(f"{BASE}/state")).json()
+        p_cur = next(x for x in cur["projects"] if x["id"] == cur["activeProjectId"])
+        if p_cur["shots"][0].get("imageUrl"):
+            break
+    assert p_cur["shots"][0].get("imageUrl")
+
+    # 快速预览成功后只进候选，不自动占用正式 videoUrl，也不触发自动合成
+    prev = await session.post(
+        f"{BASE}/action",
+        json={"type": "submitVideoTasks", "args": [[sid], {"quality": "preview"}]},
+    )
+    assert prev.status_code == 200, prev.text
+    assert prev.json()["result"]["queued"] == 1
+    for _ in range(8):
+        await session.post(f"{BASE}/action", json={"type": "tick", "args": []})
+        cur = (await session.get(f"{BASE}/state")).json()
+        p_cur = next(x for x in cur["projects"] if x["id"] == cur["activeProjectId"])
+        target_shot = p_cur["shots"][0]
+        if target_shot.get("videoTakes"):
+            break
+    assert target_shot.get("videoUrl", "") == ""
+    assert any(":preview" in str(t.get("profile") or "") for t in target_shot["videoTakes"])
+    assert not (p_cur.get("film") or {}).get("videoUrl")
+
+    # 切换正式渲染后批量提交同一镜头，不应被 preview 任务挡成 busy
+    batch = await session.post(
+        f"{BASE}/action", json={"type": "submitVideoTasks", "args": [[sid], {"quality": "final"}]}
+    )
+    assert batch.status_code == 200, batch.text
+    assert batch.json()["result"]["queued"] == 1
+    for _ in range(8):
+        await session.post(f"{BASE}/action", json={"type": "tick", "args": []})
+        cur = (await session.get(f"{BASE}/state")).json()
+        p_cur = next(x for x in cur["projects"] if x["id"] == cur["activeProjectId"])
+        target_shot = p_cur["shots"][0]
+        if target_shot.get("videoUrl"):
+            break
+    assert target_shot.get("videoUrl")
+
+    # 手动采用预览版并合成后，导出必须被 film_preview_only 拒绝
+    preview_take = next(
+        t for t in target_shot["videoTakes"] if ":preview" in str(t.get("profile") or "")
+    )
+    adopt = await session.post(
+        f"{BASE}/action",
+        json={
+            "type": "decideVideoTake",
+            "args": [
+                sid,
+                {
+                    "action": "adopt",
+                    "url": preview_take["url"],
+                    "current": target_shot["videoUrl"],
+                    "acknowledgeFrame": target_shot.get("imageUrl") or "",
+                    "reason": "验证预览不可导出",
+                },
+            ],
+        },
+    )
+    assert adopt.status_code == 200, adopt.text
+    for idx in range(4):
+        await session.post(f"{BASE}/action", json={"type": "toggleQA", "args": [idx]})
+    comp = await session.post(f"{BASE}/action", json={"type": "preview-film", "args": []})
+    assert comp.status_code == 200, comp.text
+    after_comp = (await session.get(f"{BASE}/state")).json()
+    p_comp = next(x for x in after_comp["projects"] if x["id"] == after_comp["activeProjectId"])
+    assert p_comp["film"]["previewOnly"] is True
+    exp = await session.post(f"{BASE}/action", json={"type": "exportFilm", "args": []})
+    assert exp.status_code == 409
+    assert exp.json()["error"] == "film_preview_only"

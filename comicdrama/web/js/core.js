@@ -564,6 +564,35 @@ App.pendingChargesAll = function(){
 App.shotsWithoutVideo = function(p){
   return ((p && p.shots) || []).filter(function(s){ return !s.videoUrl; }).length;
 };
+App.shotUsesPreviewVideo = function(shot){
+  var url = shot && shot.videoUrl;
+  if(!url) return false;
+  var take = (shot.videoTakes || []).find(function(t){ return t && t.url === url; });
+  if(!take) return false;
+  return take.quality === "preview" || String(take.profile || "").toLowerCase().endsWith(":preview");
+};
+App.shotsWithPreviewVideo = function(p){
+  return ((p && p.shots) || []).filter(function(s){ return App.shotUsesPreviewVideo(s); }).length;
+};
+App.filmUsesPreview = function(p){
+  // 预览标记随合成文件保存。旧成片缺少此字段时按普通成片处理。
+  return !!(p && p.film && p.film.previewOnly === true);
+};
+App.supportsPreviewQuality = function(kind){
+  var cfg = (App.DB && App.DB.server && App.DB.server.config) || null;
+  if(!cfg) return true;
+  if(cfg.preview_capabilities && typeof cfg.preview_capabilities === "object"){
+    return !!cfg.preview_capabilities[kind];
+  }
+  var ch = (cfg.channels || {})[kind];
+  if(ch) return ch === "comfyui" || ch === "mock";
+  return cfg.offline !== false;
+};
+App.effectiveRenderQuality = function(kind){
+  return App.supportsPreviewQuality(kind)
+    && App.DB && App.DB.ui && App.DB.ui.renderQuality === "preview"
+    ? "preview" : "final";
+};
 App.filmStale = function(p){
   return !!(p && p.film && p.film.videoUrl && p.film.stale);
 };

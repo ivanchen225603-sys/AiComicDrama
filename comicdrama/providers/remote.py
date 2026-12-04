@@ -541,6 +541,11 @@ class RemoteDramaProvider:
         """当前真正在用的通道，供 `/config` 如实下发（mock 没有这个属性）。"""
         return {"image-to-video": self.cfg.i2v_channel, "keyframe": self.cfg.t2i_channel}
 
+    @property
+    def preview_capabilities(self) -> dict[str, bool]:
+        """LibLib 通道未实现快速预览降步数/降分辨率档位。"""
+        return {"keyframe": False, "image-to-video": False}
+
     def _seedream_size(self, settings: dict[str, Any]) -> tuple[int, int, bool]:
         """项目设定 -> seedreamV4 接受的 (宽, 高, 是否被调整)。
 

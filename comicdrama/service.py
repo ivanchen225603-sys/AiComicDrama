@@ -94,7 +94,13 @@ from .shot_review import (
     video_review_ready,
 )
 from .store import ASSET_GENERATION_ACTION, DEFAULT_SETTINGS, MEDIA_HISTORY_MAX, DramaStore
-from .video_takes import add_take, decide_take, input_record
+from .video_takes import (
+    add_take,
+    decide_take,
+    input_record,
+    is_preview_take,
+    shot_uses_preview_video,
+)
 from .wallet import SEED_POINTS
 
 logger = logging.getLogger(__name__)
@@ -1371,6 +1377,10 @@ class DramaService:
             # 真实模式下如实下发「现在用的是哪条通道」，供管理页显示；mock 没有
             # channels 属性，用 getattr 兜成空 dict，不因为 mock 而报错。
             "channels": getattr(provider, "channels", {}) or {},
+            "preview_capabilities": dict(
+                getattr(provider, "preview_capabilities", None)
+                or {"keyframe": False, "image-to-video": False}
+            ),
             "comfyui_video_timeout_seconds": getattr(
                 getattr(provider, "media", provider), "video_timeout", None
             ),
@@ -3639,6 +3649,21 @@ class DramaService:
         """
         return "video" if str(task.get("kind") or "") == "video" else "keyframe"
 
+    @staticmethod
+    def _render_quality(raw: Any) -> str:
+        """渲染档位：仅显式指定 `preview` 时走快速预览，其余统一正式渲染。"""
+        if isinstance(raw, dict):
+            raw = raw.get("quality")
+        return "preview" if str(raw or "").strip().lower() == "preview" else "final"
+
+    @staticmethod
+    def _preview_supported(prov: Any, kind: str) -> bool:
+        """仅当当前 Provider/工作流真正支持快速预览时才启用预览档位。"""
+        caps = getattr(prov, "preview_capabilities", None)
+        if isinstance(caps, dict):
+            return bool(caps.get(kind))
+        return getattr(prov, "name", "") == "mock"
+
     @classmethod
     def _kind_label(cls, task: dict[str, Any]) -> str:
         """资金流水 / 任务备注里给用户看的中文名。"""
@@ -3789,6 +3814,9 @@ class DramaService:
                         first_frame_url=asset_id, first_frame_asset_id=service._media_id(asset_id)
                     )
         req["count"] = max(1, int(task.get("candidates") or 1))
+        quality = service._render_quality((task.get("videoInput") or {}).get("quality"))
+        if quality == "preview":
+            req["quality"] = "preview"
         if kind == "video":
             source = task.get("videoInput") or {}
             if source:
@@ -3873,7 +3901,9 @@ class DramaService:
             proj = next((p for p in state.get("projects", []) if p.get("id") == project_id), None)
             if not proj or not proj.get("shots"):
                 return
-            if any(not shot.get("videoUrl") for shot in proj["shots"]):
+            if any(
+                not shot.get("videoUrl") or shot_uses_preview_video(shot) for shot in proj["shots"]
+            ):
                 return
             film = proj.get("film") or {}
             if (
@@ -3975,9 +4005,16 @@ class DramaService:
                 if adopted:
                     self._remember_media(shot, video_url, "video")
             task["upstreamTaskId"] = payload.get("prompt_id") or payload.get("upstream_task_id")
+            take_status = (
+                "已采用；"
+                if task["picked"] == 0
+                else "已加入预览候选；"
+                if is_preview_take(payload)
+                else "已加入候选；"
+            )
             task["note"] = (
                 f"视频由 {provider} 产出，"
-                + ("已采用；" if task["picked"] == 0 else "已加入候选；")
+                + take_status
                 + ("示例，非模型生成" if sample else "真实 Provider 图生视频")
             )
         else:
@@ -4933,6 +4970,11 @@ class DramaService:
                     "真实生成通道暂不支持一次多张候选（上游返回张数未实测），请按 1 张生成",
                     409,
                 )
+            quality = (
+                self._render_quality(arg(2))
+                if self._preview_supported(prov, "keyframe")
+                else "final"
+            )
             ids = arg(0) or [x["id"] for x in proj["shots"] if x["state"] in ("locked", "dirty")]
             # 准入只按**同类任务**判重：一条已经结算的视频任务不该把这个镜头的
             # 关键帧提交永久挡死。按 kind 分流的理由与 `submitVideoTasks` 完全对称
@@ -4949,6 +4991,12 @@ class DramaService:
                     and t["state"] not in ("failed", "released", "cancelled")
                     # 示例模式留下的任务不挡真实生成（反之亦然）
                     and str(t.get("sourceProvider") or media_name) == media_name
+                    and not (
+                        quality == "final"
+                        and t["state"] == "succeeded"
+                        and self._render_quality((t.get("videoInput") or {}).get("quality"))
+                        == "preview"
+                    )
                     for t in s["tasks"]
                 )
             ]
@@ -4988,30 +5036,31 @@ class DramaService:
                 projectId=proj["id"],
             )
             for sid in pending:
-                s["tasks"].append(
-                    {
-                        "id": _uid("T"),
-                        "projectId": proj["id"],
-                        "shotId": sid,
-                        "type": "关键帧 t2i",
-                        "kind": "keyframe",
-                        "state": "queued",
-                        "percent": 0,
-                        "reserve": per_reserve,
-                        "cost": per_cost,
-                        "candidates": candidates,
-                        "settled": False,
-                        "picked": None,
-                        "frames": [],
-                        "idem": _uid("IK"),
-                        "chargeId": _uid("C"),
-                        "upstreamTaskId": None,
-                        "sourceProvider": media_name,
-                        "note": f"预占 {per_reserve} / 预计实际 {per_cost}；"
-                        "等待 Provider 产出关键帧",
-                        "createdAt": time.strftime("%m-%d %H:%M", time.localtime()),
-                    }
-                )
+                task_row: dict[str, Any] = {
+                    "id": _uid("T"),
+                    "projectId": proj["id"],
+                    "shotId": sid,
+                    "type": "关键帧 t2i（预览）" if quality == "preview" else "关键帧 t2i",
+                    "kind": "keyframe",
+                    "state": "queued",
+                    "percent": 0,
+                    "reserve": per_reserve,
+                    "cost": per_cost,
+                    "candidates": candidates,
+                    "settled": False,
+                    "picked": None,
+                    "frames": [],
+                    "idem": _uid("IK"),
+                    "chargeId": _uid("C"),
+                    "upstreamTaskId": None,
+                    "sourceProvider": media_name,
+                    "note": ("快速预览档 · " if quality == "preview" else "")
+                    + f"预占 {per_reserve} / 预计实际 {per_cost}；等待 Provider 产出关键帧",
+                    "createdAt": time.strftime("%m-%d %H:%M", time.localtime()),
+                }
+                if quality == "preview":
+                    task_row["videoInput"] = {"quality": "preview"}
+                s["tasks"].append(task_row)
             return len(pending)
         if name == "submitVideoTasks":
             # 批量图生视频：语义与 submitTasks 严格对齐（一次预占 -> N 条 queued
@@ -5035,7 +5084,15 @@ class DramaService:
             else:
                 _fail("invalid_field", "镜头 id 必须是数组", 400)
             options = _as_dict(arg(1) or {}, "单镜候选")
-            manual = bool(options)
+            quality = (
+                self._render_quality(options.get("quality"))
+                if self._preview_supported(prov, "image-to-video")
+                else "final"
+            )
+            manual = any(
+                k in options
+                for k in ("mode", "seed", "prompt", "assetId", "token", "current", "frame")
+            )
             token = options.get("token", "")
             if not isinstance(token, str) or len(token) > 128:
                 _fail("invalid_field", "提交标识无效", 400)
@@ -5099,6 +5156,11 @@ class DramaService:
                             not manual
                             and t["state"] == "succeeded"
                             and str(t.get("sourceProvider") or media_name) == media_name
+                            and (
+                                quality == "preview"
+                                or self._render_quality((t.get("videoInput") or {}).get("quality"))
+                                != "preview"
+                            )
                         )
                     )
                     for t in s["tasks"]
@@ -5159,12 +5221,14 @@ class DramaService:
                     if manual
                     else source.get("video_seed", secrets.randbits(53))
                 )
+                if quality == "preview":
+                    req["quality"] = "preview"
                 s["tasks"].append(
                     {
                         "id": _uid("T"),
                         "projectId": proj["id"],
                         "shotId": sid,
-                        "type": "视频 i2v",
+                        "type": "视频 i2v（预览）" if quality == "preview" else "视频 i2v",
                         "kind": "video",
                         "videoInput": {
                             **input_record(req),
@@ -5185,7 +5249,8 @@ class DramaService:
                         "chargeId": _uid("C"),
                         "upstreamTaskId": None,
                         "sourceProvider": media_name,
-                        "note": f"预占 {cap} / 预计实际 {price}；等待 Provider 产出视频",
+                        "note": ("快速预览档 · " if quality == "preview" else "")
+                        + f"预占 {cap} / 预计实际 {price}；等待 Provider 产出视频",
                         "createdAt": time.strftime("%m-%d %H:%M", time.localtime()),
                     }
                 )
@@ -5534,29 +5599,36 @@ class DramaService:
                 "新 chargeId，与旧任务无关",
                 projectId=task["projectId"],
             )
-            s["tasks"].append(
-                {
-                    "id": _uid("T"),
-                    "projectId": task["projectId"],
-                    "shotId": task["shotId"],
-                    "type": "关键帧 t2i（重抽）",
-                    "kind": "keyframe",
-                    "state": "queued",
-                    "percent": 0,
-                    "reserve": cap,
-                    "cost": self._kf_pricing(s)[0],
-                    "candidates": 1,
-                    "settled": False,
-                    "picked": None,
-                    "frames": [],
-                    "idem": _uid("IK"),
-                    "chargeId": _uid("C"),
-                    "upstreamTaskId": None,
-                    "sourceProvider": media_name,
-                    "note": "重抽：新任务新预占，等待 Provider 产出关键帧",
-                    "createdAt": time.strftime("%m-%d %H:%M", time.localtime()),
-                }
+            quality = (
+                self._render_quality(arg(1))
+                if self._preview_supported(prov, "keyframe")
+                else "final"
             )
+            reroll_row: dict[str, Any] = {
+                "id": _uid("T"),
+                "projectId": task["projectId"],
+                "shotId": task["shotId"],
+                "type": "关键帧 t2i（预览重抽）" if quality == "preview" else "关键帧 t2i（重抽）",
+                "kind": "keyframe",
+                "state": "queued",
+                "percent": 0,
+                "reserve": cap,
+                "cost": self._kf_pricing(s)[0],
+                "candidates": 1,
+                "settled": False,
+                "picked": None,
+                "frames": [],
+                "idem": _uid("IK"),
+                "chargeId": _uid("C"),
+                "upstreamTaskId": None,
+                "sourceProvider": media_name,
+                "note": ("快速预览档 · " if quality == "preview" else "")
+                + "重抽：新任务新预占，等待 Provider 产出关键帧",
+                "createdAt": time.strftime("%m-%d %H:%M", time.localtime()),
+            }
+            if quality == "preview":
+                reroll_row["videoInput"] = {"quality": "preview"}
+            s["tasks"].append(reroll_row)
             return None
         if name == "purgeMedia":
             self._require_admin(c["owner"], "purgeMedia")
@@ -5907,6 +5979,14 @@ class DramaService:
                     "请先为这些镜头执行「图生视频」并重新合成，或删除不需要的镜头后再导出。",
                     409,
                 )
+            preview_only = [x for x in proj["shots"] if shot_uses_preview_video(x)]
+            if preview_only:
+                _fail(
+                    "film_preview_only",
+                    f"还有 {len(preview_only)} / {len(proj['shots'])} 个镜头正在使用快速预览视频："
+                    "请切换为「正式渲染」生成正式视频并在候选选片采用、重新合成后再导出。",
+                    409,
+                )
             film = proj.get("film") or {}
             if film.get("signature") and film["signature"] != self._film_signature(proj):
                 _fail(
@@ -6036,6 +6116,7 @@ class DramaService:
                     # 合成输入的指纹：导出前据此判断成片是否仍对应当前分镜与音轨。
                     "signature": self._film_signature(proj),
                     "stale": False,
+                    "previewOnly": any(shot_uses_preview_video(x) for x in proj["shots"]),
                 }
             self._remember(proj, name, item)
             self._media(c, item, proj["id"])
@@ -6050,6 +6131,10 @@ class DramaService:
             req["seed"] = shot.get("video_seed", shot.get("seed"))
             if arg(2) is not None:
                 req["seed"] = _generation_seed(arg(2))
+            if self._render_quality(arg(3)) == "preview" and self._preview_supported(
+                prov, "image-to-video"
+            ):
+                req["quality"] = "preview"
             req["_video_input"] = {**input_record(req), "currentFrame": shot.get("imageUrl") or ""}
             first_frame = self._first_frame(c["owner"], proj, asset_id)
             item = prov.image_to_video(

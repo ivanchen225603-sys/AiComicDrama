@@ -561,14 +561,24 @@
     var n = Math.floor(Number(raw));
     return (n >= 1 && n <= 4) ? n : 1;
   }
-  localActs.submitTasks = function(shotIds, candidates){
+  function renderQualityOf(raw){
+    if(raw && typeof raw === "object") raw = raw.quality;
+    return String(raw || "").trim().toLowerCase() === "preview" ? "preview" : "final";
+  }
+
+  localActs.submitTasks = function(shotIds, candidates, quality){
     var p = A.project(), pricing = A.DB.pricing;
     var per = candidateCount(candidates);
+    var q = renderQualityOf(quality);
     var perReserve = pricing.cap * per, perCost = pricing.t2i * per;
     var pending = (shotIds && shotIds.length ? shotIds : p.shots.filter(function(s){return s.state==="locked"||s.state==="dirty";}).map(function(s){return s.id;}))
       /* 只按同类任务判重（与服务端 submitTasks 同口径）：一条已结算的视频任务
          不该把这个镜头的关键帧提交永久挡死。老任务行没有 kind，按关键帧算。 */
-      .filter(function(id){ return !A.DB.tasks.some(function(t){return t.projectId===p.id && t.shotId===id && t.kind!=="video" && t.state!=="failed" && t.state!=="released" && t.state!=="cancelled";}); });
+      .filter(function(id){ return !A.DB.tasks.some(function(t){
+        return t.projectId===p.id && t.shotId===id && t.kind!=="video"
+          && t.state!=="failed" && t.state!=="released" && t.state!=="cancelled"
+          && !(q === "final" && t.state === "succeeded" && renderQualityOf(t.videoInput) === "preview");
+      }); });
     if(!pending.length) throw new Error("没有可生成的镜头，请先锁定分镜");
     var reserve = pending.length * perReserve;
     if(A.DB.ledger.balance < reserve) throw new Error("积分不足，请先充值");
@@ -578,15 +588,18 @@
             pending.length + " 镜 × " + perReserve + " 积分"
               + (per > 1 ? "（每镜 " + per + " 张候选）" : ""), {projectId:p.id});
     pending.forEach(function(sid){
-      A.DB.tasks.push({
-        id:A.uid("T"), projectId:p.id, shotId:sid, type:"关键帧 t2i",
+      var row = {
+        id:A.uid("T"), projectId:p.id, shotId:sid,
+        type:q === "preview" ? "关键帧 t2i（预览）" : "关键帧 t2i",
         state:"queued", percent:0, reserve:perReserve, cost:perCost, candidates:per,
         settled:false, picked:null, frames:[], idem:A.uid("IK"), chargeId:A.uid("C"),
         upstreamTaskId:null,
-        note:"预占 " + perReserve + " / 预计实际 " + perCost
+        note:(q === "preview" ? "快速预览档 · " : "") + "预占 " + perReserve + " / 预计实际 " + perCost
           + (per > 1 ? "；每镜 " + per + " 张候选" : ""),
         createdAt:A.now()
-      });
+      };
+      if(q === "preview") row.videoInput = {quality:"preview"};
+      A.DB.tasks.push(row);
     });
     A.save();
     return pending.length;
@@ -595,8 +608,9 @@
      镜头必须已有关键帧、且没有在途的视频任务；不满足的**不静默丢**，
      逐镜回一条 skipped，由提示如实分层告诉用户「哪几镜没进队列、为什么」。
      离线态关键帧存在 p.frames[shotId] 里（本地 tick 的产物），不是 imageUrl。 */
-  localActs.submitVideoTasks = function(ids){
+  localActs.submitVideoTasks = function(ids, options){
     var p = A.project();
+    var q = renderQualityOf(options);
     var list = (ids && ids.length) ? ids.map(String) : p.shots.map(function(s){ return s.id; });
     var skipped = [], todo = [], missing = [];
     list.forEach(function(sid){
@@ -606,7 +620,8 @@
       if(!hasKey){ skipped.push({shotId:sid, reason:"no_keyframe"}); return; }
       var busy = A.DB.tasks.some(function(t){
         return t.projectId === p.id && t.shotId === sid && t.kind === "video"
-          && ["failed","released","cancelled"].indexOf(t.state) < 0;
+          && ["failed","released","cancelled"].indexOf(t.state) < 0
+          && !(q === "final" && t.state === "succeeded" && renderQualityOf(t.videoInput) === "preview");
       });
       if(busy){ skipped.push({shotId:sid, reason:"busy"}); return; }
       todo.push(sid);
@@ -623,16 +638,19 @@
       A.addTx("reserve", "批量视频预占", -reserve, todo.length + " 镜 × " + cap + " 积分", {projectId:p.id});
     }
     todo.forEach(function(sid){
-      A.DB.tasks.push({
-        id:A.uid("T"), projectId:p.id, shotId:sid, type:"视频 i2v", kind:"video",
+      var row = {
+        id:A.uid("T"), projectId:p.id, shotId:sid,
+        type:q === "preview" ? "视频 i2v（预览）" : "视频 i2v", kind:"video",
         state:"queued", percent:0, reserve:cap, cost:price, candidates:1, settled:false,
         picked:null, frames:[], idem:A.uid("IK"), chargeId:A.uid("C"),
         upstreamTaskId:null,
-        note:price > 0
+        note:(q === "preview" ? "快速预览档 · " : "") + (price > 0
           ? "预占 " + cap + " / 预计实际 " + price
-          : "离线演示：未配置视频价格，不产生扣费",
+          : "离线演示：未配置视频价格，不产生扣费"),
         createdAt:A.now()
-      });
+      };
+      if(q === "preview") row.videoInput = {quality:"preview"};
+      A.DB.tasks.push(row);
     });
     A.save();
     return {queued:todo.length, reserve:reserve, skipped:skipped};
@@ -882,21 +900,25 @@
     t.picked = Math.max(0, Math.min(t.frames.length-1, Number(index)||0));
     A.save();
   };
-  localActs.rerollTask = function(taskId){
+  localActs.rerollTask = function(taskId, quality){
     /* 重抽 = 新任务、新预占，绝不复用旧 chargeId */
     var t = A.DB.tasks.filter(function(x){ return x.id === taskId; })[0];
     if(!t) throw new Error("任务不存在");
     if(!t.settled) throw new Error("该任务尚未完成");
+    var q = renderQualityOf(quality);
     var cap = A.DB.pricing.cap;
     if(A.DB.ledger.balance < cap) throw new Error("可用积分不足");
     A.DB.ledger.balance -= cap; A.DB.ledger.frozen += cap;
     A.addTx("reserve", "重抽候选预占", -cap, "新 chargeId，与旧任务无关", {projectId:t.projectId});
-    A.DB.tasks.push({
-      id:A.uid("T"), projectId:t.projectId, shotId:t.shotId, type:"关键帧 t2i（重抽）",
+    var row = {
+      id:A.uid("T"), projectId:t.projectId, shotId:t.shotId,
+      type:q === "preview" ? "关键帧 t2i（预览重抽）" : "关键帧 t2i（重抽）",
       state:"queued", percent:0, reserve:cap, cost:A.DB.pricing.t2i, settled:false,
       picked:null, frames:[], idem:A.uid("IK"), chargeId:A.uid("C"),
-      upstreamTaskId:null, note:"重抽：新任务新预占", createdAt:A.now()
-    });
+      upstreamTaskId:null, note:(q === "preview" ? "快速预览档 · " : "") + "重抽：新任务新预占", createdAt:A.now()
+    };
+    if(q === "preview") row.videoInput = {quality:"preview"};
+    A.DB.tasks.push(row);
     A.save();
   };
   /* 离线态只保存设置；真正的拦截在服务端。 */
@@ -1230,8 +1252,10 @@
         {clips:p.shots.length, duration_seconds:total, video_url:null});
       return {};
     },
-    "image-to-video": function(id){
-      pushMedia("image-to-video", "图生视频占位 · " + (id || ""), {video_url:null});
+    "image-to-video": function(id, assetId, seed, quality){
+      var q = renderQualityOf(quality);
+      pushMedia("image-to-video", (q === "preview" ? "快速预览视频占位 · " : "图生视频占位 · ") + (id || ""),
+        {video_url:null, quality:q});
       return {};
     }
   };

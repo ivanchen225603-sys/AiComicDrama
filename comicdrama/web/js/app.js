@@ -772,13 +772,20 @@
   };
   A.ACTIONS["select-shot"] = function(el,d){ stopBoardPreview(); A.DB.ui.selectedShot = d.id; A.save(); };
   A.ACTIONS["production-tab"] = function(el,d){ A.DB.ui.productionTab = d.tab; A.save(); };
+  A.ACTIONS["set-render-quality"] = function(el,d){
+    A.DB.ui.renderQuality = d.quality === "preview" ? "preview" : "final";
+    A.save();
+  };
+  function renderQuality(kind){ return A.effectiveRenderQuality(kind || "keyframe"); }
   A.ACTIONS["generate-single"] = async function(el,d){
     el.disabled = true;
     try {
-      if(A.remoteMode()) await serverAct("submitTasks", [[d.id],1], A.DB.activeProjectId);
-      else A.act.submitTasks([d.id],1);
+      var q = renderQuality("keyframe");
+      var args = q === "preview" ? [[d.id], 1, "preview"] : [[d.id], 1];
+      if(A.remoteMode()) await serverAct("submitTasks", args, A.DB.activeProjectId);
+      else A.act.submitTasks.apply(A.act, args);
       A.ensureTicker();
-      A.toast("关键帧任务已提交");
+      A.toast(q === "preview" ? "已提交快速预览关键帧任务" : "关键帧任务已提交");
     }
     finally { el.disabled = false; }
   };
@@ -808,11 +815,12 @@
     var unit = A.keyframePrice();
     var total = ready * unit * n;
     var submit = function(){
-      var count = A.act.submitTasks(null, n);
+      var q = renderQuality("keyframe");
+      var count = q === "preview" ? A.act.submitTasks(null, n, q) : A.act.submitTasks(null, n);
       A.ensureTicker();
       A.toast(n > 1
         ? "已提交 " + count + " 个镜头，每镜 " + n + " 张候选，按张计费"
-        : "已提交 " + count + " 个镜头");
+        : "已提交 " + count + " 个镜头" + (q === "preview" ? "（快速预览）" : ""));
     };
     if(!ready){ A.toast("没有可生成的镜头：请先在分镜页锁定镜头"); return false; }
     if(total <= 0){ submit(); return false; }
@@ -826,7 +834,8 @@
      那不是失败，也不是成功——要把「跳过了几个、为什么」说清楚。
      全 busy 和全没关键帧是两种完全不同的处置，不能合并成一句「没有可提交的镜头」。 */
   var runVideoBatch = genGuard(async function(){
-    var r = await A.act.submitVideoTasks(null);
+    var q = renderQuality("image-to-video");
+    var r = q === "preview" ? await A.act.submitVideoTasks(null, {quality: "preview"}) : await A.act.submitVideoTasks(null);
     var queued = Number((r && r.queued) || 0);
     var reserve = Number((r && r.reserve) || 0);
     var skipped = (r && r.skipped) || [];
@@ -1055,7 +1064,13 @@
     if(t && t.kind==="video"){A.openVideoTakes(t.shotId,t.frames[Number(d.index)]);return false;}
     A.act.pickFrame(d.id, Number(d.index));
   };
-  A.ACTIONS["reroll-task"] = function(el,d){ A.act.rerollTask(d.id); A.ensureTicker(); A.toast("已开始重绘"); };
+  A.ACTIONS["reroll-task"] = function(el,d){
+    var q = renderQuality("keyframe");
+    if(q === "preview") A.act.rerollTask(d.id, q);
+    else A.act.rerollTask(d.id);
+    A.ensureTicker();
+    A.toast(q === "preview" ? "已开始快速预览重绘" : "已开始重绘");
+  };
   function modalCancel(taskId){
     A.openModal({title:"取消任务",
       body:A.fTextarea("取消原因（选填）", "reason", "", 2),
@@ -1832,9 +1847,15 @@
       (p.assets[k] || []).forEach(function(a){ if(a.imageUrl) withImage.push(a); });
     });
     var price = A.priceOf("image-to-video");
+    var canPreview = A.supportsPreviewQuality("image-to-video");
+    var qualityOptions = [
+      {value:"final", label:"正式渲染（完整步数）"},
+      {value:"preview", label:"快速预览（低步数与降分辨率，更快看动态）"}
+    ];
     A.openModal({
       title:"生成视频 · 镜头 " + (p.shots.indexOf(shot) + 1),
-      body:'<div class="field"><label>参考形象</label><select name="assetId">'
+      body:(canPreview ? A.fSelect("渲染档位", "quality", qualityOptions, renderQuality("image-to-video")) : "")
+        + '<div class="field"><label>参考形象</label><select name="assetId">'
         + '<option value="">自动匹配</option>'
         + withImage.map(function(a){
             return '<option value="'+A.esc(a.id)+'">'+A.esc(a.name)+'</option>';
@@ -1843,8 +1864,13 @@
         + (price ? '<div class="hint">本次消耗 ' + price + ' 积分' + limitHint(price) + '</div>' : ''),
       submitLabel:"开始生成",
       onSubmit: async function(f){
-        var r = await A.act["image-to-video"](shotId, f.assetId || "");
-        A.toast(r && r.video_url ? "视频已生成" : "未生成视频，请稍后重试");
+        var q = canPreview && f.quality === "preview" ? "preview" : "final";
+        var r = q === "preview"
+          ? await A.act["image-to-video"](shotId, f.assetId || "", null, "preview")
+          : await A.act["image-to-video"](shotId, f.assetId || "");
+        A.toast(r && r.video_url
+          ? (q === "preview" ? "快速预览视频已加入候选（可在候选选片查看）" : "视频已生成")
+          : "未生成视频，请稍后重试");
       }
     });
     return false;
@@ -1859,10 +1885,12 @@
       || (p.lastResult && p.lastResult.payload && p.lastResult.payload.video_url)
       || (p.lastResult && p.lastResult.video_url) || (d && d.url) || "";
     if(!url){ A.toast("还没有成片，请先合成"); return; }
+    var isPreview = A.filmUsesPreview(p);
+    var safeName = String(p.name || "film").replace(/[\\/:*?"<>|]/g, "_");
     var a = document.createElement("a");
-    a.href = url; a.download = (p.name || "film") + ".mp4";
+    a.href = url; a.download = safeName + (isPreview ? "-preview.mp4" : ".mp4");
     document.body.appendChild(a); a.click(); a.remove();
-    A.toast("开始下载");
+    A.toast(isPreview ? "开始下载预览片（非正式成片）" : "开始下载");
   };
 
   /* 导出记录现在指向真实文件（filmUrl），不再是纯留痕。

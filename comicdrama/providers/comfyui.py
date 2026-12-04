@@ -130,15 +130,23 @@ class ComfyUIProvider(RemoteDramaProvider):
 
     @property
     def active_video_profile(self) -> str:
-        return (
-            self.video_profile
-            if Path(self.workflows["i2v"]).resolve() == self.video_template
-            else "custom"
-        )
+        return self.video_profile if self._uses_bundled_workflow("i2v") else "custom"
+
+    def _uses_bundled_workflow(self, mode: str) -> bool:
+        template = self.video_template if mode == "i2v" else WORKFLOWS / f"{mode}.json"
+        return Path(self.workflows[mode]).resolve() == template.resolve()
 
     @property
     def channels(self) -> dict[str, str]:
         return {"keyframe": self.name, "image-to-video": self.name}
+
+    @property
+    def preview_capabilities(self) -> dict[str, bool]:
+        """关键帧是否使用参考图在执行时决定，因此两个工作流都须支持预览。"""
+        return {
+            "keyframe": self._uses_bundled_workflow("t2i") and self._uses_bundled_workflow("i2i"),
+            "image-to-video": self._uses_bundled_workflow("i2v"),
+        }
 
     def _http(
         self,
@@ -256,15 +264,21 @@ class ComfyUIProvider(RemoteDramaProvider):
         start = time.monotonic()
         graph, output_node = self._workflow(mode)
         settings = dict(item.get("project_settings") or {})
+        bundled = self._uses_bundled_workflow(mode)
+        quality = (
+            "preview"
+            if bundled and str(item.get("quality") or "").strip().lower() == "preview"
+            else "final"
+        )
         width, height = self._dimensions(settings)
         prompt = self._prompt_with_settings(
             str(item.get("prompt") or item.get("desc") or item.get("name") or ""), settings
         )
-        template = self.video_template if mode == "i2v" else WORKFLOWS / f"{mode}.json"
-        bundled = Path(self.workflows[mode]).resolve() == template
         if bundled:
             step = 32 if mode == "i2v" else 16
             width, height = (max(step, round(n / step) * step) for n in (width, height))
+            if quality == "preview":
+                width, height = (max(256, round(n * 0.75 / step) * step) for n in (width, height))
         duration = int(item.get("dur") or self.cfg.shot_seconds)
         frames = duration * VIDEO_FPS
         # The video VAE represents 4n+1 frames. Trim decoded frames before muxing.
@@ -297,6 +311,30 @@ class ComfyUIProvider(RemoteDramaProvider):
             for key, value in node["inputs"].items():
                 if isinstance(value, str) and value in values:
                     node["inputs"][key] = values[value]
+        if quality == "preview":
+            if mode == "i2v":
+                for node in graph.values():
+                    ctype = node.get("class_type")
+                    inputs = node["inputs"]
+                    if ctype == "KSampler":
+                        inputs["steps"] = max(8, round(int(inputs["steps"]) * 0.45))
+                    elif ctype == "KSamplerAdvanced":
+                        orig_steps = max(1, int(inputs["steps"]))
+                        preview_steps = max(12, round(orig_steps * 0.4))
+                        start_at = int(inputs.get("start_at_step", 0))
+                        end_at = int(inputs.get("end_at_step", orig_steps))
+                        inputs["steps"] = preview_steps
+                        inputs["start_at_step"] = min(
+                            preview_steps, round(start_at * preview_steps / orig_steps)
+                        )
+                        inputs["end_at_step"] = max(
+                            inputs["start_at_step"] + 1,
+                            min(preview_steps, round(end_at * preview_steps / orig_steps)),
+                        )
+            elif mode in ("t2i", "i2i"):
+                for node in graph.values():
+                    if node.get("class_type") == "Flux2Scheduler":
+                        node["inputs"]["steps"] = max(2, int(node["inputs"]["steps"]) // 2)
         checkpoint = item.get("_comfy_checkpoint")
         marker = uuid.uuid4().hex if submit_only or checkpoint else ""
         samplers = {}
@@ -306,10 +344,16 @@ class ComfyUIProvider(RemoteDramaProvider):
                     inputs = node["inputs"]
                     start_at, end_at = inputs["start_at_step"], inputs["end_at_step"]
                     samplers[name] = [start_at, end_at - start_at, inputs["steps"]]
+        effective_profile = (
+            f"{self.active_video_profile}:preview"
+            if mode == "i2v" and quality == "preview"
+            else self.active_video_profile
+        )
         receipt = {
             "node": output_node,
             "base": self.base_url,
-            "profile": self.active_video_profile,
+            "profile": effective_profile,
+            "quality": quality,
             "seed": seed,
             "input": item.get("_video_input", {}),
             "started": time.time(),
@@ -350,7 +394,8 @@ class ComfyUIProvider(RemoteDramaProvider):
             "elapsed_seconds": round(time.monotonic() - start, 3),
             "execution_seconds": asset.get("execution_seconds"),
             "stage": stage,
-            "video_profile": self.active_video_profile if mode == "i2v" else None,
+            "quality": quality,
+            "video_profile": effective_profile if mode == "i2v" else None,
         }
         if self.metrics_dir is not None:
             record_render(

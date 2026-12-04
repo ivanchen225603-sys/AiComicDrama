@@ -647,6 +647,8 @@ tr.row-quiet td{opacity:.55}
 .batch summary{display:inline-flex;align-items:center;gap:5px;height:32px;padding:0 12px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--panel-2);color:var(--ink-2);list-style:none;cursor:pointer;font-size:12.5px;font-weight:500;transition:background .14s,border-color .14s,color .14s}
 .batch summary:hover,.batch[open] summary{background:var(--panel-3);border-color:#4f525a;color:var(--ink)}
 .batch>div{right:0;left:auto;margin-top:6px;min-width:210px;display:grid;gap:6px;padding:10px;background:var(--panel);border:1px solid var(--line);box-shadow:var(--shadow)}
+.bench-tabs-row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-bottom:1px solid var(--line);margin:14px 0 18px;padding-bottom:8px}
+.bench-tabs-row .bench-tabs{border-bottom:0;margin:0;padding-bottom:0}
 .bench-tabs{display:flex;gap:8px;border-bottom:1px solid var(--line);margin:14px 0 18px;padding-bottom:8px}
 .bench-tabs button,.section-rail button{border:1px solid transparent;background:transparent;color:var(--ink-2);padding:7px 16px;border-radius:7px;font-size:13.5px;transition:background .14s,color .14s,border-color .14s}
 .bench-tabs button:hover,.section-rail button:hover{background:var(--panel-2);color:var(--ink)}

@@ -727,14 +727,25 @@ function selfCheckCard(){
     var frames = frameTask ? frameTask.frames : s.imageUrl ? [s.imageUrl] : [];
     var demo = !frames.length && sampleFrame(p,s);
     if(demo) frames = demo === "assets/harbor/02.webp" ? ["assets/harbor-wide.webp","assets/harbor-letter.webp"] : [demo];
+    var stageKind = video ? "image-to-video" : "keyframe";
+    var previewSupported = A.supportsPreviewQuality(stageKind);
+    var quality = A.effectiveRenderQuality(stageKind);
     h += '<header class="bench-head"><h1>镜头 ' + String(p.shots.indexOf(s)+1).padStart(2,"0") + ' · '
       + (video ? "视频" : "关键帧") + '</h1><details class="batch"><summary>批量制作</summary><div>'
       + (realChannel ? '<small class="hint">真实通道一次只出 1 张</small>' : A.fSelect("每镜候选张数","task-candidates",["1","2","3","4"],"1"))
       + (failedTasks.length ? '<button class="btn" data-act="retry-failed">重试全部失败（' + failedTasks.length + '）</button>' : '')
       + '<button class="btn" data-act="submit-tasks">生成全部关键帧</button><button class="btn" data-act="submit-video-tasks">生成全部视频</button>'
       + '<button class="btn" data-act="nav" data-page="timeline">去剪辑合成</button></div></details></header>'
+      + '<div class="bench-tabs-row">'
       + '<div class="bench-tabs"><button data-act="production-tab" data-tab="image" aria-pressed="' + !video + '">关键帧</button>'
-      + '<button data-act="production-tab" data-tab="video" aria-pressed="' + video + '">视频</button></div>';
+      + '<button data-act="production-tab" data-tab="video" aria-pressed="' + video + '">视频</button></div>'
+      + (previewSupported
+        ? '<div class="ops-scope quality-switch" role="group" aria-label="渲染档位">'
+          + '<button type="button" data-act="set-render-quality" data-quality="final" aria-pressed="' + (quality === "final") + '">正式渲染</button>'
+          + '<button type="button" data-act="set-render-quality" data-quality="preview" aria-pressed="' + (quality === "preview") + '">快速预览</button>'
+          + '</div>'
+        : '')
+      + '</div>';
     if(video){
       h += s.videoUrl ? '<video class="bench-video" controls preload="metadata" src="' + A.esc(A.frameUrl(s.videoUrl)) + '"></video>' + A.mediaBadge()
         : A.empty(s.imageUrl ? "关键帧已就绪，可以生成视频。" : "请先生成本镜关键帧。","film",
@@ -801,7 +812,8 @@ function selfCheckCard(){
     }else if(blocked){
       h += A.banner("镜头正在生成中，请勿重复提交。","info");
     }
-    h += '<footer class="bench-footer"><span class="hint">' + A.esc(s.size + ' · ' + s.dur + ' 秒')
+    h += '<footer class="bench-footer"><span class="hint">'
+      + A.esc(s.size + ' · ' + s.dur + ' 秒' + (quality === "preview" ? ' · 快速预览（低步数）' : ''))
       + '</span><div class="btnbar tight">';
     if(t && ((t.state === "failed" && !blocked) || (t.state === "held" && (!isComfyTask(t) || t.canRecover)))){
       var retry = t.state === "failed" ? "重试" : isComfyTask(t) ? "查询原任务" : "重试（可能二次计费）";
@@ -809,13 +821,14 @@ function selfCheckCard(){
     }
     if(t && t.state === "held") h += '<button class="btn" data-act="release-held" data-id="' + A.esc(t.id) + '">退回冻结积分</button>';
     if(!locked && !blocked) h += '<button class="btn primary" data-act="toggle-shot-lock" data-id="' + id + '">锁定镜头</button>';
-    if(video) h += A.genBtn(s.videoUrl ? "重新生成视频" : "生成视频","image-to-video",
+    if(video) h += A.genBtn((s.videoUrl ? "重新生成视频" : "生成视频") + (quality === "preview" ? "（预览）" : ""),"image-to-video",
       ' data-id="' + id + '"' + (blocked || !locked || !s.imageUrl ? ' disabled' : ''),"primary");
     else {
       var settled = taskList.filter(function(x){return x.kind !== "video" && x.settled;}).slice(-1)[0];
       h += '<button class="btn primary" data-act="' + (settled ? "reroll-task" : "generate-single") + '" data-id="'
         + (settled ? A.esc(settled.id) : id) + '"' + (blocked || !locked ? ' disabled' : '') + '>' + A.icon("sparkle")
-        + (locked ? (settled ? "重绘关键帧" : "生成关键帧") : "请先锁定分镜") + (t2i ? ' · ' + t2i + ' 积分 / 张' : '') + '</button>';
+        + (locked ? (settled ? "重绘关键帧" : "生成关键帧") + (quality === "preview" ? "（预览）" : "") : "请先锁定分镜")
+        + (t2i ? ' · ' + t2i + ' 积分 / 张' : '') + '</button>';
     }
     h += '</div></footer>' + A.shotReferencePanel(s);
     if(s.imageUrl || s.videoUrl){
@@ -935,6 +948,8 @@ function selfCheckCard(){
     p.shots.forEach(function(s){if(!included.has(s.id)) order.push(s.id);});
     var seconds = order.reduce(function(sum,id){return sum + Number(A.shotById(p,id).dur || 0);},0);
     var missing = A.shotsWithoutVideo(p);
+    var previewCount = A.shotsWithPreviewVideo(p);
+    var filmPreview = A.filmUsesPreview(p);
     var h = A.pageHead("剪辑", "第 " + p.episode + " 集 · " + order.length + " 个片段 · " + seconds + " 秒",
       order.length ? (missing ? missingClipButton(p) : A.genBtn("合成成片", "preview-film", "", "primary")) : "");
     if(!order.length) return h + A.empty('还没有片段，请先完成分镜。', "film", '<button class="btn primary" data-act="nav" data-page="storyboard">创建分镜</button>');
@@ -945,9 +960,12 @@ function selfCheckCard(){
         + '成片才会按新顺序排。</div>'
         + (missing ? missingClipButton(p) : '<button class="btn sm primary" data-act="preview-film">立即重新合成</button>') + '</div>';
     }
+    if(previewCount){
+      h += '<div class="banner"><div><b>有 ' + previewCount + ' 个镜头采用了快速预览视频</b>：导出前请切换为「正式渲染」生成正式视频并重新合成。</div></div>';
+    }
     if(film){
-      h += card("成片预览", A.filmPlayer(film, p),
-        '<button class="btn sm" data-act="download-film">' + A.icon("download") + '下载</button>'
+      h += card(filmPreview ? "预览片（含快速预览镜头）" : "成片预览", A.filmPlayer(film, p),
+        '<button class="btn sm" data-act="download-film">' + A.icon("download") + (filmPreview ? '下载预览片' : '下载') + '</button>'
         + '<button class="btn sm primary" data-act="nav" data-page="qa">审片与导出</button>');
     }
     var total = Math.max(1, seconds);
@@ -991,7 +1009,8 @@ function selfCheckCard(){
   A.pages.qa = function(p){
     var passed = p.qa.filter(Boolean).length;
     var film = filmUrlOf(p), missing = A.shotsWithoutVideo(p), stale = A.filmStale(p);
-    var ready = p.shots.length && passed === A.QA_ITEMS.length && film && !missing && !stale;
+    var previewCount = A.shotsWithPreviewVideo(p);
+    var ready = p.shots.length && passed === A.QA_ITEMS.length && film && !missing && !stale && !previewCount;
     var h = A.pageHead("审片与导出",
       passed + " / " + A.QA_ITEMS.length + " 项已核对 · " + p.shots.length + " 个镜头 · " + totalDur(p) + " 秒",
       (p.shots.length ? '<button class="btn" data-act="return-reshoot">退回重拍</button>' : '')
@@ -1005,6 +1024,9 @@ function selfCheckCard(){
         + '但现在的成片还是改动前的那一版。重新合成一次，成片才会按新的顺序和时长排。</div>'
         + (missing ? '' : '<button class="btn sm primary" data-act="preview-film">立即重新合成</button>') + '</div>';
     }
+    if(previewCount){
+      h += '<div class="banner"><div><b>有 ' + previewCount + ' 个镜头采用了快速预览视频</b>：当前无法导出正式成片，请切换为「正式渲染」生成正式视频并重新合成。</div></div>';
+    }
     var corrections=[];
     p.shots.forEach(function(s,i){["image","video"].forEach(function(kind){
       var r=A.reviewFor(s,kind); if(!r || r.decision==="通过") return;
@@ -1015,7 +1037,7 @@ function selfCheckCard(){
     h += '<div class="delivery-desk"><section>';
     if(film){
       var info = p.film || {};
-      h += card("成片", A.filmPlayer(film, p)
+      h += card(A.filmUsesPreview(p) ? "预览片（含快速预览镜头）" : "成片", A.filmPlayer(film, p)
         + '<div class="film-strip">'
         + '<span>合成于 ' + A.esc(info.at || "—") + '</span>'
         + '<span>' + A.esc(info.actualRes || "规格未核实") + '</span>'
