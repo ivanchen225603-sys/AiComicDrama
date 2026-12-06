@@ -288,6 +288,8 @@ class _DeferredProvider:
                         "videoInput", args[0].get("_video_input") or input_record(args[0])
                     )
                     payload.setdefault("elapsed_seconds", round(time.monotonic() - started, 3))
+                if name == "preview_film" and isinstance(item, dict):
+                    item["_input_signature"] = DramaService._film_signature(args[0])
                 return item
 
             raise _DeferredCall(invoke, self.charge_id)
@@ -573,6 +575,7 @@ class DramaService:
         admins: frozenset[str] = frozenset({"local"}),
         daily_cap: int = DEFAULT_DAILY_CAP,
         autopump: bool = True,
+        external_video_worker: bool = False,
         pump_seconds: float = 2.0,
         asset_wait_seconds: float = 900.0,
         media_quota: int = 0,
@@ -622,6 +625,7 @@ class DramaService:
         # 服务端自动推进：任务不再依赖客户端反复调 tick。关掉它只影响「自动推」，
         # tick 动作仍然保留（测试与排障需要确定性推进）。
         self.autopump = bool(autopump)
+        self.external_video_worker = external_video_worker
         self.pump_seconds = max(0.2, float(pump_seconds))
         # AI 生成标识文本。渲染进导出记录、混流容器元数据与前端徽章。
         self.ai_label = str(ai_label or DEFAULT_AI_LABEL).strip() or DEFAULT_AI_LABEL
@@ -1786,6 +1790,8 @@ class DramaService:
             self._assert_conservation(state)
 
             def op(db: Any) -> dict[str, Any]:
+                for task_id, ticket in ctx.get("completed_video_work", []):
+                    self.store.clear_video_work(db, owner, task_id, ticket)
                 for media in ctx["media_pending"]:
                     db.execute("INSERT INTO drama_media VALUES(?,?,?,?,?,?,?,?)", media)
                 self.store.replace_in(db, owner, state)
@@ -2602,6 +2608,14 @@ class DramaService:
             shot = next((s for s in project["shots"] if s["id"] == shot_id), None)
             if shot is None:
                 _fail("shot_missing", "镜头不存在", 404)
+            if not c.get("resume_charge") and any(
+                t["projectId"] == project["id"]
+                and t["shotId"] == shot_id
+                and (t.get("videoInput") or {}).get("worker")
+                and t["state"] in ("queued", "running", "held")
+                for t in c["state"]["tasks"]
+            ):
+                _fail("target_busy", "该镜已有视频任务，请继续原任务或先核对", 409)
             req, asset_id = self._shot_request(shot, project, args[1] if len(args) > 1 else None)
             if not c.get("resume_charge") and not video_review_ready(
                 c["provider"], shot, req["first_frame_url"]
@@ -3866,6 +3880,7 @@ class DramaService:
                 and origin != current_provider
                 and task["state"] in ("queued", "running")
                 and not task["settled"]
+                and not (task.get("videoInput") or {}).get("worker")
             ):
                 if origin == "comfyui" and task.get("canRecover"):
                     task.update(state="held", note="请连接原 ComfyUI 实例查询已提交的任务")
@@ -3881,6 +3896,18 @@ class DramaService:
         if released:
             self._assert_conservation(s)
         return released
+
+    @classmethod
+    def _video_source_version(cls, proj: dict[str, Any], shot: dict[str, Any]) -> str:
+        source = {
+            "shot": {
+                key: shot.get(key)
+                for key in ("imageUrl", "dur", "desc", "prompt", "move", "propBeats")
+            },
+            "settings": cls._project_settings(proj),
+            "references": reference_plan(proj["assets"], shot),
+        }
+        return hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
 
     @staticmethod
     def _keyframe_request(
@@ -3945,6 +3972,10 @@ class DramaService:
                 **input_record(req),
                 "currentFrame": source.get("currentFrame", shot.get("imageUrl") or ""),
             }
+            if source.get("worker"):
+                req["_video_input"].update(
+                    sourceVersion=source["sourceVersion"], references=source["references"]
+                )
         if task.get("sourceProvider") == "comfyui" and task.get("idem"):
             req["_comfy_checkpoint"] = lambda receipt: service.store.checkpoint_render(
                 c["owner"], task, receipt
@@ -4039,6 +4070,8 @@ class DramaService:
         task: dict[str, Any],
         outcome: Any,
         shot: dict[str, Any] | None,
+        *,
+        candidate_only: bool = False,
     ) -> None:
         """把一次 Provider 调用的结果（dict 或异常）落到 task / shot / 账本。
 
@@ -4113,7 +4146,7 @@ class DramaService:
             task["frames"] = [video_url] if video_url else []
             task["picked"] = 0 if video_url else None
             if shot is not None and video_url:
-                adopted = add_take(shot, payload, provider)
+                adopted = add_take(shot, payload, provider, candidate_only=candidate_only)
                 task["picked"] = 0 if adopted else None
                 if adopted:
                     self._remember_media(shot, video_url, "video")
@@ -4190,6 +4223,35 @@ class DramaService:
         self._assert_conservation(s)
         self._media(c, outcome, task["projectId"])
 
+    def _apply_video_worker_results(self, c: dict[str, Any], state: dict[str, Any]) -> None:
+        """The API owns business state and the Worker writes only execution checkpoints."""
+        owner = c["owner"]
+        tasks = {task["id"]: task for task in state["tasks"]}
+        projects = {project["id"]: project for project in state["projects"]}
+        for work in self.store.completed_video_work(owner):
+            task = tasks.get(work["task"])
+            if task is None or task["idem"] != work["ticket"]:
+                continue
+            outcome = json.loads(work["worker_result"])
+            if error := outcome.get("error"):
+                result = AppError(error["code"], error["message"], error["status"])
+            else:
+                result = outcome["result"]
+                url = (result.get("payload") or {}).get("video_url", "")
+                if not self.media_store.path_for_url(owner, url):
+                    result = AppError("drama_generation_held", "本地视频不可用，请取回原任务", 502)
+            project = projects.get(task["projectId"])
+            shot = next(
+                (s for s in (project or {}).get("shots", []) if s["id"] == task["shotId"]), None
+            )
+            old_version = bool(
+                project
+                and shot
+                and task["videoInput"]["sourceVersion"] != self._video_source_version(project, shot)
+            )
+            self._finish_task(c, state, task, result, shot, candidate_only=old_version)
+            c.setdefault("completed_video_work", []).append((task["id"], task["idem"]))
+
     def _live_asset_ids(self, state: dict[str, Any]) -> frozenset[str]:
         """当前仍被业务引用的 asset_id：清理素材时这些文件一律保留。
 
@@ -4208,6 +4270,10 @@ class DramaService:
         就是用户点一下按钮丢掉正在用的成片。
         """
         urls: set[str] = set()
+        urls.update(t["workerAsset"] for t in state.get("tasks", []) if t.get("workerAsset"))
+        for task in state.get("tasks", []):
+            if (task.get("videoInput") or {}).get("worker") and not task["settled"]:
+                urls.add(task["videoInput"]["frame"])
         urls.update(job["url"] for job in state.get("musicJobs", []) if job["status"] == "ready")
         for item in state.get("uploads", []):
             urls.add(str((item or {}).get("url") or ""))
@@ -5341,6 +5407,14 @@ class DramaService:
                 )
                 if quality == "preview":
                     req["quality"] = "preview"
+                worker_input = {}
+                if self.external_video_worker and media_name == "comfyui":
+                    worker_input = {
+                        "worker": True,
+                        "sourceVersion": self._video_source_version(proj, source),
+                        "references": reference_plan(proj["assets"], source),
+                        "profile": getattr(prov, "active_video_profile", ""),
+                    }
                 s["tasks"].append(
                     {
                         "id": _uid("T"),
@@ -5354,6 +5428,7 @@ class DramaService:
                             "ratio": proj["ratio"],
                             "currentFrame": source.get("imageUrl"),
                             "token": token,
+                            **worker_input,
                         },
                         "state": "queued",
                         "percent": 0,
@@ -5378,6 +5453,7 @@ class DramaService:
             #   首趟：选一条 queued -> 标 in_flight 落库 -> 出网（锁外）
             #   续跑：回放结果 -> 写回镜头产物 -> 按既有预占/结算/退还规则结算
             # 不再有「percent += 22 然后写死 frames = numeric*7+i」的本地模拟。
+            self._apply_video_worker_results(c, s)
             provider_name = media_name
             self._settle_legacy_tasks(s, provider_name)
             # 待确认积分自动结算：带上游任务编号的 pending_review 凭据问一次解析器，
@@ -5407,11 +5483,17 @@ class DramaService:
             if any(t["state"] == "in_flight" for t in s["tasks"]):
                 return True
             task = next(
-                (t for t in s["tasks"] if t["state"] in ("queued", "running") and not t["settled"]),
+                (
+                    t
+                    for t in s["tasks"]
+                    if t["state"] in ("queued", "running")
+                    and not t["settled"]
+                    and not (t.get("videoInput") or {}).get("worker")
+                ),
                 None,
             )
             if task is None:
-                return False
+                return any(t["state"] in ("queued", "running") for t in s["tasks"])
             task["state"] = "in_flight"
             task["percent"] = 0
             task["note"] = (
@@ -5553,6 +5635,15 @@ class DramaService:
             task = next((t for t in s["tasks"] if t["id"] == arg(0)), _MISSING)
             if task is None:
                 _fail("task_missing", "任务不存在", 404)
+            if (task.get("videoInput") or {}).get("worker"):
+                if task["state"] in ("running", "succeeded"):
+                    return None
+                if task["state"] != "held":
+                    _fail("not_retryable", "原任务不可继续；重新生成需要发起新请求", 409)
+                if not task.get("canRecover") or media_name != "comfyui":
+                    _fail("job_unknown", "缺少可核对的原任务凭证，请查看待核对记录", 409)
+                task.update(state="running", percent=0, note="已排队查询原任务结果")
+                return None
             if task["state"] == "held" and task.get("sourceProvider") == "comfyui":
                 receipt = self.store.render_receipt(c["owner"], task)
                 if (
@@ -6109,11 +6200,16 @@ class DramaService:
                     409,
                 )
             # 导出要求所有镜头齐备，即使旧版合成已为其中一部分写出文件。
-            missing = [x for x in proj["shots"] if not x.get("videoUrl")]
+            missing = [
+                str(number)
+                for number, shot in enumerate(proj["shots"], 1)
+                if not self.media_store.path_for_url(c["owner"], str(shot.get("videoUrl") or ""))
+            ]
             if missing:
                 _fail(
                     "film_incomplete",
-                    f"还有 {len(missing)} / {len(proj['shots'])} 个镜头没有视频轨，成片里不包含它们："
+                    f"还有 {len(missing)} / {len(proj['shots'])} 个镜头缺少可用视频"
+                    f"（第 {'、'.join(missing)} 镜）。"
                     "请先为这些镜头执行「图生视频」并重新合成，或删除不需要的镜头后再导出。",
                     409,
                 )
@@ -6133,6 +6229,8 @@ class DramaService:
                     "现有成片不再对应当前内容。请在时间线重新执行「预览成片（合成）」后再导出。",
                     409,
                 )
+            if film.get("composedClips", len(proj["shots"])) != len(proj["shots"]):
+                _fail("film_incomplete", "当前成片文件未合成全部镜头，请重新合成后再导出", 409)
             offline = media_name == "mock"
             actual_res, actual_duration = self._film_file_spec(c["owner"], str(film_url))
             record = {
@@ -6243,16 +6341,23 @@ class DramaService:
         if name == "preview-film":
             proj = need_project()
             item = prov.preview_film(proj, owner=c["owner"])
+            signature = item.pop("_input_signature", None) or self._film_signature(proj)
             # 成片地址必须挂到**项目**上，不能只留在 lastResult 里。
             # 实测：合成成功、再点一次剧本医生或试听，导出就报「尚未合成成片」——
             # 因为 lastResult 是单槽的，被下一次动作覆盖了。
-            video_url = (item.get("payload") or {}).get("video_url")
+            payload = item.get("payload") or {}
+            video_url = payload.get("video_url")
             if video_url:
                 proj["film"] = {
                     "videoUrl": str(video_url),
                     "at": time.strftime("%m-%d %H:%M", time.localtime()),
                     # 合成输入的指纹：导出前据此判断成片是否仍对应当前分镜与音轨。
-                    "signature": self._film_signature(proj),
+                    "signature": signature,
+                    **(
+                        {"composedClips": payload["composed_clips"]}
+                        if "composed_clips" in payload
+                        else {}
+                    ),
                     "stale": False,
                     "previewOnly": any(shot_uses_preview_video(x) for x in proj["shots"]),
                 }

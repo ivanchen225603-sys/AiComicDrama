@@ -48,7 +48,9 @@ def input_record(request: dict[str, Any]) -> dict[str, Any]:
     return record
 
 
-def add_take(shot: dict[str, Any], payload: dict[str, Any], provider: str) -> bool:
+def add_take(
+    shot: dict[str, Any], payload: dict[str, Any], provider: str, *, candidate_only: bool = False
+) -> bool:
     """First formal output fills an empty timeline. Previews and subsequent takes stay candidates."""
     url = payload["video_url"]
     takes = shot.setdefault("videoTakes", [])
@@ -74,7 +76,8 @@ def add_take(shot: dict[str, Any], payload: dict[str, Any], provider: str) -> bo
             entry["quality"] = "preview"
         takes.append(entry)
     if (
-        preview
+        candidate_only
+        or preview
         or shot.get("videoUrl")
         or (
             payload.get("videoInput", {}).get("currentFrame") is not None

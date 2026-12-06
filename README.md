@@ -207,6 +207,22 @@ node --test tests/test_ui_state.mjs
 
 ## 测试怎么跑
 
+单镜恢复验收可独立运行，需要 FFmpeg 和 ffprobe。测试使用本机模拟 ComfyUI，
+会结束并重启真实 Worker 进程，核对原单提交次数、积分流水、其余镜头的素材哈希，
+并读取导出文件中的 8 个镜头。
+
+```sh
+python -m pytest -s tests/test_video_worker.py
+```
+
+自托管部署启用 `COMIC_DRAMA_EXTERNAL_VIDEO_WORKER=true` 后，新建的 ComfyUI 视频任务
+由独立 Worker 执行。它与 API 使用同一份 `.env`、数据目录和素材目录。
+API 继续通过 `tick` 将 Worker 结果、任务状态和积分结算一并落库。
+
+```sh
+python -m comicdrama.video_worker
+```
+
 `sh
 python -m pytest                       # 全套单元/集成（约 2 分钟，全部离线）
 node --test tests/test_ui_state.mjs    # 前端状态机与渲染（53 条）

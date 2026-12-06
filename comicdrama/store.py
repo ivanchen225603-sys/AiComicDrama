@@ -503,7 +503,7 @@ def _history_of(value: Any) -> list[Any]:
 # 库结构版本，写在 SQLite 的 `PRAGMA user_version` 里。
 # 1 = 引入版本号之前、靠 `_migrate` 逐列补齐的结构；2 = 引入版本号。
 # 以后改结构：在 `_migrate` 里加无损、可重复执行的升级步骤，再把这个数字加一。
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 SHOT_PRODUCTION_FIELDS = (
     "propBeats",
     "referenceNeeds",
@@ -599,6 +599,11 @@ class DramaStore:
         逐列检查，缺一补一，全部带默认值，因此对老数据是无损的。
         """
         additions: dict[str, list[tuple[str, str]]] = {
+            "drama_video_jobs": [
+                ("worker_token", "TEXT NOT NULL DEFAULT ''"),
+                ("worker_until", "REAL NOT NULL DEFAULT 0"),
+                ("worker_result", "TEXT NOT NULL DEFAULT ''"),
+            ],
             "drama_ledger": [("retired_cost", "INTEGER NOT NULL DEFAULT 0")],
             "drama_owner_state": [("credit_limits", "TEXT NOT NULL DEFAULT '{}'")],
             "drama_assets": [
@@ -736,6 +741,8 @@ class DramaStore:
         if not row:
             return None
         receipt = json.loads(row[0])
+        if not receipt:
+            return None
         if receipt.get("project") != task.get("projectId") or receipt.get("shot") != task.get(
             "shotId"
         ):
@@ -745,6 +752,17 @@ class DramaStore:
     def checkpoint_render(self, owner: str, task: dict[str, Any], receipt: dict[str, Any]) -> None:
         key = (owner, task["id"], task["idem"])
         receipt = {**receipt, "project": task["projectId"], "shot": task["shotId"]}
+        if token := task.get("_workerToken"):
+
+            def write(db: sqlite3.Connection) -> None:
+                self.check_video_lease(db, key, token)
+                db.execute(
+                    "UPDATE drama_video_jobs SET receipt=? WHERE owner=? AND task=? AND ticket=?",
+                    (_j(receipt), *key),
+                )
+
+            self.run(write)
+            return
         if not receipt.get("job"):
             try:
                 self.run(
@@ -770,12 +788,108 @@ class DramaStore:
     def checkpoint_render_progress(
         self, owner: str, task: dict[str, Any], progress: dict[str, Any]
     ) -> None:
-        self.run(
-            lambda db: db.execute(
+        key = (owner, task["id"], task["idem"])
+
+        def write(db: sqlite3.Connection) -> None:
+            if token := task.get("_workerToken"):
+                self.check_video_lease(db, key, token)
+            db.execute(
                 "UPDATE drama_video_jobs SET receipt=json_set(receipt,'$.progress',json(?)) "
                 "WHERE owner=? AND task=? AND ticket=?",
-                (_j(progress), owner, task["id"], task["idem"]),
+                (_j(progress), *key),
             )
+
+        self.run(write)
+
+    def claim_video_work(self, token: str, lease_seconds: float) -> sqlite3.Row | None:
+        # The receipt is keyed by the original attempt; a new lease never changes that key.
+        def claim(db: sqlite3.Connection) -> sqlite3.Row | None:
+            now = time.time()
+            row = db.execute(
+                """SELECT t.owner, t.id, t.idem, COALESCE(j.worker_token, '') AS prior_token
+                   FROM drama_tasks t LEFT JOIN drama_video_jobs j
+                   ON (j.owner,j.task,j.ticket)=(t.owner,t.id,t.idem)
+                   WHERE t.kind='video' AND t.source_provider='comfyui' AND t.settled=0
+                   AND t.state IN ('queued','running') AND json_extract(t.video_input,'$.worker')=1
+                   AND COALESCE(j.worker_result,'')='' AND COALESCE(j.worker_until,0)<=?
+                   ORDER BY t.rowid LIMIT 1""",
+                (now,),
+            ).fetchone()
+            if row:
+                db.execute(
+                    """INSERT INTO drama_video_jobs(owner,task,ticket,receipt,worker_token,worker_until)
+                       VALUES(?,?,?,'{}',?,?) ON CONFLICT(owner,task,ticket) DO UPDATE
+                       SET worker_token=excluded.worker_token,worker_until=excluded.worker_until""",
+                    (row["owner"], row["id"], row["idem"], token, now + lease_seconds),
+                )
+            return row
+
+        return self.run(claim)
+
+    @staticmethod
+    def check_video_lease(
+        db: sqlite3.Connection,
+        key: tuple[str, str, str],
+        token: str,
+    ) -> None:
+        from .errors import AppError
+
+        row = db.execute(
+            """SELECT 1 FROM drama_video_jobs j JOIN drama_tasks t
+               ON (j.owner,j.task,j.ticket)=(t.owner,t.id,t.idem)
+               WHERE (j.owner,j.task,j.ticket)=(?,?,?) AND j.worker_token=?
+                 AND j.worker_until>? AND j.worker_result=''
+                 AND t.state IN ('queued','running') AND t.settled=0""",
+            (*key, token, time.time()),
+        ).fetchone()
+        if not row:
+            raise AppError("video_lease_lost", "镜头任务租约已失效", 409)
+
+    def renew_video_lease(
+        self,
+        key: tuple[str, str, str],
+        token: str,
+        lease_seconds: float,
+    ) -> None:
+        def renew(db: sqlite3.Connection) -> None:
+            self.check_video_lease(db, key, token)
+            db.execute(
+                "UPDATE drama_video_jobs SET worker_until=? WHERE (owner,task,ticket)=(?,?,?)",
+                (time.time() + lease_seconds, *key),
+            )
+
+        self.run(renew)
+
+    def finish_video_work(
+        self,
+        key: tuple[str, str, str],
+        token: str,
+        outcome: dict[str, Any],
+    ) -> None:
+        def finish(db: sqlite3.Connection) -> None:
+            self.check_video_lease(db, key, token)
+            db.execute(
+                "UPDATE drama_video_jobs SET worker_result=? WHERE (owner,task,ticket)=(?,?,?)",
+                (_j(outcome), *key),
+            )
+
+        self.run(finish)
+
+    @staticmethod
+    def clear_video_work(db: sqlite3.Connection, owner: str, task: str, ticket: str) -> None:
+        db.execute(
+            "UPDATE drama_video_jobs SET worker_token='',worker_until=0,worker_result='' "
+            "WHERE (owner,task,ticket)=(?,?,?)",
+            (owner, task, ticket),
+        )
+
+    def completed_video_work(self, owner: str) -> list[sqlite3.Row]:
+        return self._fetch(
+            """SELECT j.task,j.ticket,j.worker_result FROM drama_video_jobs j JOIN drama_tasks t
+               ON (j.owner,j.task,j.ticket)=(t.owner,t.id,t.idem)
+               WHERE j.owner=? AND j.worker_result<>'' AND t.state IN ('queued','running')
+                 AND t.settled=0""",
+            (owner,),
         )
 
     def read(self, fn: Callable[[sqlite3.Connection], T]) -> T:
@@ -1105,7 +1219,9 @@ class DramaStore:
                 "upstreamTaskId": t["upstream_job_id"] or t["upstream_task_id"],
                 "canRecover": bool(t["has_receipt"]),
                 "remoteProgress": (
-                    _loads(t["remote_progress"], None) if t["state"] == "in_flight" else None
+                    _loads(t["remote_progress"], None)
+                    if t["state"] == "in_flight" or t["worker_token"]
+                    else None
                 ),
                 "note": t["note"],
                 "createdAt": t["created_at"],
@@ -1123,12 +1239,17 @@ class DramaStore:
                 "kind": t["kind"],
                 "candidates": t["candidates"],
                 "videoInput": _loads(t["video_input"], {}),
+                "workerClaimed": bool(t["worker_token"]),
+                "workerAsset": t["worker_asset"],
             }
             for t in db.execute(
                 """SELECT t.*, json_extract(j.receipt,'$.job') AS upstream_job_id,
                           json_extract(j.receipt,'$.job') IS NOT NULL
                             OR json_extract(j.receipt,'$.marker') IS NOT NULL AS has_receipt,
-                          json_extract(j.receipt,'$.progress') AS remote_progress
+                          json_extract(j.receipt,'$.progress') AS remote_progress,
+                          j.worker_token,
+                          json_extract(NULLIF(j.worker_result,''),'$.result.payload.video_url')
+                            AS worker_asset
                    FROM drama_tasks t LEFT JOIN drama_video_jobs j
                    ON j.owner=t.owner AND j.task=t.id AND j.ticket=t.idem
                    AND t.source_provider='comfyui'
@@ -1432,6 +1553,18 @@ class DramaStore:
                 )
             ):
                 raise ValueError("任务的视频输入快照无效")
+            if source.get("worker"):
+                if (
+                    task.get("kind") != "video"
+                    or task.get("sourceProvider") != "comfyui"
+                    or not isinstance(source.get("sourceVersion"), str)
+                    or not isinstance(source.get("references"), list)
+                    or not isinstance(source.get("profile"), str)
+                ):
+                    raise ValueError("Worker 视频任务缺少有效的输入版本")
+                if task.get("state") in ("queued", "running", "in_flight"):
+                    task["state"] = "held"
+                    task["note"] = "导入的任务可能已有上游订单，需核对原任务"
             for key in ("reserve", "cost"):
                 value = task.get(key, 0)
                 if not isinstance(value, int) or isinstance(value, bool) or value < 0:
@@ -1765,6 +1898,17 @@ class DramaStore:
         业务规则确实在服务端执行，同时避免为每个动作重复写一套 SQL。
         数组顺序与 rowid 顺序一一对应，所以 unshift / append 的差异不会丢。
         """
+        from .errors import AppError
+
+        tasks = {(t.get("id"), t.get("idem")): t.get("state") for t in doc.get("tasks", [])}
+        for work in db.execute(
+            """SELECT t.id,t.idem,t.state FROM drama_tasks t JOIN drama_video_jobs j
+               ON (j.owner,j.task,j.ticket)=(t.owner,t.id,t.idem)
+               WHERE t.owner=? AND j.worker_token<>'' AND t.state IN ('queued','running')""",
+            (owner,),
+        ):
+            if tasks.get((work["id"], work["idem"])) != work["state"]:
+                raise AppError("video_task_in_progress", "镜头任务已认领，请等待结果或复核", 409)
         pids = [
             r["id"] for r in db.execute("SELECT id FROM drama_projects WHERE owner=?", (owner,))
         ]

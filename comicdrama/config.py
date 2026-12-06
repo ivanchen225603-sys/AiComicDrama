@@ -124,6 +124,7 @@ class Settings(BaseSettings):
     drama_daily_cap: int = Field(500, ge=0, le=100000)
     # 服务端自动推进生成任务，前端不必反复触发。
     drama_autopump: bool = True
+    drama_external_video_worker: bool = False
     drama_pump_seconds: float = Field(2.0, ge=0.2, le=60)
     # 每个账号的素材空间上限（MB，0 = 不限）。
     drama_media_quota_mb: int = Field(0, ge=0, le=102400)

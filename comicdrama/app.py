@@ -111,6 +111,7 @@ def _build_service(settings: Settings, admins: frozenset[str]) -> DramaService:
         admins=admins,
         daily_cap=settings.drama_daily_cap,
         autopump=settings.drama_autopump,
+        external_video_worker=settings.drama_external_video_worker,
         pump_seconds=settings.drama_pump_seconds,
         asset_wait_seconds=settings.drama_media_timeout,
         media_quota=settings.drama_media_quota_mb * 1024 * 1024,
