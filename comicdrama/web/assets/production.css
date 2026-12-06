@@ -25,6 +25,9 @@
 .continuity-summary summary { cursor: pointer; font-weight: 550; }
 .continuity-summary ul { padding-left: 20px; line-height: 1.8; }
 .production-note { border-inline-start: 3px solid var(--brand); background: rgba(255,179,68,.06); }
+.storyboard-recovery, .shot-recovery { margin-block: 10px; }
+.shot-recovery .hint { overflow-wrap: anywhere; }
+.shot-recovery h3, .shot-recovery p { margin-block: 5px; }
 .editing-tracks .track { min-width: 520px; gap: 0; }
 .editing-tracks .track-body { display: flex; flex: 1; min-width: 0; }
 .editing-tracks .track-body > * { min-width: 0; padding: 0; }

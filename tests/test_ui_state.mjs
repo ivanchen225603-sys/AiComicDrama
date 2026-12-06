@@ -1595,6 +1595,97 @@ test('ComfyUI 关键帧待复核可查原任务，服务器确认后才提示积
   assert.match(toasts.join(' '), /冻结积分已退回/);
 });
 
+test('分镜区分继续原任务、待核对和待采用，连续点击只查询一次原任务', async () => {
+  const app = harness(), p = app.project();
+  const shot = p.shots[4], candidate = '/api/v1/drama/assets/0000000000000050';
+  app.DB.datasource = 'server';
+  app.remote.ready = true;
+  app.DB.ui.selectedShot = shot.id;
+  p.shots.forEach((item, i) => {
+    item.videoUrl = i === 4 ? '' : '/api/v1/drama/assets/0000000000000001';
+  });
+  const task = {
+    id:'worker-held', projectId:p.id, shotId:shot.id, kind:'video', sourceProvider:'comfyui',
+    state:'held', canRecover:true, upstreamTaskId:'prompt-original', reserve:360,
+    videoInput:{worker:true}, note:'下载失败 <img src=x onerror=fail()>',
+  };
+  app.DB.tasks = [task, {...task, projectId:'other-project', id:'outside-task'}];
+  const panel = () => app.pages.storyboard(p).match(/<section class="shot-recovery notice">[\s\S]*?<\/section>/)?.[0];
+  let board = app.pages.storyboard(p);
+  assert.match(board, /7\/8 镜已有正式视频/);
+  assert.match(board, /第 5 镜 · 继续原任务/);
+  assert.match(panel(), /prompt-original[\s\S]*冻结 360 积分[\s\S]*data-act="continue-shot-video" data-id="worker-held"/);
+  assert.doesNotMatch(panel(), /<img src=x|outside-task|data-act="retry-task"/);
+  app.DB.ui.storyboardView = 'wall';
+  assert.match(app.pages.storyboard(p), /<span class="tag">继续原任务<\/span>/);
+  app.DB.ui.storyboardView = 'monitor';
+
+  let resolveQuery;
+  const calls = [];
+  app.remote.action = (name, args, projectId) => {
+    calls.push([name, [...args], projectId]);
+    return new Promise(resolve => { resolveQuery = resolve; });
+  };
+  app.render = () => {};
+  app.ensureTicker = () => {};
+  app.toast = () => {};
+  const button = {disabled:false};
+  const request = app.ACTIONS['continue-shot-video'](button, {id:task.id});
+  assert.equal(button.disabled, true);
+  await app.ACTIONS['continue-shot-video'](button, {id:task.id});
+  assert.deepEqual(calls, [['retryTask', [task.id], p.id]]);
+  resolveQuery();
+  await request;
+  assert.equal(button.disabled, false);
+
+  task.state = 'running';
+  assert.match(panel(), /正在查询原任务/);
+  assert.doesNotMatch(panel(), /data-act="continue-shot-video"/);
+  task.state = 'held';
+  task.upstreamTaskId = null; // A marker alone is insufficient to offer original-order continuation.
+  assert.match(panel(), /待核对/);
+  assert.doesNotMatch(panel(), /continue-shot-video|retry-task/);
+  await assert.rejects(app.ACTIONS['continue-shot-video'](button, {id:task.id}), /原任务状态已变化/);
+  assert.equal(calls.length, 1);
+
+  task.state = 'succeeded';
+  task.picked = null;
+  task.frames = [candidate];
+  shot.videoTakes = [{url:candidate}];
+  assert.match(panel(), /待采用[\s\S]*data-act="video-takes"[^>]+data-url="[^"]+0050"/);
+  assert.doesNotMatch(panel(), /continue-shot-video|retry-task/);
+  shot.videoSelections = [{url:candidate, action:'reject'}];
+  assert.equal(panel(), undefined);
+  shot.videoSelections = [];
+  shot.videoUrl = candidate;
+  assert.equal(panel(), undefined);
+  board = app.pages.storyboard(p);
+  assert.match(board, /data-act="review-take" data-kind="video"/);
+});
+
+test('恢复候选链接打开原任务产物，过期链接不会打开生成表单', () => {
+  const nodes = new Map(), player = {pause(){},load(){}};
+  const app = harness(nodes, {document:{querySelector(selector){
+    if(selector === '#take-player') return player;
+    return element();
+  }}});
+  const shot = app.project().shots[0];
+  const first = 'current.mp4', recovered = 'recovered.mp4';
+  shot.videoUrl = first;
+  shot.videoTakes = [{url:first},{url:recovered}];
+  nodes.set('take-frame-check', {querySelector:() => ({checked:false})});
+  let modal, requested = 0;
+  app.openModal = cfg => { modal = cfg; };
+  app.openTakeRequest = () => { requested += 1; };
+  app.toast = () => {};
+  app.ACTIONS['video-takes'](null, {id:shot.id, url:recovered});
+  assert.equal(player.src, recovered);
+  assert.match(modal.body, /data-index="1" aria-pressed="true"/);
+  shot.videoTakes = [];
+  app.ACTIONS['video-takes'](null, {id:shot.id, url:recovered});
+  assert.equal(requested, 0);
+});
+
 test('真实任务计时只读服务端状态，手工推进模式也等待真回包', async () => {
   const app = harness(), p = app.project();
   app.DB.datasource = 'server'; app.remote.ready = true;

@@ -130,7 +130,14 @@
     metadata();showClip("take",0,false);
   }
   A.openVideoTakes=open;
-  A.ACTIONS["video-takes"]=function(el,d){open(d.id);return false;};
+  A.ACTIONS["video-takes"]=function(el,d){
+    var item=shot(d.id);
+    if(!item || (d.url && !candidates(item).some(function(t){return t.url===d.url;}))){
+      A.toast("候选状态已变化，请查看当前分镜");
+      return false;
+    }
+    open(d.id,d.url);return false;
+  };
   A.ACTIONS["context-take"]=function(){session.context=true;showClip("prev",0,true);return false;};
   A.ACTIONS["switch-take"]=function(el,d){
     var s=session,i=Number(d.index),v=player(), play=!v.paused;

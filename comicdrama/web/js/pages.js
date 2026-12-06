@@ -600,6 +600,54 @@ function selfCheckCard(){
     return "assets/harbor/0" + match[1] + ".webp";
   }
 
+  function isWorkerVideoTask(task){
+    return task.kind === "video" && isComfyTask(task) && !!(task.videoInput || {}).worker;
+  }
+  A.canContinueShotVideo = function(task){
+    return !!task && isWorkerVideoTask(task) && task.state === "held" && task.canRecover && !!task.upstreamTaskId;
+  };
+  function shotRecovery(tasks, shot){
+    var recent = tasks.filter(function(task){return task.shotId === shot.id;}).reverse();
+    var pending = recent.find(function(task){return ["held","queued","running"].includes(task.state);});
+    if(pending && pending.state === "held"){
+      return {label:A.canContinueShotVideo(pending) ? "继续原任务" : "待核对", task:pending};
+    }
+    if(pending && pending.state === "running"){
+      return {label:"继续原任务", task:pending};
+    }
+    if(pending) return null;
+    var candidate = recent.find(function(task){
+      var url = A.taskVideoUrl(task);
+      return url && task.picked == null && url !== shot.videoUrl
+        && (shot.videoTakes || []).some(function(take){return take.url === url;})
+        && !(shot.videoSelections || []).some(function(event){return event.url === url;});
+    });
+    return candidate ? {label:"待采用", task:candidate, url:A.taskVideoUrl(candidate)} : null;
+  }
+  function recoveryPanel(recovery, shotId){
+    if(!recovery) return "";
+    var task = recovery.task;
+    var body = "";
+    if(recovery.label === "待采用"){
+      body = '<p>当前采用版保持原样。确认恢复候选后，请审看所采用的版本。</p>'
+        + '<button class="btn sm accent" data-act="video-takes" data-id="' + A.esc(shotId)
+        + '" data-url="' + A.esc(recovery.url) + '">查看恢复候选</button>';
+    }else if(recovery.label === "待核对"){
+      body = '<p>尚未确认上游是否接单。核对完成前保留本次预占。</p>';
+    }else if(task.state === "running"){
+      body = '<p role="status">正在查询原任务并取回素材。</p>';
+    }else{
+      body = '<p>沿用原回执取回素材，本次预占继续有效。</p>'
+        + '<button class="btn sm accent" data-act="continue-shot-video" data-id="' + A.esc(task.id)
+        + '">继续原任务</button>';
+    }
+    var info = '<div class="hint"><code>' + A.esc(task.upstreamTaskId || task.id) + '</code>'
+      + (recovery.label === "待采用" ? ' · 已结算' : task.reserve > 0 ? ' · 已冻结 ' + A.esc(task.reserve) + ' 积分' : '') + '</div>';
+    return '<section class="shot-recovery notice"><h3>' + recovery.label + '</h3>'
+      + info + (task.state === "held" && task.note ? '<p class="hint">' + A.esc(shortNote(task.note)) + '</p>' : '')
+      + body + '</section>';
+  }
+
   A.pages.storyboard = function(p){
     var hasScript = !!p.script.layers.body.trim();
     var isWall = !!(A.DB.ui && A.DB.ui.storyboardView === "wall");
@@ -616,6 +664,18 @@ function selfCheckCard(){
         : '<button class="btn primary" data-act="nav" data-page="script">去写剧本</button>');
 
     var s = A.shotById(p, A.DB.ui.selectedShot) || p.shots[0];
+    var workerTasks = A.DB.datasource === "server" ? projectTasks(p.id).filter(isWorkerVideoTask) : [];
+    var recovery = new Map(p.shots.map(function(shot){return [shot.id, shotRecovery(workerTasks, shot)];}));
+    var selectedRecovery = recovery.get(s.id);
+    var attention = p.shots.find(function(shot){return recovery.get(shot.id);});
+    var subtitle = p.shots.length + " 个镜头 · " + totalDur(p) + " 秒";
+    if(attention){
+      var ready = p.shots.filter(function(shot){return shot.videoUrl && !A.shotUsesPreviewVideo(shot);}).length;
+      subtitle = ready + "/" + p.shots.length + " 镜已有正式视频";
+    }
+    var recoveryJump = attention ? '<div class="notice storyboard-recovery">'
+      + '<button type="button" class="btn sm" data-act="open-shot-monitor" data-id="' + A.esc(attention.id)
+      + '">第 ' + (p.shots.indexOf(attention) + 1) + ' 镜 · ' + recovery.get(attention.id).label + '</button></div>' : '';
     var warns = A.continuityWarnings(p);
     var warnsBar = warns.length ? '<details class="continuity-summary"><summary>连续性提示 · ' + warns.length + ' 条</summary><ul>'
       + warns.map(function(w){return '<li>' + A.esc(w) + '</li>';}).join("") + '</ul></details>' : "";
@@ -640,16 +700,17 @@ function selfCheckCard(){
           + '</button>'
           + '<div class="wall-body">'
           + '<div class="wall-tags"><span class="tag gray">' + A.esc(shot.size || "—") + '</span><span class="tag gray">' + A.esc(shot.move || "—") + '</span>'
-          + (shot.videoUrl ? '<span class="tag">已出视频</span>' : '') + '</div>'
+          + (recovery.get(shot.id) ? '<span class="tag">' + recovery.get(shot.id).label + '</span>'
+            : shot.videoUrl ? '<span class="tag">已出视频</span>' : '') + '</div>'
           + '<p class="wall-desc" title="' + A.esc(shot.desc || "") + '">' + A.esc(shot.desc || "暂无画面描述") + '</p>'
           + '<div class="btnbar tight">'
           + '<button type="button" class="btn sm" data-act="open-shot-monitor" data-id="' + sid + '">精修</button>'
           + '<button type="button" class="btn sm" data-act="toggle-shot-lock" data-id="' + sid + '">' + (shot.state === "locked" ? "解锁" : "锁定") + '</button>'
-          + '<button type="button" class="btn sm accent" data-act="goto-generate-shot" data-id="' + sid + '">生成</button>'
+          + (recovery.get(shot.id) ? '' : '<button type="button" class="btn sm accent" data-act="goto-generate-shot" data-id="' + sid + '">生成</button>')
           + '</div></div></article>';
       }).join("");
-      return A.pageHead("分镜", p.shots.length + " 个镜头 · " + totalDur(p) + " 秒", tools)
-        + warnsBar + '<div class="storyboard-wall ' + wallRatio + '">' + wall + '</div>';
+      return A.pageHead("分镜", subtitle, tools)
+        + recoveryJump + warnsBar + '<div class="storyboard-wall ' + wallRatio + '">' + wall + '</div>';
     }
     var idx = p.shots.indexOf(s);
     var id = A.esc(s.id);
@@ -669,7 +730,8 @@ function selfCheckCard(){
         + '" aria-pressed="' + (s === shot) + '" title="' + A.esc(shot.desc) + '"><span class="take-meta"><b>'
         + String(i + 1).padStart(2, "0") + '</b><small>' + A.esc(shot.dur) + 's</small></span>'
         + (src ? '<img src="' + A.esc(src) + '" alt="" loading="lazy">' : '<span class="take-empty">' + A.icon("film") + '</span>')
-        + '<small>' + A.esc(busy ? "生成中" : shot.imageUrl ? (A.reviewFor(shot,"image") || {}).decision || "首帧待审" : shot.size) + '</small></button>';
+        + '<small>' + A.esc(recovery.get(shot.id) ? recovery.get(shot.id).label
+          : busy ? "生成中" : shot.imageUrl ? (A.reviewFor(shot,"image") || {}).decision || "首帧待审" : shot.size) + '</small></button>';
     }).join("");
     function reviewButton(kind,label){
       var r=A.reviewFor(s,kind);
@@ -690,8 +752,8 @@ function selfCheckCard(){
       return '<button class="btn sm" aria-label="' + label + '" data-act="select-shot" '
         + (neighbor ? 'data-id="' + A.esc(neighbor.id) + '"' : 'disabled') + '>' + (offset < 0 ? '‹' : '›') + '</button>';
     }
-    return A.pageHead("分镜", p.shots.length + " 个镜头 · " + totalDur(p) + " 秒", tools)
-      + warnsBar
+    return A.pageHead("分镜", subtitle, tools)
+      + recoveryJump + warnsBar
       + '<div class="director"><div class="cut-column"><section class="monitor" aria-label="镜头预览"><div class="monitor-image">'
       + media + '</div>' + videoChecks + '<div class="monitor-bar"><button class="btn sm" data-act="preview-board" data-id="' + id + '">'
       + (A.boardPlaying ? "暂停" : "连播分镜") + '</button><b>镜头 ' + number + '</b><span>'
@@ -703,15 +765,16 @@ function selfCheckCard(){
       + A.icon("film") + '镜头 ' + number + '</h1><div>' + selectNeighbor(-1,"上一镜") + selectNeighbor(1,"下一镜") + '</div></div>'
       + A.kv([["时长", s.dur + " 秒"], ["景别", s.size], ["运镜", s.move], ["角色 / 场景", (s.refs || []).map(function(r){return r.replace(/^@[^:]*:/,"");}).join(" · ") || "—"],
                ["状态", A.isBusy(p.id,"shot",s.id) ? "生成中" : A.pill(s.state), true]])
+      + recoveryPanel(selectedRecovery, s.id)
       + (shotReview?'<h3>逐镜审看</h3><div class="btnbar tight">' +shotReview+'</div>'+notes+effort:'')
-      + (s.videoUrl || s.imageUrl ? '<div class="btnbar"><button class="btn sm" data-act="video-takes" data-id="'+id+'">候选选片'+(s.videoTakes && s.videoTakes.length?' · '+s.videoTakes.length:'')+'</button></div>' : '')
+      + (!selectedRecovery && (s.videoUrl || s.imageUrl) ? '<div class="btnbar"><button class="btn sm" data-act="video-takes" data-id="'+id+'">候选选片'+(s.videoTakes && s.videoTakes.length?' · '+s.videoTakes.length:'')+'</button></div>' : '')
       + A.shotReferencePanel(s)
       + (props?'<h3>道具连续性</h3>'+props:'')
       + '<h3>画面描述</h3><p>'  + A.esc(s.desc || "—") + '</p><h3>画面提示词</h3><p>' + A.esc(s.prompt || "—")
       + '</p><h3>台词</h3><p>' + A.esc(s.line || "无台词") + '</p>'
       + '<div class="btnbar"><button class="btn" data-act="edit-shot" data-id="' + id + '">编辑镜头</button>'
       + '<button class="btn" data-act="toggle-shot-lock" data-id="' + id + '">' + (s.state === "locked" ? "解锁" : "锁定") + '</button></div>'
-      + '<button class="btn primary render-shot" data-act="goto-generate-shot" data-id="' + id + '">' + A.icon("sparkle") + '生成画面</button>'
+      + (selectedRecovery ? '' : '<button class="btn primary render-shot" data-act="goto-generate-shot" data-id="' + id + '">' + A.icon("sparkle") + '生成画面</button>')
       + '<details class="shot-more"><summary>镜头管理</summary><div class="btnbar">'
       + '<button class="btn sm" data-act="insert-shot-before" data-id="' + id + '">在前面插入</button>'
       + '<button class="btn sm" data-act="move-shot" data-dir="-1" data-id="' + id + '"' + (idx === 0 ? ' disabled' : '') + '>前移</button>'

@@ -1129,6 +1129,23 @@
   };
   A.ACTIONS["inject-fault-task"] = function(el,d){ A.act.injectFault(d.id); };
   A.ACTIONS["release-held"] = function(el,d){ modalRelease(d.id); return false; };
+  var continuingVideoTasks = new Set();
+  A.ACTIONS["continue-shot-video"] = async function(el,d){
+    var t = A.DB.tasks.find(function(task){return task.id === d.id && task.projectId === A.DB.activeProjectId;});
+    if(continuingVideoTasks.has(d.id)) return false;
+    if(!A.remoteMode() || !A.canContinueShotVideo(t)) throw new Error("原任务状态已变化，请查看当前恢复状态");
+    continuingVideoTasks.add(d.id);
+    if(el) el.disabled = true;
+    try{
+      await serverAct("retryTask", [t.id], t.projectId, true);
+      A.ensureTicker();
+      A.toast("已排队查询原任务");
+    }finally{
+      continuingVideoTasks.delete(d.id);
+      if(el) el.disabled = false;
+    }
+    return false;
+  };
   /* 重试：failed 是「上游明确拒绝、未执行」，重试只是重新预占、没有二次上游费用；
      held 是「上游可能已经执行过」，再提交一次就是**第二次花上游的钱**，
      所以 held 必须先确认，并把代价写在按钮与弹窗里。 */
