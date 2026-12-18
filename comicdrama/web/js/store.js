@@ -206,6 +206,10 @@
     p.genre = f.genre || p.genre; p.style = f.style || p.style;
     p.ratio = f.ratio || p.ratio; p.eps = Number(f.eps) || 12;
     p.duration = Number(f.duration) || 90; p.budget = Number(f.budget) || 3000;
+    if(f.res){ p.res = f.res; }
+    else if(String(p.ratio).startsWith("16:9")){ p.res = "1920 × 1080 / 24fps"; }
+    else if(String(p.ratio).startsWith("1:1")){ p.res = "1080 × 1080 / 24fps"; }
+    else { p.res = "1080 × 1920 / 24fps"; }
     p.createdAt = A.now();
     /* 复制项目时示例内容保留为可编辑起点；新建项目给空骨架更贴近真实空态 */
     p.script.versions = [{id:"v1", label:"v1 · 草稿", layers:A.clone(p.script.layers), createdAt:A.now(), note:"新建"}];
@@ -250,10 +254,52 @@
       });
     });
     (p.exports || []).forEach(function(e){ e.id = A.uid("ex"); });
-    ["voices","subtitles"].forEach(function(k){
-      ((p.audio || {})[k] || []).forEach(function(x){ if(x.id) x.id = A.uid("t"); });
+    var voiceIds = new Map();
+    ((p.audio || {}).voices || []).forEach(function(v){
+      var oldId = v.id;
+      v.id = A.uid("t");
+      voiceIds.set(oldId,v.id);
+    });
+    ((p.audio || {}).subtitles || []).forEach(function(sub){
+      sub.id = A.uid("t");
+      if(voiceIds.has(sub.voiceId)) sub.voiceId = voiceIds.get(sub.voiceId);
     });
     A.DB.projects.push(p); A.DB.activeProjectId = p.id; A.save();
+    return p;
+  };
+  localActs.createNextEpisode = function(id){
+    var src = (id ? A.project(id) : A.project()) || null;
+    if(!src) throw new Error("项目不存在");
+    var nextEp = (Number(src.episode) || 1) + 1;
+    var assets = {characters:[], scenes:[], props:[]};
+    ["characters","scenes","props"].forEach(function(kind){
+      assets[kind] = A.clone((src.assets && src.assets[kind]) || []).map(function(a){
+        a.id = A.uid("a");
+        return a;
+      });
+    });
+    var voices = A.clone((src.audio && src.audio.voices) || []).map(function(v){
+      delete v.audio_url; delete v.candidates;
+      v.id = A.uid("vo");
+      return v;
+    });
+    var p = {
+      id:A.uid("p"), name:src.name, season:Number(src.season)||1, episode:nextEp,
+      episodeTitle:"第 " + nextEp + " 集", genre:src.genre||A.DEFAULT_SETTINGS.genre,
+      style:src.style||A.DEFAULT_SETTINGS.style, ratio:src.ratio||A.DEFAULT_SETTINGS.ratio,
+      eps:Math.max(Number(src.eps)||12, nextEp), duration:Number(src.duration)||90,
+      budget:Number(src.budget)||3000, res:src.res||A.DEFAULT_SETTINGS.res,
+      subtitleMode:src.subtitleMode||"soft", outputResolution:src.outputResolution||"source",
+      archived:false, createdAt:A.now(),
+      script:{layers:{logline:"",outline:"",body:""}, dirtySinceFreeze:false, frozenVersionId:null,
+        versions:[{id:A.uid("v"), label:"v1 · 草稿", layers:{logline:"",outline:"",body:""}, createdAt:A.now(), note:"新建"}]},
+      assets:assets, shots:[], frames:{}, timeline:{order:[], notes:[]},
+      audio:{voices:voices, subtitles:[], bgm:{name:"未设置", voiceLevel:100, bgmLevel:25, ambient:"无", url:"", uploadId:""}},
+      qa:[false,false,false,false], exports:[]
+    };
+    A.DB.projects.push(p); A.DB.activeProjectId = p.id;
+    A.DB.ui.selectedShot = null;
+    A.save();
     return p;
   };
   localActs.archiveProject = function(id){
@@ -291,6 +337,8 @@
     if(f.genre !== undefined) p.genre = f.genre;
     if(f.style !== undefined) p.style = f.style;
     if(f.ratio !== undefined) p.ratio = f.ratio;
+    if(f.season !== undefined) p.season = Math.max(1, Number(f.season)||1);
+    if(f.episode !== undefined) p.episode = Math.max(1, Number(f.episode)||1);
     p.eps = Math.max(1, Number(f.eps)||1);
     p.duration = Math.max(1, Number(f.duration)||1);
     p.budget = Math.max(1, Number(f.budget)||1);
@@ -435,10 +483,12 @@
     var p = A.project();
     var i = p.shots.map(function(s){return s.id;}).indexOf(id);
     if(i < 0) throw new Error("镜头不存在");
+    var oldWindows = timelineWindows(p);
     var shot = {id:A.uid("S"), dur:3, size:"中景", desc:"待补充画面描述", prompt:"",
       line:"", move:"固定镜头", refs:[], state:"draft", dirty:false};
     p.shots.splice(i, 0, shot);
     p.timeline.order = p.shots.map(function(s){return s.id;});
+    syncSubtitlesForWindows(p, oldWindows);
     A.DB.ui.selectedShot = shot.id;
     A.save();
     return shot;
@@ -477,35 +527,42 @@
     if(!s || (s.videoUrl||"")!==data.current) throw new Error("时间线的采用版已变化");
     var events=s.videoSelections||[], action=data.action, url=data.url;
     var prior=events.slice().reverse().find(function(e){return e.action!=="reject";});
-    if(typeof data.reason!=="string" || !data.reason.trim() || data.reason.length>600) throw new Error("请填写选片理由");
+    if(typeof data.reason!=="string" || data.reason.length>600) throw new Error("选片备注不能超过 600 字");
     if(action!=="undo" && !(s.videoTakes||[]).some(function(t){return t.url===url;}) && (s.mediaHistory||[]).some(function(h){return h.kind==="video" && h.url===url;})) s.videoTakes=(s.videoTakes||[]).concat([{url:url}]);
     if(action==="undo"){
       if(!prior || prior.action!=="adopt" || url!==prior.previous || s.videoUrl!==prior.url) throw new Error("采用记录已变化");
-    }else if(!["adopt","reject"].includes(action) || !(s.videoTakes||[]).some(function(t){return t.url===url;}) || url===s.videoUrl) throw new Error("请选择本镜候选");
+    }else if(!["adopt","reject"].includes(action) || !(s.videoTakes||[]).some(function(t){return t.url===url;}) || url===s.videoUrl) throw new Error("请选择本镜尚未采用的视频候选");
     var take=(s.videoTakes||[]).find(function(t){return t.url===url;});
     if(action==="adopt" && take.frame && take.frame!==s.imageUrl && data.acknowledgeFrame!==(s.imageUrl||"")) throw new Error("请先核对候选使用的不同首帧");
     if(action==="reject" && !["人物","手部动作","道具","运镜","连续性","其他"].includes(data.issue)) throw new Error("请选择弃用原因类别");
-    s.videoSelections=events.concat([{action:action,url:url,previous:s.videoUrl,reason:data.reason.trim(),issue:action==="reject"?data.issue:""}]);
+    var defaultReason=action==="reject"?data.issue:action==="undo"?"撤回上次采用":"采用此版";
+    var reason=data.reason.trim() || defaultReason;
+    s.videoSelections=events.concat([{action:action,url:url,previous:s.videoUrl,reason:reason,issue:action==="reject"?data.issue:""}]);
     if(action!=="reject"){s.videoUrl=url;s.mediaHistory=[{kind:"video",url:url,at:A.now()}].concat(s.mediaHistory||[]).slice(0,10);}
     A.save();return s.videoUrl;
   };
   localActs.updateShot = function(id, f){
     var p = A.project(), s = A.shotById(p, id);
     if(!s) return;
+    var oldDur = s.dur;
+    var oldWindows = timelineWindows(p);
     if(f.propBeats) s.propBeats = f.propBeats;
     if(f.referenceNeeds) s.referenceNeeds = f.referenceNeeds;
     s.dur = Math.max(1, Number(f.dur)||s.dur);
     ["size","desc","prompt","line","move"].forEach(function(k){ if(f[k]!=null) s[k]=f[k]; });
     if(f.refs!=null) s.refs=String(f.refs).split(/[,，\s]+/).filter(Boolean);
+    if(s.dur !== oldDur) syncSubtitlesForWindows(p, oldWindows);
     A.save();
   };
   localActs.deleteShot = function(id){
     var p = A.project();
     var busy = A.blockingWork("shot", id);
     if(busy) throw new Error(busy);
+    var oldWindows = timelineWindows(p);
     p.shots = p.shots.filter(function(s){return s.id!==id;});
     p.timeline.order = p.timeline.order.filter(function(x){return x!==id;});
     delete p.frames[id];
+    syncSubtitlesForWindows(p, oldWindows);
     if(A.DB.ui.selectedShot === id) A.DB.ui.selectedShot = p.shots[0] ? p.shots[0].id : null;
     A.save();
   };
@@ -525,38 +582,46 @@
     }
     return String(Math.floor(sec / 60)).padStart(2, "0") + ":" + String(sec % 60).padStart(2, "0");
   }
-  function syncSubtitlesForOrder(p, oldOrder, newOrder){
+  function timelineWindows(p, order){
     var shots = {};
     (p.shots || []).forEach(function(s){ if(s && s.id) shots[String(s.id)] = s; });
     var shotIds = Object.keys(shots);
-    if(!shotIds.length) return;
-    function normalize(raw){
-      var seen = new Set(), out = [];
-      (raw || []).forEach(function(sid){
-        var k = String(sid);
-        if(shots[k] && !seen.has(k)){ seen.add(k); out.push(k); }
-      });
-      shotIds.forEach(function(k){ if(!seen.has(k)){ seen.add(k); out.push(k); } });
-      return out;
-    }
-    var oldSeq = normalize(oldOrder), newSeq = normalize(newOrder);
-    if(oldSeq.length === newSeq.length && oldSeq.every(function(id, idx){ return id === newSeq[idx]; })) return [];
+    if(!shotIds.length) return [];
+    var seen = new Set(), seq = [];
+    var raw = Array.isArray(order) ? order : ((p.timeline && Array.isArray(p.timeline.order)) ? p.timeline.order : []);
+    raw.forEach(function(sid){
+      var k = String(sid);
+      if(shots[k] && !seen.has(k)){ seen.add(k); seq.push(k); }
+    });
+    shotIds.forEach(function(k){ if(!seen.has(k)){ seen.add(k); seq.push(k); } });
+    var windows = [], cursor = 0;
+    seq.forEach(function(sid){
+      var dur = Math.max(0, Math.floor(Number(shots[sid].dur) || 0));
+      windows.push([sid, cursor, cursor + dur]);
+      cursor += dur;
+    });
+    return windows;
+  }
+  function syncSubtitlesForWindows(p, oldWindows){
+    if(!Array.isArray(oldWindows) || !oldWindows.length) return [];
     var subs = p.audio && p.audio.subtitles;
     if(!Array.isArray(subs) || !subs.length) return [];
-    var oldWindows = [], cursor = 0;
-    oldSeq.forEach(function(sid){
-      var dur = Math.max(0, Math.floor(Number(shots[sid].dur) || 0));
-      oldWindows.push([sid, cursor, cursor + dur]);
-      cursor += dur;
+    var newWindows = timelineWindows(p);
+    var same = oldWindows.length === newWindows.length && oldWindows.every(function(w, idx){
+      var n = newWindows[idx];
+      return w[0] === n[0] && w[1] === n[1] && w[2] === n[2];
     });
-    var newWindows = [], newStarts = {}; cursor = 0;
-    newSeq.forEach(function(sid){
-      var dur = Math.max(0, Math.floor(Number(shots[sid].dur) || 0));
-      newStarts[sid] = cursor;
-      newWindows.push([sid, cursor, cursor + dur]);
-      cursor += dur;
+    if(same) return [];
+    var newStarts = {}, newEnds = {}, totalSec = 0;
+    newWindows.forEach(function(w){ newStarts[w[0]] = w[1]; newEnds[w[0]] = w[2]; totalSec = w[2]; });
+    var fallbackStarts = {};
+    oldWindows.forEach(function(w, idx){
+      var nextStart = totalSec;
+      for(var k = idx + 1; k < oldWindows.length; k++){
+        if(newStarts[oldWindows[k][0]] !== undefined){ nextStart = newStarts[oldWindows[k][0]]; break; }
+      }
+      fallbackStarts[w[0]] = nextStart;
     });
-    var totalSec = cursor;
     function covered(windows, sSec, eSec){
       return windows
         .filter(function(w){ return w[2] > w[1] && w[2] > sSec && w[1] < eSec; })
@@ -570,6 +635,19 @@
       for(var k=0;k<oldWindows.length;k++){
         var w = oldWindows[k];
         if(sSec >= w[1] && sSec < w[2]){
+          if(newStarts[w[0]] === undefined){
+            var delDelta = fallbackStarts[w[0]] - w[1];
+            var delIn = Math.max(0, sSec + delDelta);
+            var delOut = Math.max(delIn + 1, eSec + delDelta);
+            if(delDelta){
+              sub.in = formatClockSec(delIn);
+              sub.out = formatClockSec(delOut);
+            }
+            sub.checked = false;
+            sub.realignHint = "原所属镜头已删除，请核对或删除对应对白字幕";
+            warnings.push(sub.in + "–" + sub.out + " " + String(sub.text || "").slice(0, 16));
+            break;
+          }
           var oldCovered = covered(oldWindows, sSec, eSec);
           var delta = newStarts[w[0]] - w[1];
           var nextIn = Math.max(0, sSec + delta);
@@ -583,11 +661,14 @@
           var overflowed = nextOut > totalSec && totalSec > 0;
           var spanChanged = oldCovered.length !== newCovered.length
             || oldCovered.some(function(id, idx){ return id !== newCovered[idx]; });
-          if(overflowed || (crossed && (delta !== 0 || spanChanged))){
+          var shortened = eSec <= w[2] && nextOut > newEnds[w[0]];
+          if(overflowed || shortened || (crossed && (delta !== 0 || spanChanged))){
             sub.checked = false;
             sub.realignHint = overflowed
-              ? "移至片尾后超出总时长（" + formatClockSec(totalSec) + "），合成时会被截断，请重新对齐"
-              : "原字幕跨镜头边界，重排后所覆盖画面已变化，请重新核对时间轴";
+              ? "超出当前总时长（" + formatClockSec(totalSec) + "），合成时会被截断，请重新对齐"
+              : shortened
+                ? "镜头时长缩短导致原对白超出当前镜头，请重新核对时间轴"
+                : "原字幕跨镜头边界，重排后所覆盖画面已变化，请重新核对时间轴";
             warnings.push(sub.in + "–" + sub.out + " " + String(sub.text || "").slice(0, 16));
           } else if(delta){
             delete sub.realignHint;
@@ -603,6 +684,9 @@
     indexed.sort(function(a, b){ return a.key !== b.key ? a.key - b.key : a.idx - b.idx; });
     p.audio.subtitles = indexed.map(function(x){ return x.sub; });
     return warnings;
+  }
+  function syncSubtitlesForOrder(p, oldOrder, newOrder){
+    return syncSubtitlesForWindows(p, timelineWindows(p, oldOrder));
   }
   localActs.moveShot = function(id, dir){
     var p = A.project(), arr = p.shots;
@@ -739,7 +823,7 @@
     todo.forEach(function(sid){
       var row = {
         id:A.uid("T"), projectId:p.id, shotId:sid,
-        type:q === "preview" ? "视频 i2v（预览）" : "视频 i2v", kind:"video",
+        type:q === "preview" ? "图生视频（预览）" : "图生视频", kind:"video",
         state:"queued", percent:0, reserve:cap, cost:price, candidates:1, settled:false,
         picked:null, frames:[], idem:A.uid("IK"), chargeId:A.uid("C"),
         upstreamTaskId:null,
@@ -772,6 +856,9 @@
     s.mediaHistory = [{url:target, kind:kind, at:A.now()}].concat(hist).slice(0, 10);
     A.save();
     return {shotId:s.id, url:target, kind:kind};
+  };
+  localActs.renderMotionClip = function(){
+    throw new Error("动态运镜需要本机工作台服务和 FFmpeg，请先连接服务");
   };
   /* 剧本版本对比（离线实现）。服务端实现在 comicdrama/script_diff.py，这里是
      同结构的一份简化版：字段顺序、行号口径（从 1 起，该侧没有这一行时是 null）、
@@ -1071,13 +1158,17 @@
   localActs.deleteVoice = function(id){
     var p = A.project();
     p.audio.voices = p.audio.voices.filter(function(v){return v.id!==id;});
+    p.audio.subtitles.forEach(function(sub){ if(sub.voiceId === id) delete sub.voiceId; });
     A.save();
   };
   localActs.addSubtitle = function(f){
     var p = A.project();
     if(!String(f.text||"").trim()) throw new Error("字幕文本不能为空");
-    p.audio.subtitles.push({id:A.uid("st"), in:f["in"]||"00:00", out:f.out||"00:03",
-                            text:f.text.trim(), checked:false});
+    var item = {id:A.uid("st"), in:f["in"]||"00:00", out:f.out||"00:03",
+                text:f.text.trim(), checked:false};
+    if(f.voiceId) item.voiceId = String(f.voiceId).trim();
+    p.audio.subtitles.push(item);
+    p.audio.done = false;
     A.save();
   };
   localActs.toggleSubtitle = function(id){
@@ -1086,9 +1177,16 @@
     A.save();
   };
   function clearSubtitleAudio(audio,sub){
-    if(!sub.audio_url) return;
-    audio.voices.forEach(function(v){if(v.audio_url === sub.audio_url) delete v.audio_url;});
-    delete sub.audio_url; delete sub.voiceId; delete sub.audioCharacter;
+    if(sub.audio_url) audio.voices.forEach(function(v){if(v.audio_url === sub.audio_url) delete v.audio_url;});
+    delete sub.audio_url; delete sub.audioCharacter; delete sub.audioDuration; delete sub.durationWarning;
+  }
+  function updateDurationWarning(sub){
+    delete sub.durationWarning;
+    var windowSec = Math.max(0.2, parseClockSec(sub.out) - parseClockSec(sub.in));
+    if(sub.audio_url && Number(sub.audioDuration) > windowSec + 0.3){
+      sub.durationWarning = "配音实长 " + Number(sub.audioDuration).toFixed(1) + "s 超出字幕窗口 "
+        + windowSec.toFixed(0) + "s，合成时将截断，建议延长镜头或缩短台词";
+    }
   }
   localActs.updateSubtitle = function(id,f){
     var audio = A.project().audio;
@@ -1098,18 +1196,68 @@
     if(!text) throw new Error("字幕文本不能为空");
     var timeChanged = parseClockSec(sub.in) !== parseClockSec(f.in)
       || parseClockSec(sub.out) !== parseClockSec(f.out);
-    if(text !== sub.text) clearSubtitleAudio(audio,sub);
-    if(text !== sub.text || f.in !== sub.in || f.out !== sub.out) sub.checked = false;
+    var voiceChanged = f.voiceId !== undefined && (f.voiceId || "") !== (sub.voiceId || "");
+    if(text !== sub.text || voiceChanged) clearSubtitleAudio(audio,sub);
+    if(text !== sub.text || voiceChanged || timeChanged){ sub.checked = false; audio.done = false; }
+    if(f.voiceId !== undefined){
+      if(f.voiceId) sub.voiceId = String(f.voiceId).trim();
+      else delete sub.voiceId;
+    }
     if(timeChanged) delete sub.realignHint;
     sub.text = text; sub.in = f.in; sub.out = f.out;
+    updateDurationWarning(sub);
     A.save();
   };
   localActs.deleteSubtitle = function(id){
     var p = A.project();
     var sub = p.audio.subtitles.find(function(x){return x.id === id;});
-    if(sub) clearSubtitleAudio(p.audio,sub);
+    if(sub){ clearSubtitleAudio(p.audio,sub); p.audio.done = false; }
     p.audio.subtitles = p.audio.subtitles.filter(function(s){return s.id!==id;});
     A.save();
+  };
+  localActs.syncSubtitlesFromShots = function(){
+    var p = A.project();
+    var windows = timelineWindows(p);
+    var byId = {};
+    (p.shots || []).forEach(function(s){ byId[String(s.id)] = s; });
+    var speakerMap = Object.create(null);
+    ((p.audio && p.audio.voices) || []).forEach(function(v){
+      if(v && v.character) speakerMap[String(v.character).trim()] = String(v.id);
+    });
+    var oldByText = Object.create(null);
+    ((p.audio && p.audio.subtitles) || []).forEach(function(sub){
+      var key = String((sub && sub.text) || "").trim();
+      if(!oldByText[key]) oldByText[key] = [];
+      oldByText[key].push(A.clone(sub));
+    });
+    var synced = [];
+    windows.forEach(function(w){
+      var s = byId[w[0]];
+      var line = String((s && s.line) || "").trim();
+      if(!line) return;
+      var matchedVoice = "";
+      var nar = /^[（(](旁白|画外音)[）)]/.exec(line);
+      var spk = /^([^：:\n]{1,12})[：:]/.exec(line);
+      if(nar) matchedVoice = speakerMap[nar[1]] || "";
+      else if(spk) matchedVoice = speakerMap[spk[1].trim()] || "";
+      var reused = (oldByText[line] && oldByText[line].length) ? oldByText[line].shift() : null;
+      var item = reused || {id:A.uid("st"), text:line, checked:false};
+      if(item.in !== formatClockSec(w[1]) || item.out !== formatClockSec(w[2])) item.checked = false;
+      item["in"] = formatClockSec(w[1]);
+      item.out = formatClockSec(Math.max(w[1] + 1, w[2]));
+      updateDurationWarning(item);
+      delete item.realignHint;
+      if(matchedVoice && !item.voiceId) item.voiceId = matchedVoice;
+      synced.push(item);
+    });
+    if(!synced.length) return {count:0, skipped:true};
+    Object.values(oldByText).forEach(function(unused){
+      unused.forEach(function(sub){ clearSubtitleAudio(p.audio,sub); });
+    });
+    if(JSON.stringify(p.audio.subtitles) !== JSON.stringify(synced)) p.audio.done = false;
+    p.audio.subtitles = synced;
+    A.save();
+    return {count:synced.length};
   };
   localActs.saveBgm = function(f){
     var p = A.project();
@@ -1119,6 +1267,12 @@
     function level(value, fallback){
       return value == null || value === "" || !Number.isFinite(Number(value))
         ? fallback : Math.max(0,Math.min(100,Number(value)));
+    }
+    if(f.clear){
+      p.audio.bgm = {name:"未设置", voiceLevel:level(f.voiceLevel,100),
+                     bgmLevel:level(f.bgmLevel,25), ambient:"无", url:"", uploadId:""};
+      A.save();
+      return;
     }
     p.audio.bgm = {name:f.name||"未设置", voiceLevel:level(f.voiceLevel,100),
                    bgmLevel:level(f.bgmLevel,25), ambient:f.ambient||"无",
@@ -1355,6 +1509,13 @@
                        "声线 D · 少年感","声线 E · 温润女声"];
         var next = options.filter(function(x){return x !== v.voice;})[0];
         v.voice = next || options[0];
+        delete v.audio_url;
+        p.audio.subtitles.forEach(function(sub){
+          if(sub.voiceId !== id) return;
+          clearSubtitleAudio(p.audio,sub);
+          sub.checked = false;
+          p.audio.done = false;
+        });
         A.save();
       }
       pushMedia("change-voice", "音色候选 · " + (v ? v.character : ""), {});

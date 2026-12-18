@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .errors import AppError
 from .script_format import SILENT_SCRIPT, dialogue_line, scene_headings
 
 _PROVIDER = "mock"
@@ -285,12 +286,35 @@ def resplit_shots(layers: dict[str, Any]) -> dict[str, Any]:
                     "refs": [],
                 }
             )
+    if "shot_count" in layers or "total_seconds" in layers or "shot_seconds" in layers:
+        count = int(layers.get("shot_count", min(len(shots), 60)))
+        total = int(layers.get("total_seconds", count * layers.get("shot_seconds", 3)))
+        if not 1 <= count <= 60 or total < count:
+            raise AppError("invalid_storyboard_timing", "每镜至少 1 秒，镜头数须为 1 至 60", 422)
+        seconds, extra = divmod(total, count)
+        # 本地规则只分配已有内容。镜头不足时以同场空镜补齐，不能反复朗读同一句。
+        timed = []
+        for index in range(count):
+            start = index * len(shots) // count
+            end = (index + 1) * len(shots) // count
+            group = shots[start:end]
+            item = dict(shots[start], dur=seconds + int(index < extra))
+            if group:
+                item["desc"] = "；".join(row["desc"] for row in group)
+                item["line"] = "\n".join(row["line"] for row in group if row["line"])
+            else:
+                place = item["desc"].split(" · ", 1)[0]
+                item.update(
+                    desc=f"{place} · 环境空镜", line="", size="全景", prompt=f"{place} 环境空镜"
+                )
+            timed.append(item)
+        shots = timed
     return _result(
         "resplit-shots",
         "分镜草稿（本地按场景拆分）",
         {
-            "shots": shots[:24],
-            "count": min(len(shots), 24),
+            "shots": shots[:60],
+            "count": min(len(shots), 60),
             "hint": "草稿不覆盖已锁定镜头；需人工确认后逐条替换",
         },
     )

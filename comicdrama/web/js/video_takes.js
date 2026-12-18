@@ -114,7 +114,7 @@
         +'<div class="btnbar tight">'+rows.map(function(t,n){return button("switch-take",escape(labels[n]),'data-index="'+n+'" aria-pressed="'+(n===i)+'"');}).join("")+'</div>'
         +(gap?'<p>'+gap+'</p>':"")+'<div class="btnbar tight">'+button("context-take","前后镜连播")+button("new-take","追加一版")+'</div>'
         +(repeated?'<div class="notice">已有两版被标记为「'+escape(repeated)+'」。建议先复查分镜或首帧。</div>':'')
-        +'<div id="take-info"></div><div id="take-choice">'+A.fTextarea("采用或弃用的理由","takeReason","",2)
+        +'<div id="take-info"></div><div id="take-choice">'+A.fTextarea("选片备注（选填）","takeReason","",2,"留空将直接按所选操作记录")
         +'<label id="take-frame-check" hidden><input type="checkbox"> 已核对这版使用的不同首帧</label>'
         +A.fSelect("弃用问题类别","takeIssue",["人物","手部动作","道具","运镜","连续性","其他"],"手部动作")
         +'<div class="btnbar">'+button("choose-take","采用此版",'data-choice="adopt"')+button("choose-take","弃用此版",'data-choice="reject"')+'</div></div>'
@@ -149,11 +149,11 @@
   A.ACTIONS["choose-take"]=async function(el,d){
     var s=session,mode=d.choice;
     var url=mode==="undo"?s.last.previous:s.active.url;
-    var reason=mode==="undo"?"撤回上次采用":document.querySelector('#modal [name=takeReason]').value.trim();
-    if(!reason) throw new Error("请填写采用或弃用的理由");
     var checked=document.querySelector("#take-frame-check input").checked;
     if(mode==="adopt" && s.active.frame && s.active.frame!==s.shot.imageUrl && !checked) throw new Error("请核对候选使用的首帧");
     var issue=mode==="reject"?document.querySelector('#modal [name=takeIssue]').value:"";
+    var rawReason=document.querySelector('#modal [name=takeReason]').value.trim();
+    var reason=mode==="undo"?"撤回上次采用":(rawReason || (mode==="reject"?issue:"采用此版"));
     el.disabled=true;
     try{
       await A.act.decideVideoTake(s.shot.id,{action:mode,url:url,current:s.shot.videoUrl||"",acknowledgeFrame:checked?(s.shot.imageUrl||""):null,issue:issue,reason:reason});
@@ -177,6 +177,7 @@
     var defaultQuality=A.effectiveRenderQuality("image-to-video");
     A.openModal({title:"镜头 "+(p.shots.indexOf(s)+1)+" · 生成一版",submitLabel:"提交一版",
       body:'<p>本次提交 1 段视频。'+escape(price == null ? A.priceText(price) : "预计 "+A.priceText(price))+'。</p>'
+        +(A.shotUsesPreviewVideo(s)?'<p class="hint">选择正式渲染将提交新任务，保留当前预览，完成后请在候选中采用。</p>':'')
         +(notice?'<p>已有两版出现「'+escape(notice)+'」问题，可先修改分镜或首帧。</p>':'')
         +(canPreview?A.fSelect("渲染档位","quality",[{value:"final",label:"正式渲染（完整步数）"},{value:"preview",label:"快速预览（低步数与降分辨率，更快看动态）"}],defaultQuality):"")
         +(references.length>1?A.fSelect("首帧参考","assetId",references,""):"")
@@ -184,6 +185,7 @@
         +A.fInput("种子（留空换种子）","seed","",{placeholder:compatible && base.seed!=null?"上一版 "+base.seed:"可填写固定种子"}),
       onSubmit:async function(f){
         if(f.seed && !/^[0-9]{1,20}$/.test(f.seed)) throw new Error("种子须为非负整数");
+        if(A._syncInlinePrompt) await A._syncInlinePrompt(s.id,p.id);
         var opt={mode:"candidate",current:current,frame:frame,token:token};
         if(canPreview && f.quality==="preview") opt.quality="preview";
         if(f.seed) opt.seed=f.seed;

@@ -67,16 +67,15 @@ def parse_resolution(raw: Any) -> str:
 
 
 def scale_filter(resolution: str) -> str:
-    """返回只缩不放的缩放滤镜串；source 不需要缩放，返回空串。
+    """返回只缩不放、按短边限高的缩放滤镜串；source 不需要缩放，返回空串。
 
-    宽度取 min(iw, cap) 而不是写死 cap：小素材放大只会变糊。
-    高度写 -2 让 ffmpeg 按宽高比算并取偶数（H.264 的 yuv420p 要偶数高度）。
-    表达式里的逗号必须用单引号包住，否则会被 filtergraph 当成滤镜链分隔符。
+    按短边（竖屏取宽、横屏取高）限幅，并用 -2 让另一边按宽高比取偶数
+    （H.264 的 yuv420p 要偶数尺寸），避免 16:9 横屏导出被按宽度误压成 406p/608p。
     """
     cap = RESOLUTION_CAPS.get(parse_resolution(resolution))
     if cap is None:
         return ""
-    return f"scale=w='min(iw,{cap})':h=-2:flags=lanczos"
+    return f"scale='if(lte(iw,ih),min(iw,{cap}),-2)':'if(gt(iw,ih),min(ih,{cap}),-2)':flags=lanczos"
 
 
 def subtitle_filter(srt: Path) -> str:
@@ -309,16 +308,41 @@ def mux_args(
         labels.append(f"[v{index}]")
     if bgm_index is not None:
         volume = max(0.0, min(2.0, levels.get("bgm", 25) / 100.0))
+        bgm_base = f"[{bgm_index}:a]volume={volume:.2f},atrim=end={total:.3f},asetpts=PTS-STARTPTS"
+        if total >= 4.0:
+            fade = min(0.8, total * 0.08)
+            fade_out_start = max(0.0, total - fade)
+            bgm_base += (
+                f",afade=t=in:st=0:d={fade:.3f},afade=t=out:st={fade_out_start:.3f}:d={fade:.3f}"
+            )
+        if cues:
+            filters.append(
+                "".join(labels) + f"amix=inputs={len(labels)}:duration=first:normalize=0[vbus]"
+            )
+            filters.append("[vbus]asplit=2[vout][vsc]")
+            filters.append(bgm_base + "[bgmraw]")
+            filters.append(
+                "[bgmraw][vsc]sidechaincompress=threshold=0.05:ratio=4:attack=20:release=250[bgml]"
+            )
+            filters.append(
+                "[vout][bgml]amix=inputs=2:duration=first:normalize=0,"
+                "alimiter=limit=0.98:level=false:latency=true[aout]"
+            )
+        else:
+            filters.append(bgm_base + "[bgml]")
+            labels.append("[bgml]")
+            filters.append(
+                "".join(labels)
+                + f"amix=inputs={len(labels)}:duration=first:normalize=0,"
+                + "alimiter=limit=0.98:level=false:latency=true[aout]"
+            )
+    else:
+        # The silent timing bed must not attenuate the selected music or narration.
         filters.append(
-            f"[{bgm_index}:a]volume={volume:.2f},atrim=end={total:.3f},asetpts=PTS-STARTPTS[bgml]"
+            "".join(labels)
+            + f"amix=inputs={len(labels)}:duration=first:normalize=0,"
+            + "alimiter=limit=0.98:level=false:latency=true[aout]"
         )
-        labels.append("[bgml]")
-    # The silent timing bed must not attenuate the selected music or narration.
-    filters.append(
-        "".join(labels)
-        + f"amix=inputs={len(labels)}:duration=first:normalize=0,"
-        + "alimiter=limit=0.98:level=false:latency=true[aout]"
-    )
     args += ["-filter_complex", ";".join(filters), "-map", "0:v", "-map", "[aout]"]
     if mode == "soft" and srt_index is not None:
         args += ["-map", f"{srt_index}:s", "-c:s", "mov_text"]
@@ -490,6 +514,34 @@ def _mixed_clip_specs(binary: str, clips: list[Path]) -> list[_ClipSpec]:
         if any(s.streams != first.streams for s in specs.values())
         else []
     )
+
+
+def probe_duration(path: Path, ffprobe: str = "ffprobe") -> float | None:
+    """读取音视频文件的真实时长（秒）；ffprobe 不可用或读取失败时返回 None。"""
+    probe = shutil.which(ffprobe)
+    if not probe or not path.is_file():
+        return None
+    try:
+        raw = subprocess.run(
+            [
+                probe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        duration = float(raw.stdout.strip())
+        return duration if duration > 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
 
 
 def _normalize_clips(

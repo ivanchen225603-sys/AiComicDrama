@@ -60,14 +60,14 @@ def view_slot(
 
 def reference_needs(value: Any, aliases: dict[str, str]) -> list[dict[str, str]]:
     if not isinstance(value, list) or len(value) > 32:
-        raise ValueError("每镜最多指定 32 项角色或道具参考")
+        raise ValueError("每镜最多指定 32 项角色、场景或道具参考")
     needs, seen = [], set()
     for row in value:
         look, view = view_key(row)
         token = row.get("assetId")
         aid = aliases.get(token) if isinstance(token, str) else None
         if not aid or aid in seen:
-            raise ValueError("所需参考须为本项目的角色或道具，每项资产每镜只选一个视图")
+            raise ValueError("所需参考须为本项目的角色、场景或道具，每项资产每镜只选一个视图")
         needs.append({"assetId": aid, "look": look, "view": view})
         seen.add(aid)
     return needs
@@ -76,7 +76,7 @@ def reference_needs(value: Any, aliases: dict[str, str]) -> list[dict[str, str]]
 def asset_aliases(assets: dict[str, Any]) -> dict[str, str]:
     return {
         token: item["id"]
-        for kind in ("characters", "props")
+        for kind in ("characters", "scenes", "props")
         for item in assets.get(kind, [])
         for token in (item["id"], f"{PREFIXES[kind]}:{item['name']}")
     }

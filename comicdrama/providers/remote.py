@@ -54,7 +54,7 @@ from ..liblib.client import LibTVMediaProvider
 from ..liblib.contracts import ProviderError
 from ..liblib.rate_limiter import RateLimiter
 from ..media_store import DramaMediaStore
-from ..sample_media import dimensions, prompt_with_settings
+from ..sample_media import dimensions, prompt_with_settings, shot_camera_prompt
 from ..script_format import SILENT_SCRIPT, dialogue_line, scene_headings
 from .base import result
 from .structured import answer_content, opening, storyboard
@@ -840,10 +840,10 @@ class RemoteDramaProvider:
         count = layers.get("shot_count")
         total = layers.get("total_seconds", count * seconds if count else 30)
         count = count or (total + seconds - 1) // seconds
-        if not 1 <= count <= 24 or count > total:
+        if not 1 <= count <= 60 or count > total:
             raise AppError(
                 "invalid_storyboard_timing",
-                "时长须能排入 1 至 24 个正整数秒镜头，请调整镜数或单镜秒数",
+                "时长须能排入 1 至 60 个正整数秒镜头，请调整镜数或单镜秒数",
                 422,
             )
         base, extra = divmod(total, count)
@@ -863,8 +863,8 @@ class RemoteDramaProvider:
             "重要道具逐镜输出 propBeats 数组，每项含 prop(名称)、location(持有人及左右手或台面位置)、state(形态)、"
             "visibility(可见或画外)、change(相对上次位置或状态变化的原因，无变化留空)。同一道具复用名称。"
             "location/state 写入镜时的状态。如镜内变化，补充 endLocation、endState 与 transition（可见动作或剪辑依据）。"
-            "每镜列 referenceNeeds 数组，每个需要单独参考的出镜角色或关键道具填 assetId（清单ID）、"
-            "look（造型或道具状态，普通填默认）、view（正面、侧面、背面、脸部近景或具体细节）。"
+            "每镜列 referenceNeeds 数组，每个需要单独参考的出镜角色、场景或关键道具填 assetId（清单ID）、"
+            "look（造型、场景时段或道具状态，普通填默认）、view（正面、侧面、背面、全景、脸部近景或具体细节）。"
             "按实际构图选择一个视图，镜间同一造型复用相同名字，不为背景摆件或画外物创建视图。"
             "refs 必须逐镜列出实际出镜的角色、所在场景与所需道具，逐字复制 asset_catalog 内的 ref 或 id。"
             "人物镜引用角色与场景。无人镜填写 framing 为「空镜」或「道具特写」，只引用实际出现的资产。清单为空时用空数组。禁止编造资产。",
@@ -1050,7 +1050,12 @@ class RemoteDramaProvider:
         settings = dict(shot.get("project_settings") or {})
         width, height = self._dimensions(settings)
         prompt = self._prompt_with_settings(
-            str(shot.get("prompt") or shot.get("desc") or "电影感镜头"), settings
+            shot_camera_prompt(
+                str(shot.get("prompt") or shot.get("desc") or "电影感镜头"),
+                shot,
+                include_move=True,
+            ),
+            settings,
         )
         usage: dict[str, Any] = {}
         video = self._persist(
@@ -1253,7 +1258,12 @@ class RemoteDramaProvider:
         settings = dict(shot.get("project_settings") or {})
         width, height = self._dimensions(settings)
         prompt = self._prompt_with_settings(
-            str(shot.get("prompt") or shot.get("desc") or "电影感镜头"), settings
+            shot_camera_prompt(
+                str(shot.get("prompt") or shot.get("desc") or "电影感镜头"),
+                shot,
+                include_move=True,
+            ),
+            settings,
         )
         usage: dict[str, Any] = {}
         video = self._persist(
@@ -1394,7 +1404,8 @@ class RemoteDramaProvider:
         refs = [str(x) for x in (shot.get("anchor_refs") or [])]
         anchor = str(shot.get("anchor_asset_id") or "")
         prompt = self._prompt_with_settings(
-            str(shot.get("prompt") or shot.get("desc") or "电影感关键帧"), settings
+            shot_camera_prompt(str(shot.get("prompt") or shot.get("desc") or "电影感关键帧"), shot),
+            settings,
         )
         if refs:
             prompt += "；角色/场景锚点：" + " / ".join(refs)
@@ -1460,7 +1471,9 @@ class RemoteDramaProvider:
         settings = dict(shot.get("project_settings") or {})
         refs_text = [str(x) for x in (shot.get("anchor_refs") or [])]
         anchor = str(shot.get("anchor_asset_id") or "")
-        raw_prompt = str(shot.get("prompt") or shot.get("desc") or "电影感关键帧")
+        raw_prompt = shot_camera_prompt(
+            str(shot.get("prompt") or shot.get("desc") or "电影感关键帧"), shot
+        )
         if refs_text:
             raw_prompt += "；角色/场景锚点：" + " / ".join(refs_text)
         if anchor:

@@ -8,10 +8,10 @@
   }
   A.referenceButton = function(type,id,look,view){
     return '<button class="btn sm" data-act="reference-card"'+attrs(type,id)
-      +' data-look="'+esc(look||"默认")+'" data-view="'+esc(view||"正面")+'">参考图</button>';
+      +' data-look="'+esc(look||"默认")+'" data-view="'+esc(view||(type==="scenes"?"全景":"正面"))+'">参考图</button>';
   };
   A.shotReferencePanel = function(s){
-    var rows=(s.referencePlan||[]).filter(r=>r.type!=="scenes");
+    var rows=s.referencePlan||[];
     var items = rows.map(function(row){
       var name = row.ref.replace(/^@[^:]+:/,"");
       var action = row.assetId ? A.referenceButton(row.type,row.assetId,row.look,row.view)
@@ -34,17 +34,18 @@
     asset.referenceViews=rows.filter(r=>r.approved || r.pending);
   };
   A.ACTIONS["shot-reference-needs"] = function(el,d){
-    var p=A.project(), s=A.shotById(p,d.id), items=[...p.assets.characters,...p.assets.props];
+    var p=A.project(), s=A.shotById(p,d.id), items=[...p.assets.characters,...p.assets.props,...p.assets.scenes];
     var needs=s.referenceNeeds||[];
     A.openModal({title:"本镜的造型与视角", submitLabel:"保存本镜参考",
       body:items.map(function(asset,i){
         var n=needs.find(r=>r.assetId===asset.id), planned=(s.referencePlan||[]).find(r=>r.assetId===asset.id);
         return '<fieldset class="reference-fields"><legend>'+esc(asset.name)+'</legend><div class="grid g2">'
-          +A.fInput("造型或道具状态","look"+i,n?n.look:"默认")
-          +A.fInput("视角（留空按分镜选择）","view"+i,n?n.view:"",{placeholder:planned?planned.view:"如侧面、封口细节"})+'</div></fieldset>';
+          +A.fInput(p.assets.scenes.includes(asset)?"时段或状态":"造型或道具状态","look"+i,n?n.look:"默认")
+          +A.fInput("视角（留空按分镜选择）","view"+i,n?n.view:"",{placeholder:planned?planned.view:"如侧面、全景、封口细节"})+'</div></fieldset>';
       }).join(""),onSubmit:function(f){
         var selected=[];
-        items.forEach(function(a,i){var view=f["view"+i].trim();
+        if(A.project().id!==p.id) throw new Error("项目已切换，请重新打开镜头");
+        items.forEach(function(a,i){var view=(f["view"+i]||"").trim();
           if(view) selected.push({assetId:a.id,look:f["look"+i].trim()||"默认",view:view});});
         A.act.updateShot(s.id,{referenceNeeds:selected});
       }});
@@ -309,18 +310,13 @@
   function card(d){
     var p=A.project(), asset=currentAsset(d);
     if(!asset) throw new Error("资产不存在");
-    if(d.type === "scenes"){
-      A.openModal({title:asset.name+" · 参考图",submitLabel:null,
-        body:asset.imageUrl ? '<div class="reference-library">'+preview(asset.imageUrl,"基础图")
-          +'<div class="btnbar">'+A.assetTemplateButton(d.type,d.id,asset.imageUrl)+'</div></div>'
-          : '<p>这个场景还没有基础图。可生成场景图，或上传参考图并填入当前场景名称。</p>'});
-      return;
-    }
     var rows=asset.referenceViews||[], tag=attrs(d.type,d.id), sources=[];
     if(asset.imageUrl) sources.push({value:asset.imageUrl,label:"基础图"});
     rows.filter(r=>r.approved).forEach(r=>sources.push({value:r.approved,label:r.look+" · "+r.view}));
     var shots=p.shots.flatMap((s,i)=>(s.referencePlan||[]).filter(r=>r.assetId===d.id).map(r=>
       "第 "+(i+1)+" 镜 · "+r.look+" · "+r.view+" · "+r.status));
+    var lookLabel=d.type==="scenes"?"时段或状态":"造型或道具状态";
+    var defaultView=d.type==="scenes"?"全景":"正面";
     A.openModal({title:asset.name+" · 参考图",submitLabel:null,
       body:'<div class="reference-library">'+preview(asset.imageUrl,"基础图")+(shots.length?'<details><summary>用于 '+shots.length+' 个镜头</summary><p>'+shots.map(esc).join("<br>")+'</p></details>':"")
         +rows.map(function(r,i){return '<section class="view-pair"><h3>'+esc(r.look+" · "+r.view)+'</h3><div class="take-compare">'
@@ -328,8 +324,8 @@
           +'<div class="btnbar">'+(r.pending?["采用","弃用"].map(x=>'<button class="btn sm '+(x==="采用"?"accent":"")+'" data-act="review-reference"'+tag
             +' data-index="'+i+'" data-url="'+esc(r.pending)+'" data-choice="'+x+'">'+x+'</button>').join(""):"")
           +A.assetTemplateButton(d.type,d.id,r.pending||r.approved,r.look,r.view)+'</div></section>';}).join("")
-        +'<div class="grid g2">'+A.fInput("造型或道具状态","look",d.look||"默认")
-        +A.fInput("要补的视角","view",d.view||"正面")+'</div>'
+        +'<div class="grid g2">'+A.fInput(lookLabel,"look",d.look||"默认")
+        +A.fInput("要补的视角","view",d.view||defaultView)+'</div>'
         +(sources.length?A.fSelect("生成依据","source",sources,sources[0].value):"")
         +'<div class="btnbar">'+(sources.length?'<button class="btn sm" data-act="make-reference"'+tag+'>生成这个视角</button>'
           +(d.type === "characters" ? '<button class="btn sm" data-act="make-reference" data-set="three"'+tag+'>补齐正、侧、背三视图</button>' : ''):"")

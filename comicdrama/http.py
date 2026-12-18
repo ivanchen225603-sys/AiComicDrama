@@ -16,7 +16,7 @@ from pydantic import Field
 
 from .animatic import render_animatic
 from .asset_prompts import asset_subject, character_portrait_prompt
-from .compose import build_plan
+from .compose import build_plan, srt_text
 from .credentials import check_liblib, check_llm
 from .errors import AppError
 from .models import Principal, StrictModel
@@ -341,6 +341,19 @@ def mount_drama_routes(
     @router.get("/export")
     async def export_doc(identity: identity_dep):
         return await service_getter().export_doc(identity.owner)
+
+    @router.get("/projects/{project_id}/subtitles.srt")
+    async def export_subtitles_srt(project_id: str, identity: identity_dep):
+        state = await service_getter().state(identity.owner)
+        proj = next((p for p in state.get("projects", []) if p.get("id") == project_id), None)
+        if proj is None:
+            raise AppError("project_missing", "项目不存在", 404)
+        content = srt_text((proj.get("audio") or {}).get("subtitles") or [])
+        return Response(
+            content=content,
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="subtitles.srt"'},
+        )
 
     @router.post("/import")
     async def import_doc(body: ImportInput, identity: identity_dep):

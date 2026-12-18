@@ -21,6 +21,7 @@ from ..generation_metrics import record_render
 from ..liblib.assets import media_extension
 from ..liblib.contracts import ASSET_LIMITS
 from ..media_store import DramaMediaStore
+from ..sample_media import shot_camera_prompt
 from .base import result
 from .comfy_progress import PromptProgress, progress_socket
 from .remote import RemoteDramaConfig, RemoteDramaProvider
@@ -272,7 +273,12 @@ class ComfyUIProvider(RemoteDramaProvider):
         )
         width, height = self._dimensions(settings)
         prompt = self._prompt_with_settings(
-            str(item.get("prompt") or item.get("desc") or item.get("name") or ""), settings
+            shot_camera_prompt(
+                str(item.get("prompt") or item.get("desc") or item.get("name") or ""),
+                item,
+                include_move=(mode == "i2v"),
+            ),
+            settings,
         )
         if bundled:
             step = 32 if mode == "i2v" else 16
@@ -355,14 +361,13 @@ class ComfyUIProvider(RemoteDramaProvider):
             "profile": effective_profile,
             "quality": quality,
             "seed": seed,
-            "input": item.get("_video_input", {}),
+            "input": {**item.get("_video_input", {}), "effectivePrompt": prompt},
             "started": time.time(),
             "marker": marker,
             "mode": mode,
             "samplers": samplers,
         }
         if checkpoint:
-            receipt["input"] = {**item.get("_video_input", {}), "effectivePrompt": prompt}
             checkpoint(receipt)
         request: dict[str, Any] = {"prompt": graph}
         if marker:
@@ -407,6 +412,8 @@ class ComfyUIProvider(RemoteDramaProvider):
                     "asset_id": asset["asset_id"],
                 },
             )
+        if mode == "i2v":
+            info["videoInput"] = receipt["input"]
         return {**asset, **info}
 
     def _submit_prompt(self, request: dict[str, Any], timeout: float) -> str:
@@ -697,13 +704,6 @@ class ComfyUIProvider(RemoteDramaProvider):
         if not first_frame:
             raise AppError("missing_first_frame", "ComfyUI 图生视频需要首帧", 422)
         video = self._render("i2v", shot, owner, first_frame, stage="video")
-        video["videoInput"] = {
-            **shot.get("_video_input", {}),
-            "effectivePrompt": self._prompt_with_settings(
-                str(shot.get("prompt") or shot.get("desc") or ""),
-                dict(shot.get("project_settings") or {}),
-            ),
-        }
         return self._video_result(video, shot, size)
 
     def recover_render(

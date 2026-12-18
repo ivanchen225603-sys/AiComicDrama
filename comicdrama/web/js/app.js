@@ -39,7 +39,14 @@
       var pages = A.PAGES.filter(function(page){
         return page.group === group && !page.hidden && (page.id !== "admin" || A.isAdmin());
       });
-      html += '<section class="work-nav-group"><h2>' + group + '</h2>';
+      var isManage = group === "管理";
+      var activeInGroup = pages.some(function(page){ return page.id === A.DB.ui.page; });
+      if(isManage){
+        html += '<details class="work-nav-group nav-manage"' + (activeInGroup ? ' open' : '') + '>'
+          + '<summary><span>管理与设置</span>' + (count ? '<small>' + count + '</small>' : '') + '</summary>';
+      } else {
+        html += '<section class="work-nav-group"><h2>' + group + '</h2>';
+      }
       mobile += '<optgroup label="' + group + '">';
       pages.forEach(function(page){
         var active = page.id === A.DB.ui.page;
@@ -48,7 +55,8 @@
           + (page.id === "tasks" && count ? '<small>' + count + '</small>' : '') + '</button>';
         mobile += '<option value="' + page.id + '"' + (active ? ' selected' : '') + '>' + A.esc(page.name) + '</option>';
       });
-      html += '</section>'; mobile += '</optgroup>';
+      html += isManage ? '</details>' : '</section>';
+      mobile += '</optgroup>';
     });
     html += '<select id="work-page-switch" aria-label="前往工作页">' + mobile + '</select>';
     var nav = document.getElementById("nav");
@@ -63,7 +71,8 @@
     var projects = A.activeProjects();
     sel.disabled = !projects.length;
     sel.innerHTML = projects.map(function(p){
-      return '<option value="'+A.esc(p.id)+'"'+(p.id===A.DB.activeProjectId?" selected":"")+'>'+A.esc(p.name)+'</option>';
+      var title = p.name + (p.episode ? " · 第 " + p.episode + " 集" : "");
+      return '<option value="'+A.esc(p.id)+'"'+(p.id===A.DB.activeProjectId?" selected":"")+'>'+A.esc(title)+'</option>';
     }).join("") || '<option>尚未选择项目</option>';
   };
   A.render = function(){
@@ -78,7 +87,7 @@
     if(!project && !["projects","tasks","credits","account","models","admin","canvas"].includes(p.id)){
       html = A.empty('选择项目后即可开始制作。', "folder", '<button class="btn primary" data-act="new-project">新建项目</button> <button class="btn" data-act="nav" data-page="projects">查看我的项目</button>');
     } else {
-      try { html = A.pages[A.DB.ui.page](project); }
+      try { html = A.renderPage(A.DB.ui.page, project); }
       catch(e){ html = A.banner('页面加载失败，请刷新后重试。', "danger"); }
     }
     var view = document.getElementById("view");
@@ -93,12 +102,25 @@
        用户下次输入就落到别处。这里记住「焦点在哪个 name、光标在哪」再恢复。 */
     var keep = null;
     var active = document.activeElement;
-    if(active && active.name && view.contains && view.contains(active)){
-      keep = {name: active.name, start: active.selectionStart, end: active.selectionEnd};
+    if(active && view.contains && view.contains(active)){
+      if(active.name){
+        keep = {name: active.name, start: active.selectionStart, end: active.selectionEnd};
+      } else if(active.dataset && active.dataset.act){
+        keep = {
+          act: active.dataset.act,
+          id: active.dataset.id || "",
+          tab: active.dataset.tab || "",
+          view: active.dataset.view || "",
+          quality: active.dataset.quality || "",
+          filter: active.dataset.filter || ""
+        };
+      }
     }
     var projectId = project && project.id;
     var samePage = view.className === "wrap route-" + p.id && view.__project === projectId;
     var sameShot = samePage && view.__shot === A.DB.ui.selectedShot;
+    var promptBox = sameShot && p.id === "generate" && document.getElementById("bench-prompt");
+    var editingPrompt = promptBox && promptBox.value !== promptBox.defaultValue;
     var viewScroll = samePage && document.querySelector(".view");
     var outerScroll = viewScroll && scrollState(viewScroll);
     var details = new Map();
@@ -117,6 +139,11 @@
     view.__shot = A.DB.ui.selectedShot;
     view.className = "wrap route-" + p.id;
     view.innerHTML = html;
+    if(editingPrompt){
+      var replacement = document.getElementById("bench-prompt");
+      if(replacement && replacement.dataset.shotId === promptBox.dataset.shotId
+          && replacement.defaultValue === promptBox.defaultValue) replacement.value = promptBox.value;
+    }
     layoutSections(view,p.id);
     A.tickWaits(view);
     if(samePage && view.querySelectorAll){
@@ -143,7 +170,7 @@
         }
       }
     }
-    if(keep){
+    if(keep && keep.name){
       var again = view.querySelector('[name="' + keep.name + '"]');
       if(again && again.focus){
         try{
@@ -153,6 +180,19 @@
             again.setSelectionRange(keep.start, keep.end);
           }
         }catch(e){/* 只读控件或已卸载：忽略 */}
+      }
+    } else if(keep && keep.act && samePage && view.querySelectorAll){
+      var btn = Array.from(view.querySelectorAll("[data-act]")).find(function(node){
+        var d = node.dataset || {};
+        return d.act === keep.act
+          && (d.id || "") === keep.id
+          && (d.tab || "") === keep.tab
+          && (d.view || "") === keep.view
+          && (d.quality || "") === keep.quality
+          && (d.filter || "") === keep.filter;
+      });
+      if(btn && btn.focus){
+        try{ btn.focus({preventScroll:true}); }catch(e){}
       }
     }
   };
@@ -366,7 +406,7 @@
       body:A.fInput("项目名称", "name", "", {placeholder:"例如：嘉宾"})
         + '<div class="grid g2">'
         + A.fSelect("画风", "style", A.PROJECT_STYLES, "精致国漫")
-        + A.fSelect("画面比例", "ratio", ["9:16 竖屏","16:9 横屏"], "9:16 竖屏")
+        + A.fSelect("画面比例", "ratio", ["9:16 竖屏","16:9 横屏","1:1 方形"], "9:16 竖屏")
         + '</div><details class="script-outline"><summary>分集、时长与预算</summary><div class="grid g2">'
         + A.fInput("分集标题", "episodeTitle", "第一集")
         + A.fSelect("题材", "genre", ["都市悬疑","古风","校园","科幻","家庭伦理"], "都市悬疑")
@@ -406,8 +446,59 @@
         A.toast(item ? "已保存" : name + "已新增");
       }});
   }
+  var REF_PREFIX = [["characters","角色"],["scenes","场景"],["props","道具"]];
+  function propBeatRowHtml(row){
+    var r = row || {};
+    var vis = r.visibility === "画外" ? "画外" : "可见";
+    return '<div class="prop-beat-row">'
+      + '<div class="prop-beat-grid">'
+      + '<div class="field"><label>道具名称</label><input type="text" list="prop-names-list" data-prop-field="prop" value="' + A.esc(r.prop || "") + '" placeholder="如：怀表 / 黑伞"></div>'
+      + '<div class="field"><label>入镜位置 / 持有人</label><input type="text" data-prop-field="location" value="' + A.esc(r.location || "") + '" placeholder="如：林砚右手 / 桌面"></div>'
+      + '<div class="field"><label>入镜状态</label><input type="text" data-prop-field="state" value="' + A.esc(r.state || "") + '" placeholder="如：合拢 / 展开"></div>'
+      + '<div class="field"><label>画面可见性</label><select data-prop-field="visibility"><option value="可见"' + (vis === "可见" ? " selected" : "") + '>可见</option><option value="画外"' + (vis === "画外" ? " selected" : "") + '>画外</option></select></div>'
+      + '</div>'
+      + '<details class="prop-beat-more"><summary>跨镜理由与镜末变化（选填）</summary>'
+      + '<div class="prop-beat-grid">'
+      + '<div class="field"><label>跨镜变动原因</label><input type="text" data-prop-field="change" value="' + A.esc(r.change || "") + '" placeholder="说明换手或位置变化原因"></div>'
+      + '<div class="field"><label>镜末位置</label><input type="text" data-prop-field="endLocation" value="' + A.esc(r.endLocation || "") + '"></div>'
+      + '<div class="field"><label>镜末状态</label><input type="text" data-prop-field="endState" value="' + A.esc(r.endState || "") + '"></div>'
+      + '<div class="field"><label>镜内变化依据</label><input type="text" data-prop-field="transition" value="' + A.esc(r.transition || "") + '"></div>'
+      + '</div></details>'
+      + '<div class="prop-beat-foot"><button type="button" class="btn sm danger" data-act="remove-prop-beat">删除这条道具</button></div>'
+      + '</div>';
+  }
+  A.ACTIONS["add-prop-beat"] = function(){
+    var list = document.getElementById("prop-beat-list");
+    if(list) list.insertAdjacentHTML("beforeend", propBeatRowHtml({}));
+    return false;
+  };
+  A.ACTIONS["remove-prop-beat"] = function(el){
+    var row = el && el.closest && el.closest(".prop-beat-row");
+    if(row) row.remove();
+    return false;
+  };
   function modalShot(id){
     var p = A.project(), s = id ? A.shotById(p,id) : null;
+    var existingRefs = (s && s.refs) || [];
+    var matchedRefs = new Set();
+    var refChips = [];
+    REF_PREFIX.forEach(function(pair){
+      var kind = pair[0], label = pair[1];
+      ((p.assets && p.assets[kind]) || []).forEach(function(asset){
+        var token = "@" + label + ":" + asset.name;
+        var alt = "@" + asset.name;
+        var checked = existingRefs.includes(token) || existingRefs.includes(alt);
+        if(existingRefs.includes(token)) matchedRefs.add(token);
+        if(existingRefs.includes(alt)) matchedRefs.add(alt);
+        refChips.push('<label class="ref-chip"><input type="checkbox" data-ref-token="' + A.esc(token) + '"'
+          + (checked ? " checked" : "") + '><span>' + A.esc(label + " · " + asset.name) + '</span></label>');
+      });
+    });
+    var extraRefs = existingRefs.filter(function(r){ return !matchedRefs.has(r); });
+    var propOptions = ((p.assets && p.assets.props) || []).map(function(pr){
+      return '<option value="' + A.esc(pr.name) + '">';
+    }).join("");
+    var propRows = ((s && s.propBeats) || []).map(propBeatRowHtml).join("");
     A.openModal({title:(s?"编辑":"新增")+"镜头",
       body:A.fTextarea("这镜拍什么", "desc", s?s.desc:"", 3, "例如：男生在签到台拿起笔，望向迎宾牌上的合影。")
         + A.fTextarea("台词（选填）", "line", s?s.line:"", 2)
@@ -415,18 +506,44 @@
         + A.fInput("时长（秒）", "dur", s?s.dur:3, {type:"number",min:1})
         + A.fSelect("景别", "size", ["全景","中景","中近景","近景","特写"], s?s.size:"中景")
         + A.fSelect("运镜", "move", ["固定镜头","缓慢下摇","缓慢横移","微推","后拉","上摇"], s?s.move:"固定镜头")
-        + A.fInput("出镜资产（@角色、@场景、@道具）", "refs", s?(s.refs || []).join(" "):"")
         + '</div>'
+        + '<div class="field"><label>出镜资产</label>'
+        + (refChips.length ? '<div class="ref-picker">' + refChips.join("") + '</div>' : '<p class="hint">暂无角色、场景或道具卡片</p>')
+        + '</div>'
+        + A.fInput("其他引用（选填）", "extraRefs", extraRefs.join(" "), {placeholder:"如 @道具:怀表"})
         + A.fTextarea("自定义画面提示词（选填）", "prompt", s && s.prompt !== s.desc ? s.prompt : "", 2, "留空时使用上方画面描述")
-        + A.fTextarea("道具连续性（每行依次填写道具 | 入镜位置或持有人与手别 | 入镜状态 | 可见或画外 | 跨镜原因，可续填 | 镜末位置 | 镜末状态 | 镜内变化依据）","propText",
-          ((s && s.propBeats) || []).map(function(r){return A.propFields.map(function(k){return r[k]||"";}).join(" | ");}).join("\n"),3) + '</details>',
+        + '<div class="field"><label>道具连续性（选填）</label>'
+        + '<datalist id="prop-names-list">' + propOptions + '</datalist>'
+        + '<div id="prop-beat-list" class="prop-beat-list">' + propRows + '</div>'
+        + '<button type="button" class="btn sm" data-act="add-prop-beat">+ 新增道具记录</button></div></details>',
       onSubmit:async function(f){
         if(A.project().id !== p.id) throw new Error("项目已切换，请重新打开镜头");
         f.desc = f.desc.trim();
         if(!f.desc) throw new Error("请写下这个镜头拍什么");
         f.prompt = (f.prompt || "").trim() || f.desc;
-        f.propBeats = A.parseProps(f.propText || "");
-        delete f.propText;
+        var pickedRefs = Array.from(document.querySelectorAll('#modal [data-ref-token]:checked')).map(function(cb){
+          return cb.getAttribute("data-ref-token");
+        }).filter(Boolean);
+        String(f.extraRefs || "").split(/[,，\s]+/).filter(Boolean).forEach(function(tok){
+          if(!pickedRefs.includes(tok)) pickedRefs.push(tok);
+        });
+        f.refs = pickedRefs.join(" ");
+        delete f.extraRefs;
+        var beats = [];
+        document.querySelectorAll("#modal .prop-beat-row").forEach(function(row){
+          var item = {};
+          row.querySelectorAll("[data-prop-field]").forEach(function(el){
+            var k = el.getAttribute("data-prop-field");
+            item[k] = String(el.value || "").trim();
+          });
+          if(!item.prop) return;
+          var clean = {prop:item.prop, location:item.location || "", state:item.state || "", visibility:item.visibility || "可见", change:item.change || ""};
+          ["endLocation","endState","transition"].forEach(function(optKey){
+            if(item[optKey]) clean[optKey] = item[optKey];
+          });
+          beats.push(clean);
+        });
+        f.propBeats = beats;
         var action = s ? "updateShot" : "addShot", args = s ? [id,f] : [f];
         var shot = A.remoteMode() ? await serverAct(action,args,p.id) : A.act[action].apply(A.act,args);
         if(!s && shot && shot.id && A.project().id === p.id){
@@ -488,7 +605,6 @@
   /* ---------------- 动作分发 ---------------- */
   A.ACTIONS.nav = function(el,d){ A.nav(d.page); return false; };
   A.ACTIONS["go-step"] = function(el,d){ A.goStep(Number(d.n)); return false; };
-  A.ACTIONS["close-drawer"] = function(){ A.closeDrawer(); return false; };
   A.ACTIONS["close-modal"] = function(){ A.closeModal(); return false; };
   A.ACTIONS["modal-submit"] = function(){ A.submitModal(); return false; };
   /* 顶部 <select> 不复用本动作：它没有 data-id，click 冒泡会把 activeProjectId 置空。
@@ -502,6 +618,24 @@
   };
   A.ACTIONS["new-project"] = function(){ modalProject(); return false; };
   A.ACTIONS["copy-project"] = function(el,d){ A.act.copyProject(d.id); A.toast("项目已复制并切换"); };
+  A.ACTIONS["next-episode"] = async function(el,d){
+    if(el && el.disabled) return false;
+    var activeId = A.DB.activeProjectId, sourceId = d && d.id || activeId;
+    var page = A.DB.ui.page;
+    if(el) el.disabled = true;
+    try{
+      var online = A.remoteMode();
+      var created = online ? await serverAct("createNextEpisode", [sourceId], sourceId)
+        : A.act.createNextEpisode(sourceId);
+      if(!created || !created.id || !A.project(created.id)) throw new Error("未能载入新剧集，请刷新项目列表");
+      if(!online || (A.DB.activeProjectId === activeId && A.DB.ui.page === page)){
+        A.DB.activeProjectId = created.id;
+        A.DB.ui.selectedShot = null;
+        A.nav("script");
+      }
+      A.toast("已创建第 " + created.episode + " 集，并继承角色、场景、道具与音色");
+    }finally{ if(el) el.disabled = false; }
+  };
   A.ACTIONS["archive-project"] = function(el,d){
     A.confirmModal("归档项目", "归档后项目不再出现在工作台，可随时恢复。", function(){
       try { A.act.archiveProject(d.id); A.toast("项目已归档"); }
@@ -840,10 +974,35 @@
     A.DB.ui.renderQuality = d.quality === "preview" ? "preview" : "final";
     A.save();
   };
+  function requireProject(pid){
+    if(!A.project() || A.project().id !== pid) throw new Error("项目已切换，已停止后续操作");
+  }
+  async function syncInlinePrompt(shotId, pid){
+    if(pid) requireProject(pid);
+    var box = document.getElementById("bench-prompt");
+    var p = A.project();
+    var id = shotId || (box && box.dataset && box.dataset.shotId);
+    var shot = p && id && A.shotById(p, id);
+    if(!box || !shot || (box.dataset && box.dataset.shotId && box.dataset.shotId !== shot.id)) return false;
+    var next = String(box.value || "").trim() || shot.desc || "";
+    var cur = shot.prompt || shot.desc || "";
+    if(next === cur) return false;
+    var payload = {prompt: next};
+    if(A.remoteMode()) await serverAct("updateShot", [shot.id, payload], p.id);
+    else A.act.updateShot(shot.id, payload);
+    requireProject(p.id);
+    return true;
+  }
+  A._syncInlinePrompt = syncInlinePrompt;
+  A.ACTIONS["save-inline-prompt"] = genGuard(async function(el, d){
+    var saved = await syncInlinePrompt(d.id);
+    A.toast(saved ? "提示词已保存" : "提示词未变化");
+  });
   function renderQuality(kind){ return A.effectiveRenderQuality(kind || "keyframe"); }
   A.ACTIONS["generate-single"] = async function(el,d){
     el.disabled = true;
     try {
+      await syncInlinePrompt(d.id);
       var q = renderQuality("keyframe");
       var args = q === "preview" ? [[d.id], 1, "preview"] : [[d.id], 1];
       if(A.remoteMode()) await serverAct("submitTasks", args, A.DB.activeProjectId);
@@ -887,10 +1046,11 @@
        先给一个总数，用户点头才提交。价格为 0（自带密钥）时不打扰。 */
     var p = A.project();
     var ready = p ? p.shots.filter(function(s){ return s.state === "locked" || s.state === "dirty"; }).length : 0;
+    var q = renderQuality("keyframe");
     var unit = A.keyframePrice();
     var total = ready * unit * n;
-    var submit = function(){
-      var q = renderQuality("keyframe");
+    var submit = async function(){
+      await syncInlinePrompt(null, p.id);
       var count = q === "preview" ? A.act.submitTasks(null, n, q) : A.act.submitTasks(null, n);
       A.ensureTicker();
       A.toast(n > 1
@@ -898,18 +1058,18 @@
         : "已提交 " + count + " 个镜头" + (q === "preview" ? "（快速预览）" : ""));
     };
     if(!ready){ A.toast("没有可生成的镜头：请先在分镜页锁定镜头"); return false; }
-    if(total <= 0){ submit(); return false; }
+    if(total <= 0) return submit();
     A.confirmModal("确认生成关键帧",
       ready + " 个镜头" + (n > 1 ? " × " + n + " 张候选" : "") + "，共 " + total + " 积分"
-        + "（" + unit + " / 张）。提交后按张预占，失败会退回。",
+        + "（" + unit + " / 张）" + (q === "preview" ? "（快速预览，仅作草稿候选）" : "") + "。提交后按张预占，失败会退回。",
       submit);
     return false;
   };
   /* 批量图生视频。结果必须**如实分层**：queued 可能为 0（全部跳过），
      那不是失败，也不是成功——要把「跳过了几个、为什么」说清楚。
      全 busy 和全没关键帧是两种完全不同的处置，不能合并成一句「没有可提交的镜头」。 */
-  var runVideoBatch = genGuard(async function(){
-    var q = renderQuality("image-to-video");
+  var runVideoBatch = genGuard(async function(pid, q){
+    await syncInlinePrompt(null, pid);
     var r = q === "preview" ? await A.act.submitVideoTasks(null, {quality: "preview"}) : await A.act.submitVideoTasks(null);
     var queued = Number((r && r.queued) || 0);
     var reserve = Number((r && r.reserve) || 0);
@@ -1011,9 +1171,10 @@
     var project = A.project();
     var plan = A.filmPlan(project);
     if(!project || !plan) throw new Error("没有可用的项目");
-    if(!plan.shots) throw new Error("这个项目还没有镜头：请先在剧本页生成分镜");
+    if(!plan.shots) throw new Error("这个项目还没有镜头：请先在分镜页生成或新增镜头");
     var pid = project.id;
 
+    await syncInlinePrompt(null, pid);
     var drafts = project.shots.filter(function(s){ return s.state !== "locked"; });
     if(drafts.length) A.toast("正在锁定 " + drafts.length + " 个草稿镜头…");
     for(var i = 0; i < drafts.length; i++){
@@ -1033,7 +1194,7 @@
     var project = A.project();
     var plan = A.filmPlan(project);
     if(!plan){ A.toast("没有可用的项目"); return false; }
-    if(!plan.shots){ A.toast("这个项目还没有镜头：请先在剧本页生成分镜"); return false; }
+    if(!plan.shots){ A.toast("这个项目还没有镜头：请先在分镜页生成或新增镜头"); return false; }
     if(plan.done && !plan.needKeyframes && !plan.needVideos && !plan.drafts){
       A.toast("成片已是最新，直接到「审片与导出」下载即可");
       return false;
@@ -1070,19 +1231,19 @@
      没有总额确认的批量花钱按钮是设计缺陷，与「归档要确认」自相矛盾。 */
   A.ACTIONS["submit-video-tasks"] = function(){
     var p = A.project();
+    var q = renderQuality("image-to-video");
     var unit = A.priceOf("image-to-video");
     var ready = p ? p.shots.filter(function(s){
-      return s.imageUrl && !s.videoUrl && !A.isBusy(p.id, "shot", s.id);
+      return s.imageUrl && (!s.videoUrl || (q !== "preview" && A.shotUsesPreviewVideo(s))) && !A.isBusy(p.id, "shot", s.id);
     }).length : 0;
-    if(!ready){
-      /* 具体原因交给服务端：它会区分「没有关键帧」与「已有在途任务」。 */
-      return runVideoBatch();
-    }
-    if(!(unit > 0)) return runVideoBatch();
-    A.confirmModal("确认生成视频",
-      ready + " 个镜头 × " + unit + " 积分 = 共 " + (ready * unit) + " 积分。"
-        + "提交后按镜预占（含 20% 余量），失败会退回。",
-      function(){ runVideoBatch(); });
+    var upgrade = q === "final" && p.shots.some(function(s){ return A.shotUsesPreviewVideo(s) && s.imageUrl; });
+    if(!ready || (!(unit > 0) && !upgrade)) return runVideoBatch(p.id, q);
+    A.confirmModal(upgrade ? "确认生成正式视频" : "确认生成视频",
+      ready + " 个镜头" + (unit == null ? "，单价暂不可用" : " × " + unit + " 积分 = 共 " + (ready * unit) + " 积分")
+        + (q === "preview" ? "（快速预览，仅作草稿候选）" : "") + "。"
+        + (upgrade ? "已有预览的镜头将发起新的正式生成，完成后请在候选中采用。" : "")
+        + (unit > 0 ? "提交后按镜预占（含 20% 余量）。" : ""),
+      function(){ return runVideoBatch(p.id, q); });
     return false;
   };
   /* 产物回退：把某个镜头换回它历史里用过的一版。会覆盖当前画面，
@@ -1192,13 +1353,15 @@
     if(t && t.kind==="video"){A.openVideoTakes(t.shotId,t.frames[Number(d.index)]);return false;}
     A.act.pickFrame(d.id, Number(d.index));
   };
-  A.ACTIONS["reroll-task"] = function(el,d){
+  A.ACTIONS["reroll-task"] = genGuard(async function(el,d){
+    var task = (A.DB.tasks || []).find(function(x){ return x.id === d.id; });
+    if(task && task.shotId) await syncInlinePrompt(task.shotId);
     var q = renderQuality("keyframe");
     if(q === "preview") A.act.rerollTask(d.id, q);
     else A.act.rerollTask(d.id);
     A.ensureTicker();
     A.toast(q === "preview" ? "已开始快速预览重绘" : "已开始重绘");
-  };
+  });
   function modalCancel(taskId){
     A.openModal({title:"取消任务",
       body:A.fTextarea("取消原因（选填）", "reason", "", 2),
@@ -1289,11 +1452,15 @@
     var start = p.audio.subtitles.reduce(function(sec,s){return Math.max(sec,A.cueSeconds(s.out) || 0);},0);
     var sub = id && p.audio.subtitles.find(function(s){return s.id === id;});
     if(id && !sub) throw new Error("此字幕已删除");
+    var voiceOpts = [{value:"", label:"跟随顶部默认音色"}].concat((p.audio.voices || []).map(function(v){
+      return {value:v.id, label:v.character + " · " + v.voice};
+    }));
     A.openModal({title:sub ? "编辑字幕" : "新增字幕",
       body:A.fTextarea("字幕文本", "text", sub ? sub.text : "", 2) + '<div class="grid g2">'
         + A.fInput("开始时间（分:秒）", "in", sub ? sub.in : A.cueClock(start))
         + A.fInput("结束时间（分:秒）", "out", sub ? sub.out : A.cueClock(start + 3)) + '</div>'
-        + (sub && sub.audio_url ? '<p class="hint">修改文字后需要为这句重新配音。仅调整时间会保留配音。</p>' : ''),
+        + ((p.audio.voices || []).length ? A.fSelect("绑定音色", "voiceId", voiceOpts, (sub && sub.voiceId) || "") : "")
+        + (sub && sub.audio_url ? '<p class="hint">修改文字或绑定音色后需要重新配音。仅调整时间会保留配音。</p>' : ''),
       onSubmit:async function(f){
         if(A.project().id !== p.id) throw new Error("项目已切换，请重新打开字幕");
         var from = A.cueSeconds(f.in), to = A.cueSeconds(f.out);
@@ -1333,6 +1500,111 @@
     } finally { if(el) el.disabled = false; }
   }
   A.ACTIONS["save-bgm"] = genGuard(function(el){ return saveProjectMix(el); });
+  A.ACTIONS["clear-bgm"] = genGuard(async function(el){
+    var p = A.project();
+    if(!p) return;
+    var payload = {clear:true, voiceLevel:p.audio.bgm.voiceLevel, bgmLevel:p.audio.bgm.bgmLevel};
+    if(el) el.disabled = true;
+    try{
+      if(A.remoteMode()) await serverAct("saveBgm", [payload], p.id);
+      else A.act.saveBgm(payload);
+      A.toast("已移除背景音乐");
+    } finally { if(el) el.disabled = false; }
+  });
+  A.ACTIONS["sync-subtitles-from-shots"] = genGuard(async function(){
+    var p = A.project();
+    var r = A.remoteMode() ? await serverAct("syncSubtitlesFromShots", [], p.id) : A.act.syncSubtitlesFromShots();
+    var n = Number((r && r.count) || 0);
+    A.toast(n ? "已从分镜同步 " + n + " 条字幕" : "当前分镜没有可同步的台词或旁白");
+  });
+  A.ACTIONS["batch-tts"] = function(){
+    if(!A.remoteMode()){ A.toast("批量配音需要连接工作台服务"); return false; }
+    var p = A.project();
+    var voices = (p.audio && p.audio.voices) || [];
+    if(!voices.length){ A.toast("请先新增一个角色音色"); return; }
+    var todo = (p.audio.subtitles || []).filter(function(s){ return !s.audio_url; })
+      .map(function(s){ return {id:s.id,text:s.text,voiceId:s.voiceId}; });
+    if(!todo.length){ A.toast("全部字幕已有配音"); return; }
+    var sel = document.getElementById("subtitle-voice");
+    var fallback = (sel && sel.value) || voices[0].id;
+    var price = A.priceOf("tts-preview");
+    if(price == null){ A.toast("暂时无法获取单价，请先检查计费设置。"); return false; }
+    var estimate = todo.length + " 句 × " + price + " 积分，预计共 " + todo.length * price + " 积分。";
+    A.confirmModal("确认批量配音", estimate + "仅为尚未配音的字幕生成音频。", async function(){
+      var done = 0;
+      for(var i = 0; i < todo.length; i++){
+        requireProject(p.id);
+        if(!A.remoteMode()) throw new Error("连接已断开，已停止批量配音");
+        var row = todo[i];
+        var current = A.project().audio.subtitles.find(function(s){ return s.id === row.id; });
+        if(!current || current.audio_url) continue;
+        if(current.text !== row.text || current.voiceId !== row.voiceId || A.priceOf("tts-preview") !== price){
+          throw new Error("字幕、音色或单价已变化，请重新确认批量配音");
+        }
+        var result = await A.act["tts-preview"](row.voiceId || fallback, row.id);
+        if(!result || !result.audio_url) throw new Error("未取得音频，已停止批量配音");
+        done++;
+      }
+      A.toast("已为 " + done + " 条字幕生成配音");
+    });
+    return false;
+  };
+  function srtTimestamp(raw){
+    var sec = A.cueSeconds(raw) || 0;
+    var hh = Math.floor(sec / 3600), mm = Math.floor((sec % 3600) / 60), ss = sec % 60;
+    return String(hh).padStart(2, "0") + ":" + String(mm).padStart(2, "0") + ":" + String(ss).padStart(2, "0") + ",000";
+  }
+  A.ACTIONS["download-srt"] = function(){
+    var p = A.project();
+    var lines = (p && p.audio && p.audio.subtitles) || [];
+    if(!lines.length){ A.toast("暂无可导出的字幕"); return; }
+    var url = "";
+    var revoke = false;
+    if(A.remoteMode()){
+      url = "/api/v1/drama/projects/" + encodeURIComponent(p.id) + "/subtitles.srt";
+    } else if(typeof Blob !== "undefined" && typeof URL !== "undefined" && URL.createObjectURL){
+      var srt = lines.map(function(s, idx){
+        return (idx + 1) + "\n" + srtTimestamp(s["in"]) + " --> " + srtTimestamp(s.out) + "\n" + (s.text || "").trim() + "\n";
+      }).join("\n");
+      url = URL.createObjectURL(new Blob([srt], {type:"text/plain;charset=utf-8"}));
+      revoke = true;
+    } else {
+      A.toast("当前环境不支持直接下载字幕"); return;
+    }
+    var safeName = String((p && p.name) || "subtitles").replace(/[\\/:*?"<>|]/g, "_");
+    var a = document.createElement("a");
+    a.href = url; a.download = safeName + ".srt";
+    document.body.appendChild(a); a.click(); a.remove();
+    if(revoke) URL.revokeObjectURL(url);
+    A.toast("开始下载 SRT 字幕");
+  };
+  async function createMotion(pid,id){
+    requireProject(pid);
+    if(!A.remoteMode()) throw new Error("动态运镜需要连接本机工作台服务");
+    var p = A.project(), shot = A.shotById(p,id);
+    if(!shot || !A.canRenderMotion(p,shot)) throw new Error("请检查关键帧和该镜头的在途任务");
+    var result = await A.act.renderMotionClip(id);
+    if(!result || !result.videoUrl || result.videoUrl === shot.imageUrl) throw new Error("未取得运镜视频");
+    return result;
+  }
+  A.ACTIONS["render-motion-clip"] = genGuard(async function(el, d){
+    var result = await createMotion(A.project().id, d.id);
+    A.toast(result.adopted ? "已生成动态运镜视频（0 积分）" : "已生成运镜候选（0 积分），请在候选选片中查看");
+  });
+  A.ACTIONS["batch-motion-clips"] = genGuard(async function(){
+    var p = A.project();
+    var todo = p.shots.filter(function(s){ return !s.videoUrl && A.canRenderMotion(p,s); });
+    if(!todo.length){ A.toast("没有可生成的空闲镜头，请检查关键帧和在途任务"); return; }
+    var done = 0;
+    for(var i = 0; i < todo.length; i++){
+      requireProject(p.id);
+      var current = A.shotById(A.project(),todo[i].id);
+      if(!current || current.videoUrl || !A.canRenderMotion(A.project(),current)) continue;
+      await createMotion(p.id,current.id);
+      done++;
+    }
+    A.toast("已为 " + done + " 个镜头生成动态运镜视频（0 积分）");
+  });
   /* BGM / 参考图上传：raw body 直传 /api/v1/drama/uploads，不经过 /action，
      所以既不进 ACTION_PRICES 也不扣积分。回包是完整 state，直接灌进 A.DB。
      genGuard 定义在下方函数声明里，会被引擎提升，可在此使用。 */
@@ -1760,9 +2032,12 @@
     A.toast(count ? "已新增 " + count + " 项素材，请分别检查角色、场景和道具" : "本次没有新增素材");
   });
 
-  A.ACTIONS["resplit-shots-v2"] = genGuard(async function(){
+  A.ACTIONS["resplit-shots-v2"] = genGuard(async function(el,d){
+    var project = A.project(), timed = d && d.timed === "1";
     var run = async function(opts){
+      requireProject(project.id);
       if(A.scriptDrafts[A.project().id]) await saveEditor();
+      requireProject(project.id);
       var r = opts ? await A.act["resplit-shots-v2"](opts) : await A.act["resplit-shots-v2"]();
       A.toast("分镜已更新，共 " + ((r && r.count) || 0) + " 个镜头");
     };
@@ -1770,15 +2045,30 @@
     // 替换后找不回来，必须先让用户看到数量并确认（服务端同样会拒绝未确认的请求）。
     var drafts = A.project().shots.filter(function(x){ return x.state !== "locked"; });
     var produced = drafts.filter(function(x){ return x.videoUrl || x.imageUrl; });
-    if(!produced.length) return run();
+    if(!produced.length && !timed) return run();
     var videos = produced.filter(function(x){ return x.videoUrl; }).length;
     A.openModal({
-      title:"重新生成分镜",
-      note:"将替换 " + drafts.length + " 个未锁定镜头，其中 " + produced.length
+      title:timed ? "按时长拆镜" : "重新生成分镜",
+      note:produced.length ? "将替换 " + drafts.length + " 个未锁定镜头，其中 " + produced.length
         + " 个已生成画面（含 " + videos + " 段视频），替换后无法找回，已消耗的积分不退还。"
-        + "需要保留的镜头请先锁定。",
-      submitLabel:"确认替换",
-      onSubmit: genGuard(async function(){ await run({discardGenerated:true}); })
+        + "需要保留的镜头请先锁定。" : (drafts.length ? "将替换 " + drafts.length + " 个未锁定的草稿镜头。" : ""),
+      body:timed ? '<p class="hint">只计算新拆出的镜头，已锁定镜头会额外保留。每镜至少 1 秒。</p>'
+        + A.fInput("新镜头数量（1–60）","shot_count",Math.min(60, Math.ceil(project.duration / 3)),{type:"number",min:1,max:60})
+        + A.fInput("新镜头总时长（秒）","total_seconds",project.duration,{type:"number",min:1}) : "",
+      submitLabel:produced.length ? "确认替换" : "开始拆镜",
+      onSubmit:async function(f){
+        var opts = produced.length ? {discardGenerated:true} : {};
+        if(timed){
+          if(!A.remoteMode()) throw new Error("请先连接工作台服务");
+          opts.shot_count = Number(f.shot_count);
+          opts.total_seconds = Number(f.total_seconds);
+          if(!Number.isSafeInteger(opts.shot_count) || opts.shot_count < 1 || opts.shot_count > 60
+            || !Number.isSafeInteger(opts.total_seconds) || opts.total_seconds < opts.shot_count){
+            throw new Error("镜头数须为 1 至 60，总时长须为整数且每镜至少 1 秒");
+          }
+        }
+        await run(opts);
+      }
     });
     return false;
   });
@@ -2007,6 +2297,7 @@
         + (price ? '<div class="hint">本次消耗 ' + price + ' 积分' + limitHint(price) + '</div>' : ''),
       submitLabel:"开始生成",
       onSubmit: async function(f){
+        await syncInlinePrompt(shotId, p.id);
         var q = canPreview && f.quality === "preview" ? "preview" : "final";
         var r = q === "preview"
           ? await A.act["image-to-video"](shotId, f.assetId || "", null, "preview")
@@ -2243,7 +2534,7 @@
     });
     document.addEventListener("dragend", function(){ clearDragMarkers(); dragClip = null; });
     document.addEventListener("keydown", function(e){
-      if(e.key === "Escape"){ A.closeModal(); A.closeDrawer(); A.closeNav(); }
+      if(e.key === "Escape"){ A.closeModal(); A.closeNav(); }
       var target = e.target;
       if(!target || !target.closest || !target.closest("#modal") || target.closest("dialog")) return;
       if(e.key === "Enter" && !e.isComposing && !e.repeat && target.tagName === "INPUT"

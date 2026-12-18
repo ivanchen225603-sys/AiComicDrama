@@ -29,6 +29,7 @@ from typing import Any, NoReturn
 from urllib.parse import urlsplit
 
 from . import obs
+from .animatic import render_motion_clip
 from .asset_prompts import (
     ASSET_TEMPLATES,
     REFERENCE_ANCHORS,
@@ -37,7 +38,14 @@ from .asset_prompts import (
     character_portrait_prompt,
 )
 from .audio_upload import validate_bgm
-from .compose import mix_levels, parse_clock, parse_resolution, parse_subtitle_mode, video_file_spec
+from .compose import (
+    mix_levels,
+    parse_clock,
+    parse_resolution,
+    parse_subtitle_mode,
+    probe_duration,
+    video_file_spec,
+)
 from .credentials import CredentialStore
 from .errors import AppError
 from .media_store import _LOCAL_URL, DramaMediaStore
@@ -82,6 +90,7 @@ from .sample_media import (
     character_identity,
     character_sheet_prompt,
     character_view_prompt,
+    dimensions,
     prompt_with_settings,
 )
 from .script_diff import diff_scripts
@@ -352,6 +361,15 @@ def _fail(code: str, message: str, status: int = 400) -> NoReturn:
     raise AppError(code, message, status)
 
 
+def _default_res_for_ratio(ratio: Any) -> str:
+    text = str(ratio or "").strip()
+    if text.startswith("16:9"):
+        return "1920 × 1080 / 24fps"
+    if text.startswith("1:1"):
+        return "1080 × 1080 / 24fps"
+    return str(DEFAULT_SETTINGS["res"])
+
+
 # 资产分类白名单。前端只发这三个键；服务端必须自己校验，
 # 否则 assets[typ] 会 KeyError 抛 500。
 ASSET_TYPES = tuple(ASSET_REF_PREFIXES)
@@ -468,13 +486,27 @@ def _candidate_count(value: Any) -> int:
 def _clear_subtitle_audio(audio: dict[str, Any], sub: dict[str, Any]) -> None:
     """旧项目在无逐句配音时混入音色试听，避免已改词或删除的旧配音回到片头。"""
     url = sub.pop("audio_url", None)
+    sub.pop("audioCharacter", None)
+    sub.pop("audioDuration", None)
+    sub.pop("durationWarning", None)
     if not url:
         return
     for voice in audio["voices"]:
         if voice.get("audio_url") == url:
             voice.pop("audio_url", None)
-    sub.pop("voiceId", None)
-    sub.pop("audioCharacter", None)
+
+
+def _update_duration_warning(sub: dict[str, Any]) -> None:
+    sub.pop("durationWarning", None)
+    duration = sub.get("audioDuration")
+    if not sub.get("audio_url") or not isinstance(duration, (float, int)):
+        return
+    window = max(0.2, (parse_clock(sub.get("out")) - parse_clock(sub.get("in"))) / 1000)
+    if duration > window + 0.3:
+        sub["durationWarning"] = (
+            f"配音实长 {duration:.1f}s 超出字幕窗口 {window:.0f}s，"
+            "合成时将截断，建议延长镜头或缩短台词"
+        )
 
 
 def _as_dict(value: Any, field: str) -> dict[str, Any]:
@@ -559,10 +591,16 @@ def _reid_project(proj: dict[str, Any], new_pid: str) -> dict[str, Any]:
     for export in clone.get("exports", []):
         export["id"] = _uid("ex")
     audio = clone.get("audio") or {}
+    voice_ids = {}
     for key in ("voices", "subtitles"):
         for item in audio.get(key, []):
             if isinstance(item, dict) and "id" in item:
+                old_id = item["id"]
                 item["id"] = _uid("t")
+                if key == "voices":
+                    voice_ids[old_id] = item["id"]
+                elif item.get("voiceId") in voice_ids:
+                    item["voiceId"] = voice_ids[item["voiceId"]]
     return clone
 
 
@@ -1980,8 +2018,8 @@ class DramaService:
         label = ""
         asset_type = str(asset_type or "").strip()
         if view_asset_id or view:
-            if not proj or kind != "reference" or asset_type not in ("characters", "props"):
-                _fail("invalid_field", "请选择当前项目的角色或道具", 400)
+            if not proj or kind != "reference" or asset_type not in ASSET_TYPES:
+                _fail("invalid_field", "请选择当前项目的角色、场景或道具", 400)
             target = next((a for a in proj["assets"][asset_type] if a["id"] == view_asset_id), None)
             if target is None:
                 _fail("asset_missing", "参考图所属资产不存在", 404)
@@ -2270,6 +2308,8 @@ class DramaService:
                 [sid, int(shots[sid].get("dur") or 0), str(shots[sid].get("videoUrl") or "")]
                 for sid in ordered
             ],
+            "subtitleMode": parse_subtitle_mode(proj.get("subtitleMode")),
+            "outputResolution": parse_resolution(proj.get("outputResolution")),
             "subtitles": [
                 [
                     str(x.get("in")),
@@ -2420,7 +2460,12 @@ class DramaService:
 
     @classmethod
     def _shot_request(
-        cls, shot: dict[str, Any], proj: dict[str, Any], explicit: Any
+        cls,
+        shot: dict[str, Any],
+        proj: dict[str, Any],
+        explicit: Any,
+        *,
+        include_shot_image: bool = True,
     ) -> tuple[dict[str, Any], str | None]:
         req = dict(shot)
         req["project_id"] = proj.get("id")
@@ -2437,7 +2482,11 @@ class DramaService:
         explicit_url = (
             cls._asset_image(proj, str(explicit).strip()) if explicit not in (None, "") else ""
         )
-        first_url = explicit_url or str(shot.get("imageUrl") or "") or anchor_url
+        first_url = (
+            explicit_url
+            or (str(shot.get("imageUrl") or "") if include_shot_image else "")
+            or anchor_url
+        )
         if not cls._media_id(first_url):
             first_url = ""
         req["first_frame_url"] = first_url
@@ -2506,12 +2555,16 @@ class DramaService:
             ):
                 return f"凭据 {charge.get('id')} 停在「{charge.get('state')}」"
         for task in state.get("tasks", []):
-            if task.get("state") not in UNSETTLED_TASK_STATES:
+            state_name = task.get("state")
+            worker_active = bool(task.get("workerClaimed")) and state_name == "queued"
+            if state_name not in UNSETTLED_TASK_STATES and not worker_active:
                 continue
             if (project_id and task.get("projectId") == project_id) or (
                 target and f"shot:{task.get('shotId')}" == target
             ):
-                return f"任务 {task.get('id')} 停在「{task.get('state')}」"
+                if worker_active:
+                    return f"任务 {task.get('id')} 正在由 Worker 执行"
+                return f"任务 {task.get('id')} 停在「{state_name}」"
         return None
 
     @staticmethod
@@ -3690,60 +3743,63 @@ class DramaService:
         return f"{mm:02d}:{ss:02d}"
 
     @classmethod
-    def _sync_subtitles_for_order(
-        cls, proj: dict[str, Any], old_order: list[str], new_order: list[str]
-    ) -> list[str]:
-        """重排镜头或时间线片段后，按镜头原时间窗口迁移随镜头走的对白字幕与逐句配音。
-
-        BGM 等全片轨道保持原时间轴不动；跨镜或移至片尾后超出总时长的字幕会标出重对齐提示。
-        """
+    def _timeline_windows(
+        cls, proj: dict[str, Any], order: list[str] | None = None
+    ) -> tuple[list[tuple[str, int, int]], int]:
         shots = {str(s["id"]): s for s in proj.get("shots") or [] if isinstance(s, dict)}
         if not shots:
+            return [], 0
+        seen: set[str] = set()
+        seq: list[str] = []
+        raw_order = (
+            order if order is not None else ((proj.get("timeline") or {}).get("order") or [])
+        )
+        for sid in raw_order:
+            key = str(sid)
+            if key in shots and key not in seen:
+                seen.add(key)
+                seq.append(key)
+        for sid in shots:
+            if sid not in seen:
+                seen.add(sid)
+                seq.append(sid)
+        windows: list[tuple[str, int, int]] = []
+        cursor = 0
+        for sid in seq:
+            dur = max(0, int(shots[sid].get("dur") or 0))
+            windows.append((sid, cursor, cursor + dur))
+            cursor += dur
+        return windows, cursor
+
+    @classmethod
+    def _sync_subtitles_for_windows(
+        cls, proj: dict[str, Any], old_windows: list[tuple[str, int, int]]
+    ) -> list[str]:
+        """时间线重排、修改镜头时长或增删镜头后，同步迁移随镜头走的对白字幕与逐句配音。"""
+        if not old_windows:
             return []
-
-        def normalize(raw: list[str]) -> list[str]:
-            seen: set[str] = set()
-            ordered: list[str] = []
-            for sid in raw:
-                key = str(sid)
-                if key in shots and key not in seen:
-                    seen.add(key)
-                    ordered.append(key)
-            for sid in shots:
-                if sid not in seen:
-                    seen.add(sid)
-                    ordered.append(sid)
-            return ordered
-
-        old_seq = normalize(old_order)
-        new_seq = normalize(new_order)
-        if old_seq == new_seq:
-            return []
-
         audio = proj.get("audio") or {}
         subtitles = audio.get("subtitles")
         if not isinstance(subtitles, list) or not subtitles:
             return []
 
-        old_windows: list[tuple[str, int, int]] = []
-        cursor = 0
-        for sid in old_seq:
-            dur = max(0, int(shots[sid].get("dur") or 0))
-            old_windows.append((sid, cursor, cursor + dur))
-            cursor += dur
-
-        new_windows: list[tuple[str, int, int]] = []
-        new_starts: dict[str, int] = {}
-        cursor = 0
-        for sid in new_seq:
-            dur = max(0, int(shots[sid].get("dur") or 0))
-            new_starts[sid] = cursor
-            new_windows.append((sid, cursor, cursor + dur))
-            cursor += dur
-        total_sec = cursor
+        new_windows, total_sec = cls._timeline_windows(proj)
+        new_starts = {sid: ws for sid, ws, _ in new_windows}
+        new_ends = {sid: we for sid, _, we in new_windows}
+        if new_windows == old_windows:
+            return []
 
         def covered(windows: list[tuple[str, int, int]], s_sec: int, e_sec: int) -> list[str]:
             return [sid for sid, ws, we in windows if we > ws and we > s_sec and ws < e_sec]
+
+        fallback_starts: dict[str, int] = {}
+        for idx, (sid, _, _) in enumerate(old_windows):
+            next_start = total_sec
+            for tail_sid, _, _ in old_windows[idx + 1 :]:
+                if tail_sid in new_starts:
+                    next_start = new_starts[tail_sid]
+                    break
+            fallback_starts[sid] = next_start
 
         warnings: list[str] = []
         for sub in subtitles:
@@ -3755,6 +3811,20 @@ class DramaService:
                 continue
             for sid, w_start, w_end in old_windows:
                 if w_start <= start_sec < w_end:
+                    if sid not in new_starts:
+                        delta = fallback_starts[sid] - w_start
+                        new_in = max(0, start_sec + delta)
+                        new_out = max(new_in + 1, end_sec + delta)
+                        if delta:
+                            sub["in"] = cls._format_clock(new_in)
+                            sub["out"] = cls._format_clock(new_out)
+                        sub["checked"] = False
+                        sub["realignHint"] = "原所属镜头已删除，请核对或删除对应对白字幕"
+                        warnings.append(
+                            f"{sub['in']}–{sub['out']} {str(sub.get('text') or '')[:16]}"
+                        )
+                        break
+
                     old_covered = covered(old_windows, start_sec, end_sec)
                     delta = new_starts[sid] - w_start
                     new_in = max(0, start_sec + delta)
@@ -3766,12 +3836,15 @@ class DramaService:
                     crossed = end_sec > w_end or len(old_covered) > 1
                     overflowed = new_out > total_sec > 0
                     span_changed = old_covered != new_covered
-                    if overflowed or (crossed and (delta != 0 or span_changed)):
+                    shortened = end_sec <= w_end and new_out > new_ends[sid]
+                    if overflowed or shortened or (crossed and (delta != 0 or span_changed)):
                         sub["checked"] = False
                         sub["realignHint"] = (
-                            f"移至片尾后超出总时长（{cls._format_clock(total_sec)}），"
+                            f"超出总时长（{cls._format_clock(total_sec)}），"
                             "合成时会被截断，请重新对齐"
                             if overflowed
+                            else "镜头时长缩短导致原对白超出当前镜头，请重新核对时间轴"
+                            if shortened
                             else "原字幕跨镜头边界，重排后所覆盖画面已变化，请重新核对时间轴"
                         )
                         warnings.append(
@@ -3790,6 +3863,17 @@ class DramaService:
         )
         subtitles[:] = [pair[1] for pair in indexed]
         return warnings
+
+    @classmethod
+    def _sync_subtitles_for_order(
+        cls, proj: dict[str, Any], old_order: list[str], new_order: list[str]
+    ) -> list[str]:
+        """重排镜头或时间线片段后，按镜头原时间窗口迁移随镜头走的对白字幕与逐句配音。
+
+        BGM 等全片轨道保持原时间轴不动；跨镜或移至片尾后超出总时长的字幕会标出重对齐提示。
+        """
+        old_windows, _ = cls._timeline_windows(proj, old_order)
+        return cls._sync_subtitles_for_windows(proj, old_windows)
 
     @classmethod
     def _kind_label(cls, task: dict[str, Any]) -> str:
@@ -3902,7 +3986,7 @@ class DramaService:
         source = {
             "shot": {
                 key: shot.get(key)
-                for key in ("imageUrl", "dur", "desc", "prompt", "move", "propBeats")
+                for key in ("imageUrl", "dur", "desc", "prompt", "size", "move", "propBeats")
             },
             "settings": cls._project_settings(proj),
             "references": reference_plan(proj["assets"], shot),
@@ -3926,8 +4010,10 @@ class DramaService:
         shot = next((x for x in (proj or {}).get("shots", []) if x["id"] == task["shotId"]), None)
         if proj is None or shot is None:
             return {}, None, None, None
-        req, asset_id = service._shot_request(shot, proj, None)
         kind = service._task_kind(task)
+        req, asset_id = service._shot_request(
+            shot, proj, None, include_shot_image=(kind == "video")
+        )
         req["seed"] = task.get("seed", shot.get(f"{kind}_seed", shot.get("seed")))
         if req["seed"] is None and task.get("sourceProvider") == "comfyui":
             # The task ID already contains random entropy and survives pump restarts.
@@ -3963,6 +4049,10 @@ class DramaService:
                 req.update(
                     prompt=source["prompt"],
                     first_frame_url=source["frame"],
+                    first_frame_asset_id=service._media_id(source["frame"]),
+                    # 旧任务没有记录景别和运镜，不能把后来编辑的值混进旧提示词。
+                    size=source.get("size", ""),
+                    move=source.get("move", ""),
                     dur=source["duration"],
                     seed=int(source["seed"]),
                     project_settings=source["settings"],
@@ -4363,11 +4453,11 @@ class DramaService:
                 "episodeTitle": f.get("episodeTitle") or "未命名",
                 "genre": f.get("genre") or DEFAULT_SETTINGS["genre"],
                 "style": f.get("style") or DEFAULT_SETTINGS["style"],
-                "ratio": f.get("ratio") or DEFAULT_SETTINGS["ratio"],
+                "ratio": (ratio := f.get("ratio") or DEFAULT_SETTINGS["ratio"]),
                 "eps": _as_int(f.get("eps") or 12, "eps", 1),
                 "duration": _as_int(f.get("duration") or 90, "duration", 1),
                 "budget": _as_int(f.get("budget") or 3000, "budget", 1),
-                "res": DEFAULT_SETTINGS["res"],
+                "res": f.get("res") or _default_res_for_ratio(ratio),
                 "archived": False,
                 "createdAt": time.strftime("%m-%d %H:%M", time.localtime()),
                 "script": {
@@ -4407,6 +4497,87 @@ class DramaService:
             s["projects"].append(clone)
             s["activeProjectId"] = clone["id"]
             return clone
+        if name == "createNextEpisode":
+            import copy
+
+            src = (
+                next((x for x in s["projects"] if x["id"] == arg(0)), _MISSING)
+                if arg(0)
+                else need_project()
+            )
+            if src is None:
+                _fail("project_missing", "项目不存在", 404)
+            next_ep = int(src.get("episode") or 1) + 1
+            copied_assets: dict[str, list[dict[str, Any]]] = {}
+            for kind in ASSET_TYPES:
+                items = copy.deepcopy((src.get("assets") or {}).get(kind) or [])
+                for asset in items:
+                    asset["id"] = _uid("a")
+                copied_assets[kind] = items
+            copied_voices = []
+            for voice in (src.get("audio") or {}).get("voices") or []:
+                if not isinstance(voice, dict):
+                    continue
+                cloned = {
+                    k: v
+                    for k, v in copy.deepcopy(voice).items()
+                    if k not in ("audio_url", "candidates")
+                }
+                cloned["id"] = _uid("vo")
+                copied_voices.append(cloned)
+            nxt = {
+                "id": _uid("p"),
+                "name": str(src.get("name") or "未命名"),
+                "season": int(src.get("season") or 1),
+                "episode": next_ep,
+                "episodeTitle": f"第 {next_ep} 集",
+                "genre": src.get("genre") or DEFAULT_SETTINGS["genre"],
+                "style": src.get("style") or DEFAULT_SETTINGS["style"],
+                "ratio": src.get("ratio") or DEFAULT_SETTINGS["ratio"],
+                "eps": max(int(src.get("eps") or 12), next_ep),
+                "duration": int(src.get("duration") or 90),
+                "budget": int(src.get("budget") or 3000),
+                "res": src.get("res") or _default_res_for_ratio(src.get("ratio")),
+                "subtitleMode": parse_subtitle_mode(src.get("subtitleMode")),
+                "outputResolution": parse_resolution(src.get("outputResolution")),
+                "archived": False,
+                "createdAt": time.strftime("%m-%d %H:%M", time.localtime()),
+                "script": {
+                    "layers": {"logline": "", "outline": "", "body": ""},
+                    "dirtySinceFreeze": False,
+                    "frozenVersionId": None,
+                    "versions": [
+                        {
+                            "id": _uid("v"),
+                            "label": "v1 · 草稿",
+                            "layers": {"logline": "", "outline": "", "body": ""},
+                            "createdAt": "刚创建",
+                            "note": "新建",
+                        }
+                    ],
+                },
+                "assets": copied_assets,
+                "shots": [],
+                "frames": {},
+                "timeline": {"order": [], "notes": []},
+                "audio": {
+                    "voices": copied_voices,
+                    "subtitles": [],
+                    "bgm": {
+                        "name": "未设置",
+                        "voiceLevel": 100,
+                        "bgmLevel": 25,
+                        "ambient": "无",
+                        "url": "",
+                        "uploadId": "",
+                    },
+                },
+                "qa": [False, False, False, False],
+                "exports": [],
+            }
+            s["projects"].append(nxt)
+            s["activeProjectId"] = nxt["id"]
+            return nxt
         if name == "archiveProject":
             target = next((x for x in s["projects"] if x["id"] == arg(0)), _MISSING)
             if target is None:
@@ -4498,7 +4669,7 @@ class DramaService:
             for key in ("genre", "style", "ratio", "res", "episodeTitle"):
                 if f.get(key) is not None:
                     proj[key] = f[key]
-            for key in ("eps", "duration", "budget"):
+            for key in ("season", "episode", "eps", "duration", "budget"):
                 if f.get(key) is not None:
                     proj[key] = _as_int(f[key], key, 1)
             # 成片交付选项。非法值一律夹到最保守的一侧（软封装 / 不缩放），
@@ -4953,6 +5124,7 @@ class DramaService:
                     )
                 except ValueError as exc:
                     _fail("invalid_field", str(exc), 400)
+            old_windows, _ = self._timeline_windows(proj)
             if name == "insertShotBefore":
                 index = next(
                     (i for i, x in enumerate(proj["shots"]) if x["id"] == arg(0)), _MISSING
@@ -4963,6 +5135,8 @@ class DramaService:
             else:
                 proj["shots"].append(shot)
             proj["timeline"]["order"] = [x["id"] for x in proj["shots"]]
+            if name == "insertShotBefore":
+                self._sync_subtitles_for_windows(proj, old_windows)
             return shot
         if name == "decideVideoTake":
             proj = need_project()
@@ -5002,6 +5176,8 @@ class DramaService:
             if shot is None:
                 return None
             f = arg(1, {}) or {}
+            old_dur = shot["dur"]
+            old_windows, _ = self._timeline_windows(proj)
             shot["dur"] = _as_int(f.get("dur") or shot["dur"], "dur", 1)
             if "propBeats" in f:
                 try:
@@ -5025,6 +5201,8 @@ class DramaService:
                 shot["prompt"] = f.get("prompt") or ""
             if "refs" in f:
                 shot["refs"] = [x for x in str(f.get("refs") or "").replace(",", " ").split() if x]
+            if shot["dur"] != old_dur:
+                self._sync_subtitles_for_windows(proj, old_windows)
             return None
         if name == "deleteShot":
             proj = need_project()
@@ -5038,9 +5216,11 @@ class DramaService:
                     "请等这次生成结束，或先在任务页取消 / 释放该任务。",
                     409,
                 )
+            old_windows, _ = self._timeline_windows(proj)
             proj["shots"] = [x for x in proj["shots"] if x["id"] != arg(0)]
             proj["timeline"]["order"] = [x["id"] for x in proj["shots"]]
             proj["frames"].pop(arg(0), None)
+            self._sync_subtitles_for_windows(proj, old_windows)
             return None
         if name == "moveShot":
             proj = need_project()
@@ -5071,6 +5251,17 @@ class DramaService:
             proj = need_project()
             drafts = [x for x in proj["shots"] if x["state"] != "locked"]
             kept = [x for x in proj["shots"] if x["state"] == "locked"]
+            if any(
+                task.get("projectId") == proj["id"]
+                and task.get("workerClaimed")
+                and task.get("state") == "queued"
+                for task in s.get("tasks", [])
+            ):
+                _fail(
+                    "target_busy",
+                    "该项目有镜头正在由 Worker 渲染，请等任务结束后再重新分镜",
+                    409,
+                )
             # 未锁定镜头会被整批替换。已有素材丢失已经靠 discardGenerated 显式确认；
             # 但「还在出网」的镜头连确认都不该给出口——替换掉就是钱花了、产物没了。
             busy_shots = [d for d in drafts if self._blocking_work(s, target=f"shot:{d['id']}")]
@@ -5101,10 +5292,12 @@ class DramaService:
                 request["shot_seconds"] = _as_int(opts["shot_seconds"], "shot_seconds", 1)
             if "shot_count" in opts:
                 request["shot_count"] = _as_int(opts["shot_count"], "shot_count", 1)
-                if request["shot_count"] > 24:
-                    _fail("invalid_request", "最多支持 24 个镜头")
+                if request["shot_count"] > 60:
+                    _fail("invalid_request", "最多支持 60 个镜头")
             if "total_seconds" in opts:
                 request["total_seconds"] = _as_int(opts["total_seconds"], "total_seconds", 1)
+                if request["total_seconds"] < request.get("shot_count", 1):
+                    _fail("invalid_storyboard_timing", "每个镜头至少需要 1 秒", 422)
             result = prov.resplit_shots(request, owner=c["owner"])
             # 回放期间用户可能重命名或删除资产；失效的引用不能写入新分镜。
             current_refs = {entry["ref"] for entry in request["asset_catalog"]}
@@ -5420,7 +5613,7 @@ class DramaService:
                         "id": _uid("T"),
                         "projectId": proj["id"],
                         "shotId": sid,
-                        "type": "视频 i2v（预览）" if quality == "preview" else "视频 i2v",
+                        "type": "图生视频（预览）" if quality == "preview" else "图生视频",
                         "kind": "video",
                         "videoInput": {
                             **input_record(req),
@@ -6032,6 +6225,9 @@ class DramaService:
         if name == "deleteVoice":
             proj = need_project()
             proj["audio"]["voices"] = [x for x in proj["audio"]["voices"] if x["id"] != arg(0)]
+            for row in proj["audio"]["subtitles"]:
+                if row.get("voiceId") == arg(0):
+                    row.pop("voiceId", None)
             return None
         if name in ("addSubtitle", "updateSubtitle"):
             proj = need_project()
@@ -6048,6 +6244,11 @@ class DramaService:
             if parse_clock(end) <= parse_clock(start):
                 _fail("invalid_time", "字幕结束时间须晚于开始时间")
             data = {"in": start, "out": end, "text": text}
+            has_voice = "voiceId" in f
+            voice_id = str(f.get("voiceId") or "").strip() if has_voice else ""
+            if has_voice and voice_id:
+                if not any(v.get("id") == voice_id for v in audio.get("voices") or []):
+                    _fail("voice_missing", "音色不存在", 404)
             if edit:
                 sub = next((x for x in audio["subtitles"] if x["id"] == arg(0)), None)
                 if sub is None:
@@ -6055,14 +6256,26 @@ class DramaService:
                 time_changed = parse_clock(sub.get("in")) != parse_clock(start) or parse_clock(
                     sub.get("out")
                 ) != parse_clock(end)
-                if sub["text"] != text:
+                voice_changed = has_voice and voice_id != (sub.get("voiceId") or "")
+                if sub["text"] != text or voice_changed:
                     _clear_subtitle_audio(audio, sub)
-                if any(sub.get(k) != v for k, v in data.items()):
+                if voice_changed or any(sub.get(k) != v for k, v in data.items()):
                     sub.update(data, checked=False)
+                    audio["done"] = False
+                if has_voice:
+                    if voice_id:
+                        sub["voiceId"] = voice_id
+                    else:
+                        sub.pop("voiceId", None)
                 if time_changed:
                     sub.pop("realignHint", None)
+                    _update_duration_warning(sub)
             else:
-                audio["subtitles"].append({"id": _uid("st"), **data, "checked": False})
+                new_sub: dict[str, Any] = {"id": _uid("st"), **data, "checked": False}
+                if voice_id:
+                    new_sub["voiceId"] = voice_id
+                audio["subtitles"].append(new_sub)
+                audio["done"] = False
             return None
         if name == "toggleSubtitle":
             proj = need_project()
@@ -6075,14 +6288,86 @@ class DramaService:
             for sub in proj["audio"]["subtitles"]:
                 if sub["id"] == arg(0):
                     _clear_subtitle_audio(proj["audio"], sub)
+                    proj["audio"]["done"] = False
             proj["audio"]["subtitles"] = [
                 x for x in proj["audio"]["subtitles"] if x["id"] != arg(0)
             ]
             return None
+        if name == "syncSubtitlesFromShots":
+            proj = need_project()
+            windows, _ = self._timeline_windows(proj)
+            shots_by_id = {str(x["id"]): x for x in proj.get("shots") or [] if isinstance(x, dict)}
+            voices = proj["audio"].get("voices") or []
+            speaker_map = {
+                str(v.get("character") or "").strip(): str(v["id"])
+                for v in voices
+                if isinstance(v, dict) and v.get("character")
+            }
+            existing_by_text: dict[str, list[dict[str, Any]]] = {}
+            for old_sub in proj["audio"].get("subtitles") or []:
+                if isinstance(old_sub, dict):
+                    existing_by_text.setdefault(str(old_sub.get("text") or "").strip(), []).append(
+                        dict(old_sub)
+                    )
+            synced: list[dict[str, Any]] = []
+            for sid, start_sec, end_sec in windows:
+                line = str((shots_by_id.get(sid) or {}).get("line") or "").strip()
+                if not line:
+                    continue
+                matched_voice = ""
+                nar_match = re.match(r"^[（(](旁白|画外音)[）)]", line)
+                spk_match = re.match(r"^([^：:\n]{1,12})[：:]", line)
+                if nar_match:
+                    matched_voice = speaker_map.get(nar_match.group(1), "")
+                elif spk_match:
+                    matched_voice = speaker_map.get(spk_match.group(1).strip(), "")
+                reused = (
+                    existing_by_text.get(line, []).pop(0) if existing_by_text.get(line) else None
+                )
+                synced_item: dict[str, Any] = reused or {
+                    "id": _uid("st"),
+                    "text": line,
+                    "checked": False,
+                }
+                new_start = self._format_clock(start_sec)
+                new_end = self._format_clock(max(start_sec + 1, end_sec))
+                if (synced_item.get("in"), synced_item.get("out")) != (new_start, new_end):
+                    synced_item["checked"] = False
+                synced_item.update({"in": new_start, "out": new_end})
+                _update_duration_warning(synced_item)
+                synced_item.pop("realignHint", None)
+                if matched_voice and not synced_item.get("voiceId"):
+                    synced_item["voiceId"] = matched_voice
+                synced.append(synced_item)
+            if not synced:
+                return {"count": 0, "skipped": True}
+            # 遗留试听与旧字幕共用 URL。删除被替换的台词时同时解除音色行引用。
+            for unused in existing_by_text.values():
+                for removed in unused:
+                    _clear_subtitle_audio(proj["audio"], removed)
+            if synced != proj["audio"]["subtitles"]:
+                proj["audio"]["done"] = False
+            proj["audio"]["subtitles"] = synced
+            return {"count": len(synced)}
         if name == "saveBgm":
             proj = need_project()
             f = _as_dict(arg(0), "saveBgm 的参数")
             previous = dict(proj["audio"].get("bgm") or {})
+
+            def level(key: str, default: int) -> int:
+                value = f.get(key, previous.get(key))
+                return default if value in (None, "") else min(100, _as_int(value, key, 0))
+
+            if f.get("clear"):
+                proj["audio"]["bgm"] = {
+                    "name": "未设置",
+                    "voiceLevel": level("voiceLevel", 100),
+                    "bgmLevel": level("bgmLevel", 25),
+                    "ambient": "无",
+                    "url": "",
+                    "uploadId": "",
+                }
+                return None
             upload_id = str(f.get("uploadId") or "").strip()
             url = str(f.get("url") or "").strip()
             name = f.get("name") or previous.get("name") or "未设置"
@@ -6109,10 +6394,6 @@ class DramaService:
                     _fail("bgm_url", "BGM 必须是本账号通过上传入口登记的本地音频文件", 400)
                 upload_id = str(found["id"])
                 name = f.get("name") or found["name"] or name
-
-            def level(key: str, default: int) -> int:
-                value = f.get(key, previous.get(key))
-                return default if value in (None, "") else min(100, _as_int(value, key, 0))
 
             proj["audio"]["bgm"] = {
                 "name": name,
@@ -6276,9 +6557,6 @@ class DramaService:
         # --- mock 生成能力（原「待后端」按钮） ---
         if name == "tts-preview":
             proj = need_project()
-            voice = next((v for v in proj["audio"]["voices"] if v["id"] == arg(0)), _MISSING)
-            if voice is None:
-                _fail("voice_missing", "音色不存在", 404)
             subtitles = proj["audio"]["subtitles"]
             # 第三项：配音以字幕时间轴为准。显式传 subtitleId 时绑定那一句；
             # 否则依次认领「未校对且还没有配音」的句子，逐句试听就能逐句对齐。
@@ -6292,17 +6570,30 @@ class DramaService:
             )
             if wanted and sub is None:
                 _fail("subtitle_missing", "指定的字幕句不存在", 404)
+            voice_arg = str(arg(0) or "").strip() or (
+                str(sub.get("voiceId") or "") if sub is not None else ""
+            )
+            voice = next((v for v in proj["audio"]["voices"] if v["id"] == voice_arg), _MISSING)
+            if voice is None:
+                _fail("voice_missing", "音色不存在", 404)
             text = str(sub["text"]) if sub else "（暂无待配音字幕）"
             item = prov.tts_preview(voice["character"], voice["voice"], text, owner=c["owner"])
             audio_url = item["payload"].get("audio_url")
             # 音频产物落到音色行上，前端才能直接 <audio> 播放；
             # 同时把 URL 挂到字幕句，合成时按该句的 in 做 adelay 对齐。
             if audio_url:
+                if sub is not None:
+                    _clear_subtitle_audio(proj["audio"], sub)
                 voice["audio_url"] = str(audio_url)
                 if sub is not None:
                     sub["audio_url"] = str(audio_url)
                     sub["voiceId"] = voice["id"]
                     sub["audioCharacter"] = voice["character"]
+                    audio_path = self.media_store.path_for_url(c["owner"], str(audio_url))
+                    dur = probe_duration(audio_path) if audio_path else None
+                    if dur is not None:
+                        sub["audioDuration"] = round(dur, 3)
+                        _update_duration_warning(sub)
             item["payload"]["subtitle_id"] = str(sub["id"]) if sub else ""
             item["payload"]["subtitle_in"] = str(sub["in"]) if sub else ""
             item["payload"]["alignment"] = "subtitle" if sub else "none"
@@ -6315,6 +6606,13 @@ class DramaService:
             if voice is None:
                 _fail("voice_missing", "音色不存在", 404)
             item = prov.change_voice(voice["character"], voice["voice"], owner=c["owner"])
+            if voice["voice"] != item["payload"]["to"]:
+                voice.pop("audio_url", None)
+                for line in proj["audio"]["subtitles"]:
+                    if line.get("voiceId") == voice["id"]:
+                        _clear_subtitle_audio(proj["audio"], line)
+                        line["checked"] = False
+                        proj["audio"]["done"] = False
             voice["voice"] = item["payload"]["to"]
             # 候选清单挂到音色行上，用户能看到「还换了哪些」而不是只看到当前值。
             if item["payload"].get("candidates"):
@@ -6400,6 +6698,69 @@ class DramaService:
             self._remember(proj, name, item)
             self._media(c, item, proj["id"])
             return item
+        if name == "renderMotionClip":
+            proj = need_project()
+            shot = next((x for x in proj["shots"] if x["id"] == arg(0)), _MISSING)
+            if shot is None:
+                _fail("shot_missing", "镜头不存在", 404)
+            if self._blocking_work(s, target=f"shot:{shot['id']}") or any(
+                task["projectId"] == proj["id"]
+                and task["shotId"] == shot["id"]
+                and task["state"] == "queued"
+                for task in s["tasks"]
+            ):
+                _fail("target_busy", "该镜头有排队、执行中或待核对的任务，暂不能生成运镜", 409)
+            img_path = self.media_store.path_for_url(c["owner"], str(shot.get("imageUrl") or ""))
+            if img_path is None or not img_path.is_file():
+                _fail("no_keyframe", "该镜头还没有可用的关键帧，无法生成动态运镜", 409)
+            w, h = dimensions(self._project_settings(proj))
+            if max(w, h) > 1280:
+                scale = 1280 / max(w, h)
+                w = max(16, round(w * scale) // 2 * 2)
+                h = max(16, round(h * scale) // 2 * 2)
+            move = str(arg(1) or shot.get("move") or "微推").strip()
+            raw = render_motion_clip(
+                img_path,
+                duration=max(1, int(shot.get("dur") or 3)),
+                width=w,
+                height=h,
+                move=move,
+                ffmpeg=getattr(self.remote_template, "ffmpeg", "ffmpeg"),
+            )
+            stored = self.media_store.store(c["owner"], "video", raw)
+            payload = {
+                "video_url": stored["url"],
+                "video_profile": f"motion:{move}",
+                "duration_seconds": int(shot.get("dur") or 3),
+                "videoInput": {
+                    "prompt": f"静态图动态运镜 · {move}",
+                    "move": move,
+                    "size": shot.get("size") or "",
+                    "frame": shot.get("imageUrl") or "",
+                    "duration": int(shot.get("dur") or 3),
+                    "quality": "final",
+                },
+            }
+            adopted = add_take(shot, payload, prov.name)
+            if adopted:
+                self._remember_media(shot, stored["url"], "video")
+            self._media(
+                c,
+                {
+                    "provider": prov.name,
+                    "kind": "renderMotionClip",
+                    "label": f"动态图运镜 · {shot['id']}",
+                    "payload": payload,
+                },
+                proj["id"],
+            )
+            return {
+                "shotId": shot["id"],
+                "videoUrl": stored["url"],
+                "adopted": adopted,
+                "move": move,
+                "duration": int(shot.get("dur") or 3),
+            }
 
         _fail("unknown_action", f"未知动作：{name}", 404)
         return None

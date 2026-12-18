@@ -1253,8 +1253,8 @@ class DramaStore:
                    FROM drama_tasks t LEFT JOIN drama_video_jobs j
                    ON j.owner=t.owner AND j.task=t.id AND j.ticket=t.idem
                    AND t.source_provider='comfyui'
-                   AND json_extract(j.receipt,'$.project')=t.project_id
-                   AND json_extract(j.receipt,'$.shot')=t.shot_id
+                   AND (j.receipt='{}' OR (json_extract(j.receipt,'$.project')=t.project_id
+                   AND json_extract(j.receipt,'$.shot')=t.shot_id))
                    WHERE t.owner=? ORDER BY t.rowid""",
                 (owner,),
             )

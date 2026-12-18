@@ -223,10 +223,16 @@ def test_parsers_fall_back_to_defaults_without_raising():
 
 
 def test_scale_filter_only_shrinks_and_keeps_even_height():
-    """宽度取 min(iw, cap) 只缩不放；高度 -2 让 ffmpeg 取偶数（H.264 要求）。"""
+    """按短边限幅且只缩不放；另一边用 -2 取偶数（H.264 要求）。"""
     assert scale_filter("source") == ""
-    assert scale_filter("720p") == "scale=w='min(iw,720)':h=-2:flags=lanczos"
-    assert scale_filter("1080p") == "scale=w='min(iw,1080)':h=-2:flags=lanczos"
+    assert (
+        scale_filter("720p")
+        == "scale='if(lte(iw,ih),min(iw,720),-2)':'if(gt(iw,ih),min(ih,720),-2)':flags=lanczos"
+    )
+    assert (
+        scale_filter("1080p")
+        == "scale='if(lte(iw,ih),min(iw,1080),-2)':'if(gt(iw,ih),min(ih,1080),-2)':flags=lanczos"
+    )
     # 非法分辨率等价于 source：不缩放，也不该让参数变脏。
     assert scale_filter("4k") == ""
 
@@ -661,3 +667,89 @@ def test_different_time_base_alone_cannot_enter_copy_path(tmp_path: Path):
     assert [float(f["best_effort_timestamp_time"]) for f in frames] == pytest.approx(
         [i / 25 for i in range(50)], abs=0.000002
     )
+
+
+@needs_ffmpeg
+@needs_probe
+def test_landscape_720p_export_caps_short_edge_and_animatic_reads_chinese_ratio(tmp_path: Path):
+    from comicdrama.animatic import render_animatic
+    from comicdrama.sample_media import sample_image_bytes
+
+    wide = _make_clip(tmp_path / "wide.mp4", 1920, 1080, 1)
+    scaled_out = tmp_path / "wide_720p.mp4"
+    _mux(wide, scaled_out, _write_srt(tmp_path / "subs.srt"), resolution="720p")
+    assert _video_size(scaled_out) == (1280, 720)
+
+    img = tmp_path / "frame.png"
+    img.write_bytes(sample_image_bytes("wide", width=128, height=72))
+    animatic_out = tmp_path / "animatic.mp4"
+    animatic_out.write_bytes(render_animatic([{"dur": 1}], [img], ratio="16:9 横屏"))
+    assert _video_size(animatic_out) == (640, 360)
+
+
+@needs_ffmpeg
+@needs_probe
+def test_motion_clip_and_bgm_ducking_afade_compose(tmp_path: Path):
+    from comicdrama.animatic import _motion_zoompan, render_motion_clip
+    from comicdrama.sample_media import sample_image_bytes
+
+    img = tmp_path / "keyframe.png"
+    zoom, x, y = _motion_zoompan("缓慢横移", 96)
+    assert "on" in x and "on" not in y and "on" not in zoom
+    img.write_bytes(sample_image_bytes("motion", width=180, height=320))
+    for move in ("推进", "左摇"):
+        raw = render_motion_clip(img, duration=4, width=360, height=640, move=move)
+        clip = tmp_path / f"{move}.mp4"
+        clip.write_bytes(raw)
+        assert _video_size(clip) == (360, 640)
+        assert {"video", "audio"} <= set(_codec_types(clip))
+
+    voice = tmp_path / "voice.wav"
+    bgm = tmp_path / "bgm.wav"
+    _run(
+        [
+            FFMPEG or "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:d=1",
+            str(voice),
+        ]
+    )
+    _run(
+        [
+            FFMPEG or "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=220:d=4",
+            str(bgm),
+        ]
+    )
+    clip = tmp_path / "推进.mp4"
+    args = mux_args(
+        FFMPEG or "ffmpeg",
+        clip,
+        tmp_path / "ducked.mp4",
+        voices=[VoiceCue(voice, 0, 1000)],
+        bgm=bgm,
+        total_seconds=4.0,
+    )
+    joined = " ".join(args)
+    assert "sidechaincompress" in joined and "afade=" in joined
+    rendered = render_film(
+        FilmPlan(
+            clips=[clip],
+            clip_seconds=[4],
+            voices=[VoiceCue(voice, 0, 1000)],
+            bgm=bgm,
+            total_seconds=4.0,
+        )
+    )
+    assert len(rendered) > 1024

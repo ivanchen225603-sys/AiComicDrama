@@ -478,7 +478,7 @@ def test_remote_actions_match_server_branches():
     branches: set[str] = set(re.findall(r'name\s*==\s*"([^"]+)"', service))
     for group in re.findall(r"name\s+in\s+\(([^)]*)\)", service):
         branches.update(re.findall(r'"([^"]+)"', group))
-    assert len(remote) == 66
+    assert len(remote) == 69
     assert remote <= branches, f"服务端缺分支：{sorted(remote - branches)}"
 
 
@@ -604,6 +604,7 @@ async def test_all_actions_reachable_in_one_pipeline(client, studio):
     await do("updateSubtitle", subtitle_id, {"in": "00:01", "out": "00:04", "text": "改过的字幕"})
     await do("toggleSubtitle", subtitle_id)
     await do("deleteSubtitle", subtitle_id)
+    await do("syncSubtitlesFromShots")
     await do("saveBgm", {"name": "雨声", "voiceLevel": 100, "bgmLevel": 25, "ambient": "雨"})
     await do("mark-audio-done")
     await do("deleteVoice", voice_id)
@@ -682,6 +683,7 @@ async def test_all_actions_reachable_in_one_pipeline(client, studio):
     assert len(settled["frames"]) == 1
     assert settled["frames"][0].startswith("/api/v1/drama/assets/")
     await do("pickFrame", task_id, 0)
+    await do("renderMotionClip", shot_id)
     frame = next(s["imageUrl"] for s in project(state)["shots"] if s["id"] == shot_id)
     await do("reviewShotTake", shot_id, {"kind": "image", "version": frame, "decision": "通过"})
     await do("rerollTask", task_id)
@@ -705,6 +707,11 @@ async def test_all_actions_reachable_in_one_pipeline(client, studio):
     await do("archiveProject", clone["id"])
     await do("unarchiveProject", clone["id"])
     await do("deleteProject", clone["id"])
+    pid = source_id
+    next_ep = (await do("createNextEpisode", source_id))["result"]
+    assert next_ep["episode"] == 2
+    pid = source_id
+    await do("deleteProject", next_ep["id"])
     assert state["activeProjectId"] in {x["id"] for x in state["projects"]}
 
     # 覆盖前端声明的全部在线动作；tick / toggleQA 等会重复调用，故用集合比对
@@ -1447,3 +1454,270 @@ async def test_cross_shot_or_overflowing_subtitle_flags_realign_hint(client):
     # /config 暴露 preview_capabilities
     cfg = (await session.get(f"{BASE}/config")).json()
     assert cfg["preview_capabilities"] == {"keyframe": True, "image-to-video": True}
+
+
+async def test_phase1_project_ratio_stale_keyframe_camera_and_subtitle_sync(client):
+    from comicdrama.sample_media import shot_camera_prompt
+    from comicdrama.service import DramaService
+
+    session, _ = client
+    state0 = (await session.get(f"{BASE}/state")).json()
+    default_id = state0["activeProjectId"]
+    p0 = next(x for x in state0["projects"] if x["id"] == default_id)
+    shots = list(p0["shots"])
+
+    # 验证 keyframe 任务构造不再回喂旧 shot.imageUrl，并注入景别/运镜提示词
+    prompt_kf = shot_camera_prompt("雨夜街头", {"size": "特写", "move": "推进"})
+    prompt_vid = shot_camera_prompt("雨夜街头", {"size": "特写", "move": "推进"}, include_move=True)
+    assert "景别：特写" in prompt_kf and "运镜：" not in prompt_kf
+    assert "景别：特写" in prompt_vid and "运镜：推进" in prompt_vid
+
+    # 检查改时长 / 插入 / 删除镜头会同步字幕时间轴
+    await act(session, "addSubtitle", {"in": "00:03", "out": "00:05", "text": "第二镜台词"})
+    before_state = (await session.get(f"{BASE}/state")).json()
+    p_before = next(x for x in before_state["projects"] if x["id"] == default_id)
+    sub_id = next(s["id"] for s in p_before["audio"]["subtitles"] if s["text"] == "第二镜台词")
+    await act(session, "updateShot", shots[0]["id"], {"dur": int(shots[0]["dur"]) + 2})
+    after_dur = (await session.get(f"{BASE}/state")).json()
+    p_dur = next(x for x in after_dur["projects"] if x["id"] == default_id)
+    sub_dur = next(s for s in p_dur["audio"]["subtitles"] if s["id"] == sub_id)
+    assert sub_dur["in"] == "00:05" and sub_dur["out"] == "00:07"
+
+    await act(session, "insertShotBefore", shots[0]["id"])
+    after_ins = (await session.get(f"{BASE}/state")).json()
+    p_ins = next(x for x in after_ins["projects"] if x["id"] == default_id)
+    sub_ins = next(s for s in p_ins["audio"]["subtitles"] if s["id"] == sub_id)
+    assert sub_ins["in"] == "00:08" and sub_ins["out"] == "00:10"
+
+    await act(session, "deleteShot", shots[1]["id"])
+    after_del = (await session.get(f"{BASE}/state")).json()
+    p_del = next(x for x in after_del["projects"] if x["id"] == default_id)
+    sub_del = next(s for s in p_del["audio"]["subtitles"] if s["id"] == sub_id)
+    assert sub_del["checked"] is False
+    assert "原所属镜头已删除" in sub_del["realignHint"]
+
+    # 直接检查 _shot_request(include_shot_image=False) 不再带入旧 imageUrl，且 _film_signature 感知交付格式
+    fake_url = "/api/v1/drama/assets/0000000000000009"
+    req_kf, _ = DramaService._shot_request(
+        {**shots[0], "imageUrl": fake_url},
+        p_del,
+        None,
+        include_shot_image=False,
+    )
+    req_vid, _ = DramaService._shot_request(
+        {**shots[0], "imageUrl": fake_url},
+        p_del,
+        None,
+        include_shot_image=True,
+    )
+    assert req_kf["first_frame_asset_id"] != "0000000000000009"
+    assert req_vid["first_frame_asset_id"] == "0000000000000009"
+
+    sig_soft = DramaService._film_signature(
+        {**p_del, "subtitleMode": "soft", "outputResolution": "source"}
+    )
+    sig_burn = DramaService._film_signature(
+        {**p_del, "subtitleMode": "burn", "outputResolution": "source"}
+    )
+    sig_720 = DramaService._film_signature(
+        {**p_del, "subtitleMode": "soft", "outputResolution": "720p"}
+    )
+    assert sig_soft != sig_burn and sig_soft != sig_720
+
+    created = await act(
+        session,
+        "createProject",
+        {"name": "横屏新剧", "ratio": "16:9 横屏", "duration": 90},
+    )
+    wide = next(
+        x for x in created["state"]["projects"] if x["id"] == created["state"]["activeProjectId"]
+    )
+    assert wide["res"] == "1920 × 1080 / 24fps"
+    square = await act(
+        session,
+        "createProject",
+        {"name": "方形新剧", "ratio": "1:1 方形", "duration": 60},
+    )
+    sq = next(
+        x for x in square["state"]["projects"] if x["id"] == square["state"]["activeProjectId"]
+    )
+    assert sq["res"] == "1080 × 1080 / 24fps"
+
+
+@pytest.mark.needs_ffmpeg
+async def test_phase2_motion_sync_bgm_ducking_srt_episode_and_scene_views(client, studio):
+    from comicdrama.sample_media import sample_image_bytes
+    from comicdrama.video_takes import shot_uses_preview_video
+
+    session, _ = client
+    state = (await session.get(f"{BASE}/state")).json()
+    pid = state["activeProjectId"]
+    proj = next(p for p in state["projects"] if p["id"] == pid)
+    shot = proj["shots"][0]
+    scene = proj["assets"]["scenes"][0]
+
+    # 1. 场景多视角上传（时段/构图）
+    png = sample_image_bytes("scene-night", width=128, height=72)
+    up = await session.post(
+        f"{BASE}/uploads",
+        params={
+            "kind": "reference",
+            "name": "night.png",
+            "asset_type": "scenes",
+            "view_asset_id": scene["id"],
+            "look": "雨夜",
+            "view": "码头全景",
+            "project_id": pid,
+        },
+        content=png,
+    )
+    assert up.status_code == 200, up.text
+    upd_scene = next(
+        s for s in up.json()["projects"][0]["assets"]["scenes"] if s["id"] == scene["id"]
+    )
+    assert any(v["look"] == "雨夜" and v["view"] == "码头全景" for v in upd_scene["referenceViews"])
+
+    # 2. 从分镜同步台词并绑定角色音色，导出 SRT，清除 BGM
+    await act(session, "addVoice", {"character": "旁白", "voice": "沉稳旁白"})
+    synced = await act(session, "syncSubtitlesFromShots", project_id=pid)
+    assert synced["result"]["count"] >= 1
+    srt_resp = await session.get(f"{BASE}/projects/{pid}/subtitles.srt")
+    assert srt_resp.status_code == 200
+    assert "00:00:00,000 -->" in srt_resp.text
+
+    # 上传有效 WAV BGM 并测试清除
+    import io
+    import wave
+
+    wav_buf = io.BytesIO()
+    with wave.open(wav_buf, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b"\x00\x00" * 1600)
+    bgm_up = await session.post(
+        f"{BASE}/uploads",
+        params={"kind": "bgm", "name": "demo.wav", "project_id": pid},
+        content=wav_buf.getvalue(),
+    )
+    assert bgm_up.status_code == 200, bgm_up.text
+    bgm_id = next(x["id"] for x in bgm_up.json()["uploads"] if x["kind"] == "bgm")
+    await act(session, "saveBgm", {"uploadId": bgm_id, "bgmLevel": 30}, project_id=pid)
+    await act(session, "saveBgm", {"clear": True}, project_id=pid)
+    st_bgm = (await session.get(f"{BASE}/state")).json()
+    assert next(x for x in st_bgm["projects"] if x["id"] == pid)["audio"]["bgm"]["url"] == ""
+
+    # 3. 静态图动态漫（0 积分正式片段）
+    shot["imageUrl"] = studio.state.drama.media_store.store("local", "image", png)["url"]
+    cur_state = studio.state.drama.store.state("local")
+    updated_state = {
+        **cur_state,
+        "projects": [
+            {
+                **p,
+                "shots": [
+                    {**s, "imageUrl": shot["imageUrl"]} if s["id"] == shot["id"] else s
+                    for s in p["shots"]
+                ],
+            }
+            if p["id"] == pid
+            else p
+            for p in cur_state["projects"]
+        ],
+    }
+    studio.state.drama.store.run(
+        lambda db: studio.state.drama.store.replace_in(db, "local", updated_state)
+    )
+    bal_before = (await session.get(f"{BASE}/state")).json()["ledger"]["balance"]
+    motion = await act(session, "renderMotionClip", shot["id"], "推进", project_id=pid)
+    assert motion["result"]["videoUrl"].startswith("/api/v1/drama/assets/")
+    after_motion = (await session.get(f"{BASE}/state")).json()
+    assert after_motion["ledger"]["balance"] == bal_before
+    m_shot = next(
+        s
+        for p_i in after_motion["projects"]
+        if p_i["id"] == pid
+        for s in p_i["shots"]
+        if s["id"] == shot["id"]
+    )
+    assert m_shot["videoUrl"] == motion["result"]["videoUrl"]
+    assert shot_uses_preview_video(m_shot) is False
+    assert motion["result"]["adopted"] is True
+    other = await act(session, "renderMotionClip", shot["id"], "后拉", project_id=pid)
+    assert other["result"]["adopted"] is False
+    updated = project(other["state"])["shots"][0]
+    assert updated["videoUrl"] == m_shot["videoUrl"]
+    assert other["result"]["videoUrl"] in {take["url"] for take in updated["videoTakes"]}
+    assert other["state"]["ledger"]["balance"] == bal_before
+
+    # 4. 新建下一集继承资产（含场景多视角）与音色，清空分镜/字幕；60 镜分镜上限校验
+    nxt = await act(session, "createNextEpisode", pid, project_id=pid)
+    ep2 = nxt["result"]
+    assert ep2["episode"] == 2 and ep2["shots"] == [] and ep2["audio"]["subtitles"] == []
+    assert any(
+        v["look"] == "雨夜" for s in ep2["assets"]["scenes"] for v in s.get("referenceViews") or []
+    )
+    assert any(v["character"] == "旁白" for v in ep2["audio"]["voices"])
+
+    too_many = await act(
+        session, "resplit-shots-v2", {"shot_count": 61}, project_id=ep2["id"], expected=400
+    )
+    assert too_many["error"] == "invalid_request"
+    await act(session, "saveScript", {"body": "雨夜码头重逢，两人拔剑对峙。"}, project_id=ep2["id"])
+    thirty = await act(
+        session,
+        "resplit-shots-v2",
+        {"shot_count": 30, "total_seconds": 90},
+        project_id=ep2["id"],
+    )
+    drafts = thirty["result"]["payload"]["shots"]
+    assert len(drafts) == 30 and sum(row["dur"] for row in drafts) == 90
+    assert sum(bool(row["line"]) for row in drafts) <= 1
+    timed = await act(
+        session, "resplit-shots-v2", {"shot_count": 60, "total_seconds": 600}, project_id=ep2["id"]
+    )
+    assert [shot["dur"] for shot in timed["result"]["payload"]["shots"]] == [10] * 60
+    await act(
+        session,
+        "resplit-shots-v2",
+        {"shot_count": 60, "total_seconds": 59},
+        project_id=ep2["id"],
+        expected=422,
+    )
+
+
+@pytest.mark.needs_ffmpeg
+async def test_subtitle_voice_window_and_sync_remove_obsolete_audio(client, studio):
+    from comicdrama.compose import build_plan
+
+    session, _ = client
+    await act(session, "addVoice", {"character": "角色甲", "voice": "温柔"})
+    response = await act(session, "addVoice", {"character": "角色乙", "voice": "低沉"})
+    first, second = project(response["state"])["audio"]["voices"][-2:]
+    form = {
+        "text": "这是一句很长的测试台词，早上好。",
+        "in": "00:00",
+        "out": "00:01",
+        "voiceId": first["id"],
+    }
+    result = await act(session, "addSubtitle", form)
+    sid = project(result["state"])["audio"]["subtitles"][-1]["id"]
+
+    async def line(action, *args):
+        audio = project((await act(session, action, *args))["state"])["audio"]
+        return next(row for row in audio["subtitles"] if row["id"] == sid)
+
+    voiced = await line("tts-preview", first["id"], sid)
+    assert voiced["durationWarning"]
+    extended = await line("updateSubtitle", sid, {**form, "out": "00:25"})
+    assert extended["audio_url"] == voiced["audio_url"] and "durationWarning" not in extended
+    assert (await line("updateSubtitle", sid, form))["durationWarning"]
+    rebound = await line("updateSubtitle", sid, {**form, "voiceId": second["id"]})
+    assert rebound["voiceId"] == second["id"]
+    assert not {"audioCharacter", "audioDuration", "audio_url", "durationWarning"}.intersection(
+        rebound
+    )
+    assert (await line("tts-preview", "", sid))["audioCharacter"] == "角色乙"
+    synced = project((await act(session, "syncSubtitlesFromShots"))["state"])
+    assert all(row["id"] != sid for row in synced["audio"]["subtitles"])
+    assert not build_plan(synced, studio.state.drama.media_store, "local").voices

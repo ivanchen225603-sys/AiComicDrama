@@ -41,6 +41,8 @@ def input_record(request: dict[str, Any]) -> dict[str, Any]:
         "frame": request.get("first_frame_url") or "",
         "prompt": request.get("prompt") or request.get("desc") or "",
         "duration": request.get("dur"),
+        "size": request.get("size") or "",
+        "move": request.get("move") or "",
         "seed": str(request["seed"]) if request.get("seed") is not None else None,
     }
     if str(request.get("quality") or "").strip().lower() == "preview":
@@ -95,8 +97,8 @@ def decide_take(shot: dict[str, Any], data: dict[str, Any]) -> str:
         raise AppError("stale_take", "时间线的采用版已变化，请重新比较", 409)
     action, url = data.get("action"), data.get("url")
     reason, issue = data.get("reason", ""), data.get("issue", "")
-    if not isinstance(reason, str) or not reason.strip() or len(reason) > 600:
-        raise AppError("invalid_reason", "请填写 1 至 600 字的选片理由", 400)
+    if not isinstance(reason, str) or len(reason) > 600:
+        raise AppError("invalid_reason", "选片备注不能超过 600 字", 400)
     events = shot.setdefault("videoSelections", [])
     if action == "undo":
         last = next((e for e in reversed(events) if e["action"] in {"adopt", "undo"}), None)
@@ -129,12 +131,16 @@ def decide_take(shot: dict[str, Any], data: dict[str, Any]) -> str:
             raise AppError("invalid_issue", "请选择弃用原因类别", 400)
     else:
         raise AppError("invalid_decision", "选片操作无效", 400)
+    default_reason = (
+        str(issue) if action == "reject" else ("撤回上次采用" if action == "undo" else "采用此版")
+    )
+    stored_reason = reason.strip() or default_reason
     events.append(
         {
             "action": action,
             "url": url,
             "previous": current,
-            "reason": reason.strip(),
+            "reason": stored_reason,
             "issue": issue if action == "reject" else "",
         }
     )

@@ -85,8 +85,8 @@ def asset_catalog(project: dict[str, Any]) -> list[dict[str, Any]]:
 
 def storyboard(data: dict[str, Any], request: dict[str, Any]) -> list[dict[str, Any]]:
     items = data.get("shots")
-    if not isinstance(items, list) or not 1 <= len(items) <= 24:
-        raise ValueError("shots 必须为含 1 至 24 个镜头的数组")
+    if not isinstance(items, list) or not 1 <= len(items) <= 60:
+        raise ValueError("shots 必须为含 1 至 60 个镜头的数组")
     if request.get("shot_count") and len(items) != request["shot_count"]:
         raise ValueError(f"必须生成 {request['shot_count']} 个镜头")
     aliases = {}
@@ -128,7 +128,7 @@ def storyboard(data: dict[str, Any], request: dict[str, Any]) -> list[dict[str, 
             ids = {
                 token: e["id"]
                 for e in request.get("asset_catalog", [])
-                if e["ref"] in known and not e["ref"].startswith("@场景:")
+                if e["ref"] in known
                 for token in (e["ref"], e["id"])
             }
             shot["referenceNeeds"] = reference_needs(item["referenceNeeds"], ids)

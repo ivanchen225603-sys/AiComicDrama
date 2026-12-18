@@ -193,6 +193,22 @@ def character_sheet_prompt(prompt: str, settings: dict[str, Any]) -> tuple[str, 
     return board, {**settings, "ratio": "16:9 横屏", "res": "1536 × 864"}
 
 
+def shot_camera_prompt(prompt: str, shot: dict[str, Any], *, include_move: bool = False) -> str:
+    """将分镜景别（及视频运镜）注入生成提示词，避免参数仅停留在分镜表单。"""
+    text = str(prompt or "").strip()
+    extras: list[str] = []
+    size = str(shot.get("size") or "").strip()
+    if size and size not in text:
+        extras.append(f"景别：{size}")
+    if include_move:
+        move = str(shot.get("move") or "").strip()
+        if move and move not in text:
+            extras.append(f"运镜：{move}")
+    if not extras:
+        return text
+    return (text + "；" + "；".join(extras)) if text else "；".join(extras)
+
+
 def prompt_with_settings(prompt: str, settings: dict[str, Any]) -> str:
     """用项目画风生成唯一的画风指令，画幅随提示词传递。"""
     style = str(settings.get("style") or "").strip()

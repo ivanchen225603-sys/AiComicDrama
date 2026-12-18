@@ -443,3 +443,45 @@ async def test_no_upstream_receipt_does_not_resubmit(tmp_path, monkeypatch):
                 await service.action("local", "cancelTask", [task["id"]])
         finally:
             service.store.close()
+
+
+async def test_claimed_worker_task_blocks_delete_and_resplit(tmp_path, monkeypatch):
+    fake = DemoComfy()
+    with fake.serve() as upstream:
+        service = setup_studio(tmp_path, monkeypatch, upstream)
+        try:
+            state = service.store.state("local")
+            shot = state["projects"][0]["shots"][0]
+            shot["state"] = "draft"
+            shot["imageUrl"] = service.media_store.store(
+                "local", "image", sample_image_bytes("demo", width=80, height=144)
+            )["url"]
+            service.store.run(lambda db: service.store.replace_in(db, "local", state))
+            await service.action("local", "submitVideoTasks", [[shot["id"]]])
+            with pytest.raises(AppError, match="运镜"):
+                await service.action("local", "renderMotionClip", [shot["id"]])
+            assert service.store.claim_video_work("worker-guard", 60) is not None
+            claimed = service.store.state("local")
+            assert claimed["tasks"][-1]["workerClaimed"] is True
+            with pytest.raises(AppError, match="运镜"):
+                await service.action("local", "renderMotionClip", [shot["id"]])
+            with pytest.raises(AppError, match="Worker"):
+                await service.action("local", "deleteShot", [shot["id"]])
+            with pytest.raises(AppError, match="Worker"):
+                await service.action("local", "resplit-shots-v2", [{"discardGenerated": True}])
+            task = claimed["tasks"][-1]
+            source = task["videoInput"]
+            assert (source["size"], source["move"]) == (shot["size"], shot["move"])
+            await service.action("local", "updateShot", [shot["id"], {"size": "极远景"}])
+            changed = service.store.state("local")["projects"][0]
+            assert (
+                service._video_source_version(changed, changed["shots"][0])
+                != source["sourceVersion"]
+            )
+            await service.action("local", "updateShot", [shot["id"], {"move": "向右横移"}])
+            req, _, _, _ = service._keyframe_request(
+                service, {"owner": "local"}, service.store.state("local"), task
+            )
+            assert (req["size"], req["move"]) == (shot["size"], shot["move"])
+        finally:
+            service.store.close()

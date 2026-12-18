@@ -41,7 +41,7 @@
   }
   function totalDur(p){ return p.shots.reduce(function(a,b){ return a + Number(b.dur || 0); }, 0); }
 
-  /* 六步完成度：由当前项目的真实数据算出。顶部步骤条与总览共用。 */
+  /* 七步创作完成度：与左侧「创作」7 个主流程一一对应，由当前项目真实数据算出。 */
   A.stepStates = function(p){
     var pts = projectTasks(p.id);
     var assets = ["characters","scenes","props"].reduce(function(n,k){ return n + p.assets[k].length; },0);
@@ -49,15 +49,27 @@
       return p.assets[k].every(function(a){ return !!a.imageUrl; });
     });
     var lockedShots = p.shots.filter(function(s){ return s.state === "locked"; }).length;
+    var keyframes = p.shots.filter(function(s){ return s.imageUrl; }).length;
     var videos = p.shots.filter(function(s){ return s.videoUrl; }).length;
     var succeeded = pts.filter(function(t){ return t.state === "succeeded"; }).length;
+    var audio = p.audio || {};
+    var subs = audio.subtitles || [];
+    var voices = audio.voices || [];
+    var hasBgm = !!(audio.bgm && audio.bgm.url);
+    var audioDone = !!audio.done || (subs.length > 0 && subs.every(function(s){ return !!s.audio_url; }));
+    var audioDoing = subs.length > 0 || voices.length > 0 || hasBgm;
+    var filmUrl = filmUrlOf(p);
+    var filmFresh = !!filmUrl && !(p.film && p.film.stale);
+    var qaStarted = (p.qa || []).some(Boolean);
     return [
-      p.script.layers.body.trim() ? "done" : "todo",
-      p.script.frozenVersionId && !p.script.dirtySinceFreeze ? "done" : (p.script.versions.length ? "doing" : "todo"),
+      p.script.frozenVersionId && !p.script.dirtySinceFreeze ? "done"
+        : (p.script.layers.body.trim() || p.script.versions.length ? "doing" : "todo"),
       readyAssets ? "done" : (assets ? "doing" : "todo"),
       (p.shots.length && lockedShots === p.shots.length) ? "done" : (p.shots.length ? "doing" : "todo"),
-      (p.shots.length && videos === p.shots.length) ? "done" : ((succeeded || videos) ? "doing" : "todo"),
-      p.exports.length && !(p.film && p.film.stale) ? "done" : (filmUrlOf(p) ? "doing" : "todo")
+      (p.shots.length && videos === p.shots.length) ? "done" : ((succeeded || videos || keyframes) ? "doing" : "todo"),
+      audioDone ? "done" : (audioDoing ? "doing" : "todo"),
+      filmFresh ? "done" : (videos ? "doing" : "todo"),
+      p.exports.length && !(p.film && p.film.stale) ? "done" : (filmUrl || qaStarted ? "doing" : "todo")
     ];
   };
   function stepBadge(st){
@@ -254,8 +266,15 @@ function selfCheckCard(){
     var states = A.stepStates(p);
     var next = states.findIndex(function(s){ return s !== "done"; });
     var locked = p.shots.filter(function(s){ return s.state === "locked"; }).length;
-    var notes = ["一句话、小说或已有剧本","打磨三层剧本并定稿","角色、场景与道具形象","逐镜拆分并锁定",
-                 "生成关键帧与视频","配音、剪辑与导出"];
+    var notes = [
+      "写故事、打磨三层剧本并定稿",
+      "角色、场景与道具形象",
+      "逐镜拆分并锁定",
+      "生成关键帧、视频或动态运镜",
+      "同步台词、配音与背景音乐",
+      "时间线排镜并合成成片",
+      "逐项质检并导出成片"
+    ];
     var h = "";
     /* 首次使用的引导：只在用户还没点过关掉时出现。关闭标记写在前端 ui 状态里
        （服务端没有这个字段），关掉后必须重绘一次才会消失。
@@ -313,8 +332,9 @@ function selfCheckCard(){
     if(film){
       /* 左侧播放器 + 右侧元信息：竖屏成片在宽卡片里两侧会空掉一大片，
          把「合成时间 / 画幅 / 过期提醒 / 重新合成」放进右边，既补白也是有效信息。 */
+      var filmPreview = A.filmUsesPreview(p);
       var filmInfo = p.film || {};
-      h += card("最新成片",
+      h += card(filmPreview ? "预览片（含快速预览镜头）" : "最新成片",
         '<div class="film-card"><div class="film-stage">' + A.filmPlayer(film, p) + '</div>'
         + '<div class="film-meta">'
         + '<div class="kv"><span>合成时间</span><b>' + A.esc(filmInfo.at || "—") + '</b></div>'
@@ -324,7 +344,7 @@ function selfCheckCard(){
           ? '<div class="banner mt8">剧本或镜头改过了，这版成片已过期——重新合成才是最新内容。</div>'
           : '')
         + '<div class="btnbar">'
-        + '<button class="btn sm" data-act="download-film">' + A.icon("download") + '下载</button>'
+        + '<button class="btn sm" data-act="download-film">' + A.icon("download") + (filmPreview ? '下载预览片' : '下载') + '</button>'
         + '<button class="btn sm' + (filmInfo.stale ? ' primary' : '')
         + '" data-act="preview-film">重新合成</button></div>'
         + '</div></div>',
@@ -358,6 +378,7 @@ function selfCheckCard(){
           + '<div class="kv"><span>创建于</span><b>' + A.esc(x.createdAt) + '</b></div>'
           + '<div class="btnbar">'
           + '<button class="btn sm primary" data-act="open-project" data-id="' + A.esc(x.id) + '">打开项目</button>'
+          + '<button class="btn sm" data-act="next-episode" data-id="' + A.esc(x.id) + '">新建下一集</button>'
           + '<details class="project-options"><summary>管理项目</summary><div>'
           + '<button class="btn sm" data-act="copy-project" data-id="' + A.esc(x.id) + '">复制</button>'
           + '<button class="btn sm" data-act="archive-project" data-id="' + A.esc(x.id) + '">归档</button>'
@@ -383,6 +404,7 @@ function selfCheckCard(){
   A.outputSpec = function(size, ratio){
     var pair = outputSizes.find(function(s){ return String(s[0]) === String(size); });
     if(!pair) return size;
+    if(String(ratio).startsWith("1:1")) return pair[0] + " × " + pair[0] + " / 24fps";
     var landscape = String(ratio).startsWith("16:9");
     return (landscape ? pair[1] + " × " + pair[0] : pair[0] + " × " + pair[1]) + " / 24fps";
   };
@@ -390,7 +412,8 @@ function selfCheckCard(){
     var specs = outputSizes.map(function(s){ return {value:String(s[0]), label:s[0] + "p / 24fps"}; });
     var dimensions = /^(\d+)\s*[×x]\s*(\d+)\s*\/\s*24fps$/i.exec(p.res || "");
     var known = dimensions && outputSizes.find(function(s){
-      return s[0] === Math.min(+dimensions[1], +dimensions[2]) && s[1] === Math.max(+dimensions[1], +dimensions[2]);
+      var w = +dimensions[1], h = +dimensions[2];
+      return (w === h && s[0] === w) || (s[0] === Math.min(w, h) && s[1] === Math.max(w, h));
     });
     var selected = known ? String(known[0]) : /^480P 样片/.test(p.res) ? "480" : p.res || "1080";
     if(!specs.some(function(s){ return s.value === selected; })) specs.push({value:selected,label:selected});
@@ -400,13 +423,15 @@ function selfCheckCard(){
     h += '<div class="split ops-settings"><div class="card"><form id="settings-form"><fieldset><legend>项目与分集</legend><div class="grid g2">'
       + A.fInput("项目名称", "name", p.name)
       + A.fInput("分集标题", "episodeTitle", p.episodeTitle)
+      + A.fInput("季", "season", p.season || 1, {type:"number",min:1})
+      + A.fInput("集", "episode", p.episode || 1, {type:"number",min:1})
       + A.fSelect("题材", "genre", ["都市悬疑","古风","校园","科幻","家庭伦理"], p.genre)
       + A.fInput("集数", "eps", p.eps, {type:"number",min:1})
       + A.fInput("单集时长（秒）", "duration", p.duration, {type:"number",min:1})
       + A.fInput("预算上限（积分）", "budget", p.budget, {type:"number",min:1})
       + '</div></fieldset><fieldset><legend>画风与画幅</legend><div class="grid g2">'
       + A.fSelect("画风", "style", A.PROJECT_STYLES, p.style)
-      + A.fSelect("画面比例", "ratio", ["9:16 竖屏","16:9 横屏"], p.ratio)
+      + A.fSelect("画面比例", "ratio", ["9:16 竖屏","16:9 横屏","1:1 方形"], p.ratio)
       + A.fSelect("生成分辨率", "res", specs, selected)
       + '</div></fieldset><fieldset><legend>成片交付</legend><div class="grid g2">'
       /* 字幕与分辨率上限是交付格式，不是画面风格：改它只影响成片，不改分镜。
@@ -613,13 +638,13 @@ function selfCheckCard(){
       return {label:A.canContinueShotVideo(pending) ? "继续原任务" : "待核对", task:pending};
     }
     if(pending && pending.state === "running"){
-      return {label:"继续原任务", task:pending};
+      return {label:"查询原任务中", task:pending};
     }
     if(pending) return null;
     var candidate = recent.find(function(task){
       var url = A.taskVideoUrl(task);
-      return url && task.picked == null && url !== shot.videoUrl
-        && (shot.videoTakes || []).some(function(take){return take.url === url;})
+      var take = url && (shot.videoTakes || []).find(function(tk){return tk.url === url;});
+      return !!take && take.quality !== "preview" && task.picked == null && url !== shot.videoUrl
         && !(shot.videoSelections || []).some(function(event){return event.url === url;});
     });
     return candidate ? {label:"待采用", task:candidate, url:A.taskVideoUrl(candidate)} : null;
@@ -633,7 +658,8 @@ function selfCheckCard(){
         + '<button class="btn sm accent" data-act="video-takes" data-id="' + A.esc(shotId)
         + '" data-url="' + A.esc(recovery.url) + '">查看恢复候选</button>';
     }else if(recovery.label === "待核对"){
-      body = '<p>尚未确认上游是否接单。核对完成前保留本次预占。</p>';
+      body = '<p>尚未确认上游是否接单。核对完成前保留本次预占。</p>'
+        + '<button class="btn sm" data-act="nav" data-page="tasks">去任务页核对</button>';
     }else if(task.state === "running"){
       body = '<p role="status">正在查询原任务并取回素材。</p>';
     }else{
@@ -657,6 +683,7 @@ function selfCheckCard(){
       + '</div>' : '')
       + '<button class="btn sm" data-act="add-shot">' + A.icon("plus") + '新增镜头</button>';
     if(p.shots.length && hasScript) tools += A.genBtn("按剧本重新分镜", "resplit-shots-v2", "", "sm");
+    if(hasScript && A.remoteMode()) tools += A.genBtn("按时长拆镜", "resplit-shots-v2", ' data-timed="1"', "sm");
     if(A.DB.datasource === "server" && p.shots.length) tools += '<button class="btn sm" data-act="export-animatic">导出首帧预演</button>';
     if(!p.shots.length) return A.pageHead("分镜", "", tools) + A.empty(
       hasScript ? "剧本已就绪，可以拆成第一版分镜。" : "写下故事后可以按剧本拆镜，也可以手动新增第一个镜头。", "grid",
@@ -774,7 +801,14 @@ function selfCheckCard(){
       + '</p><h3>台词</h3><p>' + A.esc(s.line || "无台词") + '</p>'
       + '<div class="btnbar"><button class="btn" data-act="edit-shot" data-id="' + id + '">编辑镜头</button>'
       + '<button class="btn" data-act="toggle-shot-lock" data-id="' + id + '">' + (s.state === "locked" ? "解锁" : "锁定") + '</button></div>'
-      + (selectedRecovery ? '' : '<button class="btn primary render-shot" data-act="goto-generate-shot" data-id="' + id + '">' + A.icon("sparkle") + '生成画面</button>')
+      + (selectedRecovery ? '' : '<div class="btnbar">'
+        + '<button class="btn primary render-shot" data-act="goto-generate-shot" data-id="' + id + '">' + A.icon("sparkle") + '生成画面</button>'
+        + (!A.isBusy(p.id, "shot", s.id) && s.state === "locked"
+          ? (!s.imageUrl
+            ? '<button type="button" class="btn sm" data-act="generate-single" data-id="' + id + '">直接生关键帧</button>'
+            : (!s.videoUrl && A.canRenderMotion(p,s) ? '<button type="button" class="btn sm" data-act="render-motion-clip" data-id="' + id + '">动态图运镜（0 积分）</button>' : ''))
+          : '')
+        + '</div>')
       + '<details class="shot-more"><summary>镜头管理</summary><div class="btnbar">'
       + '<button class="btn sm" data-act="insert-shot-before" data-id="' + id + '">在前面插入</button>'
       + '<button class="btn sm" data-act="move-shot" data-dir="-1" data-id="' + id + '"' + (idx === 0 ? ' disabled' : '') + '>前移</button>'
@@ -839,6 +873,7 @@ function selfCheckCard(){
       + (realChannel ? '<small class="hint">真实通道一次只出 1 张</small>' : A.fSelect("每镜候选张数","task-candidates",["1","2","3","4"],"1"))
       + (failedTasks.length ? '<button class="btn" data-act="retry-failed">重试全部失败（' + failedTasks.length + '）</button>' : '')
       + '<button class="btn" data-act="submit-tasks">生成全部关键帧</button><button class="btn" data-act="submit-video-tasks">生成全部视频</button>'
+      + '<button class="btn" data-act="batch-motion-clips">缺视频镜动态运镜（0 积分）</button>'
       + '<button class="btn" data-act="nav" data-page="timeline">去剪辑合成</button></div></details></header>'
       + '<div class="bench-tabs-row">'
       + '<div class="bench-tabs"><button data-act="production-tab" data-tab="image" aria-pressed="' + !video + '">关键帧</button>'
@@ -856,8 +891,9 @@ function selfCheckCard(){
         : (s.videoTakes || []).length
           ? A.empty("已有 " + s.videoTakes.length + " 版预览候选，可在「候选选片」查看；切换「正式渲染」可生成正式视频。", "film",
               '<button class="btn" data-act="video-takes" data-id="' + id + '">查看候选选片</button>')
-          : A.empty(s.imageUrl ? "关键帧已就绪，可以生成视频。" : "请先生成本镜关键帧。","film",
-              s.imageUrl ? "" : '<button class="btn" data-act="production-tab" data-tab="image">去制作关键帧</button>');
+          : A.empty(s.imageUrl ? "关键帧已就绪，可以生成视频或 0 积分动态运镜。" : "请先生成本镜关键帧。","film",
+              s.imageUrl ? ''
+                : '<button class="btn" data-act="production-tab" data-tab="image">去制作关键帧</button>');
     } else if(frames.length){
       var anyPickable = !!(frameTask && frames.length > 1);
       h += '<div class="candidate-grid ' + ratioClass + '">';
@@ -916,8 +952,11 @@ function selfCheckCard(){
       h += '</div>';
     }
     h += '</div><div class="bench-controls">';
-    h += '<div class="prompt-editor"><h2>画面提示词</h2><button class="btn sm" data-act="edit-shot" data-id="' + id
-      + '">编辑</button><p>' + A.esc(s.prompt || s.desc || "请填写画面提示词") + '</p></div>';
+    h += '<div class="prompt-editor"><div class="prompt-editor-head"><h2><label for="bench-prompt">画面提示词</label></h2>'
+      + '<div class="btnbar tight"><button type="button" class="btn sm" data-act="save-inline-prompt" data-id="' + id + '">保存提示词</button>'
+      + '<button type="button" class="btn sm ghost" data-act="edit-shot" data-id="' + id + '">完整参数</button></div></div>'
+      + '<textarea id="bench-prompt" name="benchPrompt" data-shot-id="' + id + '" rows="3" placeholder="留空将使用分镜描述">'
+      + A.esc(s.prompt || s.desc || "") + '</textarea></div>';
     if(s.auditRejected){
       /* 判违规的产物已被摘掉，这里必须说明原因，否则看起来只是「没生成」。
          退款部署下产物已被摘掉；结算部署下产物保留、钱照扣，此时绝不能说
@@ -950,8 +989,12 @@ function selfCheckCard(){
     }
     if(t && t.state === "held") h += '<button class="btn" data-act="release-held" data-id="' + A.esc(t.id) + '">退回冻结积分</button>';
     if(!locked && !blocked) h += '<button class="btn primary" data-act="toggle-shot-lock" data-id="' + id + '">锁定镜头</button>';
-    if(video) h += A.genBtn((s.videoUrl ? "重新生成视频" : "生成视频") + (quality === "preview" ? "（预览）" : ""),"image-to-video",
-      ' data-id="' + id + '"' + (blocked || !locked || !s.imageUrl ? ' disabled' : ''),"primary");
+    if(video){
+      if(s.imageUrl) h += '<button class="btn sm" data-act="render-motion-clip" data-id="' + id + '"' + (blocked ? ' disabled' : '') + '>'
+        + (s.videoUrl ? '生成运镜候选' : '动态图运镜') + '（0 积分）</button>';
+      h += A.genBtn((s.videoUrl ? "重新生成视频" : "生成视频") + (quality === "preview" ? "（预览）" : ""),"image-to-video",
+        ' data-id="' + id + '"' + (blocked || !locked || !s.imageUrl ? ' disabled' : ''),"primary");
+    }
     else {
       var settled = taskList.filter(function(x){return x.kind !== "video" && x.settled;}).slice(-1)[0];
       h += '<button class="btn primary" data-act="' + (settled ? "reroll-task" : "generate-single") + '" data-id="'
@@ -1014,18 +1057,27 @@ function selfCheckCard(){
         + table('<th>时间</th><th>字幕</th><th>配音</th><th>校对</th><th></th>',
           p.audio.subtitles.map(function(s){
             var warn = alignById[s.id];
+            var boundVoice = s.voiceId && (p.audio.voices || []).find(function(v){return v.id === s.voiceId;});
             return '<tr><td class="mono nowrap">' + A.esc(s["in"]) + ' – ' + A.esc(s.out) + '</td>'
-              + '<td class="mw200">' + A.esc(s.text) + (warn ? '<div class="hint">' + A.esc(warn.reason) + '</div>' : '') + '</td>'
+              + '<td class="mw200">' + A.esc(s.text)
+              + (boundVoice ? '<div class="hint">音色：' + A.esc(boundVoice.character + ' · ' + boundVoice.voice) + '</div>' : '')
+              + (warn ? '<div class="hint">' + A.esc(warn.reason) + '</div>' : '')
+              + (s.durationWarning ? '<div class="hint">' + A.esc(s.durationWarning) + '</div>' : '') + '</td>'
               + '<td>' + (s.audio_url ? A.audioTile(s.audio_url) : '<span class="hint">未配音</span>') + '</td>'
               + '<td>' + (s.checked ? '<span class="badge b-ok">已校对</span>' : '<span class="badge b-p2">未校对</span>') + '</td>'
               + '<td><div class="row-actions nowrap">'
-              + A.genBtn(s.audio_url ? "重新配音" : "配音", "tts-preview", ' data-subtitle="' + A.esc(s.id) + '"' + (p.audio.voices.length ? '' : ' disabled'))
+              + A.genBtn(s.audio_url ? "重新配音" : "配音", "tts-preview", ' data-subtitle="' + A.esc(s.id) + '"' + (s.voiceId ? ' data-id="' + A.esc(s.voiceId) + '"' : '') + (p.audio.voices.length ? '' : ' disabled'))
               + '<button class="btn sm" data-act="edit-subtitle" data-id="' + A.esc(s.id) + '">编辑</button>'
               + '<button class="btn sm" data-act="toggle-subtitle" data-id="' + A.esc(s.id) + '">' + (s.checked ? "取消校对" : "校对") + '</button>'
               + '<button class="btn sm danger" data-act="delete-subtitle" data-id="' + A.esc(s.id) + '">删除</button></div></td></tr>';
           }).join(""));
     }
-    h += '<div class="sound-desk"><section>' + card("字幕与逐句配音", subs, '<button class="btn sm primary" data-act="add-subtitle">' + A.icon("plus") + '新增字幕</button>') + A.musicPanel(p)
+    h += '<div class="sound-desk"><section>' + card("字幕与逐句配音", subs,
+      '<div class="btnbar tight">'
+      + (p.shots.length ? '<button class="btn sm" data-act="sync-subtitles-from-shots">从分镜同步台词</button>' : '')
+      + (lines.length && p.audio.voices.length ? '<button class="btn sm" data-act="batch-tts">一键批量配音</button>' : '')
+      + (lines.length ? '<button class="btn sm" data-act="download-srt">下载 SRT</button>' : '')
+      + '<button class="btn sm primary" data-act="add-subtitle">' + A.icon("plus") + '新增字幕</button></div>') + A.musicPanel(p)
       + '</section><aside>' + voicesPanel;
     h += card("背景音乐与混音", '<form id="bgm-form" data-project="' + A.esc(p.id) + '">'
         + A.fInput("背景音乐", "name", mix.name)
@@ -1037,7 +1089,8 @@ function selfCheckCard(){
            数据字段仍兼容旧存档，合成链不看它（见 README 的已知边界）。 */
         + '</form>'
         + (p.audio.bgm.url ? '<div class="field"><label>当前音乐</label>' + A.audioTile(p.audio.bgm.url) + '</div>' : '')
-        + '<div class="btnbar tight"><button class="btn sm" data-act="save-bgm">保存混音</button></div>');
+        + '<div class="btnbar tight"><button class="btn sm" data-act="save-bgm">保存混音</button>'
+        + (p.audio.bgm.url ? '<button class="btn sm danger" data-act="clear-bgm">移除配乐</button>' : '') + '</div>');
     h += A.uploadPanel("bgm") + '</aside></div>';
     return h;
   };
@@ -1251,7 +1304,8 @@ function selfCheckCard(){
         + '"><span class="box ' + (p.qa[i] ? "on" : "") + '" aria-hidden="true">' + (p.qa[i] ? "✓" : "") + '</span>'
         + '<span><b>' + A.esc(q.name) + '</b><small>' + A.esc(q.desc) + '</small></span></button>';
     }).join(""));
-    h += card("项目设置", A.kv([["目标分辨率", p.res], ["画面比例", p.ratio], ["格式", "MP4"], ["时间线时长", totalDur(p) + " 秒"]]));
+    h += card("项目设置", A.kv([["目标分辨率", p.res], ["画面比例", p.ratio], ["格式", "MP4"], ["时间线时长", totalDur(p) + " 秒"]]),
+      p.audio && p.audio.subtitles && p.audio.subtitles.length ? '<button class="btn sm" data-act="download-srt">' + A.icon("download") + '下载 SRT</button>' : "");
     h += '</aside></div>';
     return h;
   };

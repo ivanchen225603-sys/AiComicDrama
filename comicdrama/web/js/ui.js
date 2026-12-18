@@ -25,31 +25,45 @@
   A.specBar = function(pageId, title, sub, actions){
     return A.pageHead(title || A.pageById(pageId).name, sub, actions);
   };
-  A.closeDrawer = function(){ document.getElementById("drawer").className = "drawer"; };
-  /* 窄屏（≤1024）侧栏是覆盖式抽屉，Esc 关掉浮层时一并收起，避免挡住内容。 */
+  /* 窄屏（≤1024）侧栏菜单：Esc 关掉浮层时一并收起，避免挡住内容。 */
   A.closeNav = function(){
     document.querySelectorAll(".nav-menu[open]").forEach(function(menu){menu.open = false;});
   };
 
   /* ---- 表单控件 ---- */
+  var fieldSeq = 0;
+  var pageFieldSeq = null;
+  // 页面使用可复现的序号，弹窗和动态插入的控件使用独立的编号空间。
+  A.renderPage = function(page, project){
+    pageFieldSeq = 0;
+    try { return A.pages[page](project); }
+    finally { pageFieldSeq = null; }
+  };
+  function nextFieldId(opts){
+    if(opts && opts.id) return String(opts.id);
+    return pageFieldSeq === null ? "f-" + (++fieldSeq) : "page-field-" + (++pageFieldSeq);
+  }
   A.fInput = function(label, name, value, opts){
     opts = opts || {};
-    return '<div class="field"><label>'+A.esc(label)+'</label><input aria-label="'+A.esc(label)+'" name="'+A.esc(name)+'" '
+    var fid = nextFieldId(opts);
+    return '<div class="field"><label for="' + A.esc(fid) + '">'+A.esc(label)+'</label><input id="' + A.esc(fid) + '" aria-label="'+A.esc(label)+'" name="'+A.esc(name)+'" '
       + 'type="'+(opts.type||"text")+'" value="'+A.esc(value==null?"":value)+'"'
       + (opts.placeholder ? ' placeholder="'+A.esc(opts.placeholder)+'"' : "")
       + (opts.min != null ? ' min="'+opts.min+'"' : "")
       + (opts.step != null ? ' step="'+A.esc(opts.step)+'"' : "")
       + (opts.max != null ? ' max="'+opts.max+'"' : "") + '></div>';
   };
-  A.fSelect = function(label, name, options, value){
-    var opts = options.map(function(o){
+  A.fSelect = function(label, name, options, value, opts){
+    var fid = nextFieldId(opts);
+    var optsHtml = options.map(function(o){
       var v = typeof o === "string" ? o : o.value, t = typeof o === "string" ? o : o.label;
       return '<option value="'+A.esc(v)+'"'+(String(v)===String(value)?" selected":"")+'>'+A.esc(t)+'</option>';
     }).join("");
-    return '<div class="field"><label>'+A.esc(label)+'</label><select aria-label="'+A.esc(label)+'" name="'+A.esc(name)+'">'+opts+'</select></div>';
+    return '<div class="field"><label for="' + A.esc(fid) + '">'+A.esc(label)+'</label><select id="' + A.esc(fid) + '" aria-label="'+A.esc(label)+'" name="'+A.esc(name)+'">'+optsHtml+'</select></div>';
   };
-  A.fTextarea = function(label, name, value, rows, placeholder){
-    return '<div class="field"><label>'+A.esc(label)+'</label><textarea aria-label="'+A.esc(label)+'" name="'+A.esc(name)+'" rows="'+(rows||4)+'"'
+  A.fTextarea = function(label, name, value, rows, placeholder, opts){
+    var fid = nextFieldId(opts);
+    return '<div class="field"><label for="' + A.esc(fid) + '">'+A.esc(label)+'</label><textarea id="' + A.esc(fid) + '" aria-label="'+A.esc(label)+'" name="'+A.esc(name)+'" rows="'+(rows||4)+'"'
       + (placeholder ? ' placeholder="'+A.esc(placeholder)+'"' : '') + '>'
       + A.esc(value==null?"":value)+'</textarea></div>';
   };

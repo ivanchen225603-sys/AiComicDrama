@@ -29,6 +29,7 @@
 .shot-recovery .hint { overflow-wrap: anywhere; }
 .shot-recovery h3, .shot-recovery p { margin-block: 5px; }
 .editing-tracks .track { min-width: 520px; gap: 0; }
+.editing-tracks .ruler { padding-left: 64px; }
 .editing-tracks .track-body { display: flex; flex: 1; min-width: 0; }
 .editing-tracks .track-body > * { min-width: 0; padding: 0; }
 .editing-tracks [data-flex] { flex: 1 1 0; }

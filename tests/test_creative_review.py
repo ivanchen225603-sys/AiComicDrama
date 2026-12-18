@@ -256,3 +256,31 @@ def test_preview_take_stays_candidate_and_flags_adopted_shot():
         == final_url
     )
     assert not shot_uses_preview_video(shot)
+
+
+def test_decide_take_allows_empty_reason_with_defaults():
+    from comicdrama.errors import AppError
+    from comicdrama.video_takes import decide_take
+
+    url_a = "/api/v1/drama/assets/5555555555555555"
+    url_b = "/api/v1/drama/assets/6666666666666666"
+    shot: dict[str, object] = {
+        "videoUrl": "",
+        "videoTakes": [{"url": url_a}, {"url": url_b}],
+    }
+    assert (
+        decide_take(shot, {"action": "adopt", "url": url_a, "current": "", "reason": ""}) == url_a
+    )
+    assert shot["videoSelections"][-1]["reason"] == "采用此版"
+    assert (
+        decide_take(
+            shot,
+            {"action": "reject", "url": url_b, "current": url_a, "issue": "运镜", "reason": "   "},
+        )
+        == url_a
+    )
+    assert shot["videoSelections"][-1]["reason"] == "运镜"
+    assert decide_take(shot, {"action": "undo", "url": "", "current": url_a, "reason": ""}) == ""
+    assert shot["videoSelections"][-1]["reason"] == "撤回上次采用"
+    with pytest.raises(AppError, match="600"):
+        decide_take(shot, {"action": "adopt", "url": url_a, "current": "", "reason": "x" * 601})

@@ -492,7 +492,7 @@ test('在线动作清单与后端同名，且不含重复项', () => {
   const app = harness();
   const remote = app.REMOTE_ACTS;
   assert.equal(new Set(remote).size, remote.length, 'REMOTE_ACTS 不能有重复项');
-  assert.equal(remote.length, 66);
+  assert.equal(remote.length, 69);
   for (const name of ['cancelTask', 'purgeMedia', 'queueAssetGeneration', 'stopAssetGeneration', 'decideAssetGeneration']) assert.ok(remote.includes(name), name);
   /* 三个交付动作必须真的走服务端：漏进 REMOTE_ACTS 会让它们在本地假执行，
      用户看到「已提交」而服务端什么都没发生。 */
@@ -1641,16 +1641,22 @@ test('分镜区分继续原任务、待核对和待采用，连续点击只查�
   task.state = 'running';
   assert.match(panel(), /正在查询原任务/);
   assert.doesNotMatch(panel(), /data-act="continue-shot-video"/);
+  assert.match(panel(), /查询原任务中/);
   task.state = 'held';
   task.upstreamTaskId = null; // A marker alone is insufficient to offer original-order continuation.
   assert.match(panel(), /待核对/);
+  assert.match(panel(), /data-act="nav" data-page="tasks">去任务页核对/);
   assert.doesNotMatch(panel(), /continue-shot-video|retry-task/);
   await assert.rejects(app.ACTIONS['continue-shot-video'](button, {id:task.id}), /原任务状态已变化/);
   assert.equal(calls.length, 1);
 
+  // 普通快速预览候选不会被分镜恢复横幅误劫持为恢复态
   task.state = 'succeeded';
   task.picked = null;
   task.frames = [candidate];
+  shot.videoTakes = [{url:candidate, quality:'preview'}];
+  assert.equal(panel(), undefined);
+
   shot.videoTakes = [{url:candidate}];
   assert.match(panel(), /待采用[\s\S]*data-act="video-takes"[^>]+data-url="[^"]+0050"/);
   assert.doesNotMatch(panel(), /continue-shot-video|retry-task/);
@@ -2887,4 +2893,384 @@ test('部署地址变更后重拉配置，清理素材后更新存储统计', as
   assert.equal(app.DB.server.config.media, storage);
   app.ACTIONS['purge-media']();
   assert.match(modal.note, /当前共 2 个文件/);
+});
+
+test('一期修复回归：横屏预设、预览升级确认、总览预览标签与字幕联动', () => {
+  const nodes = new Map();
+  const app = harness(nodes);
+  const created = app.act.createProject({name: '新横屏', ratio: '16:9 横屏'});
+  assert.equal(created.res, '1920 × 1080 / 24fps');
+
+  // 总览页显示预览片标签；0 镜头一键成片指向分镜页
+  const previewUrl = '/assets/preview.mp4';
+  created.shots = [{id: 's1', dur: 3, desc: '镜一', size: '全景', imageUrl: 'k.png', videoUrl: previewUrl,
+    videoTakes: [{url: previewUrl, quality: 'preview'}], state: 'locked'}];
+  created.timeline = {order: ['s1'], notes: []};
+  created.film = {videoUrl: previewUrl, at: '12:00', stale: false, previewOnly: true};
+  const ov = app.pages.overview(created);
+  assert.match(ov, /预览片（含快速预览镜头）/);
+  assert.match(ov, /下载预览片/);
+
+  // 正式渲染批量提交时，已有快速预览的镜头仍弹出积分确认
+  app.DB.server.config = {prices: {'image-to-video': 250}};
+  app.DB.ui.renderQuality = 'final';
+  let confirmText = '';
+  app.confirmModal = (_title, text) => { confirmText = text; };
+  app.ACTIONS['submit-video-tasks']();
+  assert.match(confirmText, /1 个镜头/);
+
+  // 改时长、插入与删除镜头同步后续字幕
+  created.shots = [
+    {id: 'a1', dur: 3, desc: '1', size: '中景', state: 'draft'},
+    {id: 'a2', dur: 3, desc: '2', size: '中景', state: 'draft'},
+  ];
+  created.timeline = {order: ['a1', 'a2'], notes: []};
+  created.audio.subtitles = [{id: 'sub1', in: '00:03', out: '00:05', text: '第二镜', checked: true}];
+  app.act.updateShot('a1', {dur: 5});
+  assert.equal(created.audio.subtitles[0].in, '00:05');
+  assert.equal(created.audio.subtitles[0].out, '00:07');
+  app.act.insertShotBefore('a1');
+  assert.equal(created.audio.subtitles[0].in, '00:08');
+  app.act.deleteShot('a2');
+  assert.equal(created.audio.subtitles[0].checked, false);
+  assert.match(created.audio.subtitles[0].realignHint, /原所属镜头已删除/);
+
+  // 0 镜头时一键成片提示去分镜页，且 styles.css 不在 1050px 隐藏标题
+  created.shots = [];
+  app.ACTIONS['one-click-film']();
+  assert.match(nodes.get('toast').textContent, /分镜页/);
+  const css = readFileSync(new URL('../comicdrama/web/assets/styles.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(css, /@media\(max-width:1050px\)\{[^}]*\.studio-project b,[^}]*display:none/);
+});
+
+test('在线运镜等到真实回执才提示成功，已有采用版保持不变，排队镜头跳过', async () => {
+  const app = harness(), p = app.project(), shot = p.shots[0], busy = p.shots[1];
+  shot.imageUrl = 'first.png';
+  shot.videoUrl = 'selected.mp4';
+  busy.imageUrl = 'second.png';
+  busy.videoUrl = '';
+  app.DB.datasource = 'server';
+  app.remote.ready = true;
+  app.DB.tasks = [{projectId:p.id, shotId:busy.id, state:'queued'}];
+  const messages = [], calls = [];
+  app.toast = msg => messages.push(msg);
+  app.render = () => {};
+  let respond;
+  app.remote.action = (name, args, pid, opts) => {
+    calls.push([name, ...args, pid]);
+    assert.ok(opts.requestId && opts.timeout > 20000);
+    return new Promise(resolve => { respond = resolve; });
+  };
+  const pending = app.ACTIONS['render-motion-clip'](null, {id:shot.id});
+  assert.equal(shot.videoUrl, 'selected.mp4');
+  assert.equal(messages.length, 0);
+  assert.deepEqual(calls, [['renderMotionClip',shot.id,p.id]]);
+  respond({result:{videoUrl:'candidate.mp4',adopted:false}});
+  await pending;
+  assert.match(messages.at(-1), /候选/);
+  assert.equal(shot.videoUrl, 'selected.mp4');
+  await app.ACTIONS['batch-motion-clips']();
+  assert.equal(calls.length, 1);
+  app.remote.action = async () => { throw new Error('渲染失败'); };
+  await app.ACTIONS['render-motion-clip'](null,{id:shot.id});
+  assert.equal(messages.at(-1), '渲染失败');
+  assert.equal(shot.videoUrl, 'selected.mp4');
+});
+
+test('在线新建下一集明确切换新项目，并清除上一集选镜', async () => {
+  const app = harness(), p = app.project();
+  const next = {...app.clone(p),id:'episode-2',episode:2,shots:[]};
+  app.DB.ui.page = 'projects';
+  app.DB.ui.selectedShot = p.shots[0].id;
+  app.DB.datasource = 'server';
+  app.remote.ready = true;
+  app.remote.action = async (name,args,pid) => {
+    assert.deepEqual([name,...args,pid],['createNextEpisode',p.id,p.id]);
+    return {state:serverState(app,[p,next],next.id),result:next};
+  };
+  await app.ACTIONS['next-episode'](null,{id:p.id});
+  assert.equal(app.project().id,next.id);
+  assert.equal(app.DB.ui.page,'script');
+  assert.equal(app.DB.ui.selectedShot,null);
+});
+
+test('批量配音先报价，只处理缺音句，切换项目后停止且离线不报成功', async () => {
+  const app = harness(), p = app.project(), calls = [], messages = [];
+  app.toast = msg => messages.push(msg);
+  app.render = () => {};
+  p.audio.voices = [{id:'v1'},{id:'v2'}];
+  p.audio.subtitles = [{id:'done',audio_url:'done.wav'}, {id:'a',voiceId:'v2'}, {id:'b'}];
+  app.ACTIONS['batch-tts']();
+  assert.match(messages.at(-1), /连接工作台/);
+  app.remote.ready = true;
+  app.DB.datasource = 'server';
+  app.DB.server.config = {prices:{'tts-preview':3}};
+  let confirm;
+  app.confirmModal = (_,message,run) => {
+    assert.match(message,/2 句.*6 积分/);
+    confirm = run;
+  };
+  app.DB.projects.push({...app.clone(p),id:'other'});
+  app.remote.action = async (name,args,pid) => {
+    calls.push([name,...args,pid]);
+    app.DB.activeProjectId = 'other';
+    return {result:{payload:{audio_url:'new.wav'}}};
+  };
+  app.ACTIONS['batch-tts']();
+  assert.equal(calls.length,0);
+  await assert.rejects(confirm(),/项目已切换/);
+  assert.deepEqual(calls,[['tts-preview','v2','a',p.id]]);
+  app.DB.activeProjectId = p.id;
+  app.remote.action = async () => ({result:{payload:{}}});
+  await assert.rejects(confirm(),/未取得音频/);
+});
+
+test('字幕换音色后旧配音不回到片头，时间窗告警和配音进度随实际音频更新', () => {
+  const app = harness(), p = app.project();
+  const line = {id:'line',text:'对白',in:'00:00',out:'00:01',voiceId:'a',audio_url:'old.wav',
+    audioDuration:4,durationWarning:'过长',audioCharacter:'甲',checked:true};
+  p.audio.voices = [{id:'a',audio_url:'old.wav'}, {id:'b'}];
+  p.audio.subtitles = [line];
+  assert.equal(app.stepStates(p)[4],'done');
+  app.act.updateSubtitle(line.id,{...line,out:'00:05'});
+  assert.equal(line.durationWarning,undefined);
+  assert.equal(line.audio_url,'old.wav');
+  app.act.updateSubtitle(line.id,{...line,out:'00:01'});
+  assert.match(line.durationWarning,/超出/);
+  app.act.updateSubtitle(line.id,{...line,voiceId:'b'});
+  assert.equal(line.voiceId,'b');
+  assert.equal(line.audio_url,undefined);
+  assert.equal(line.durationWarning,undefined);
+  assert.equal(p.audio.voices[0].audio_url,undefined);
+  assert.equal(app.stepStates(p)[4],'doing');
+  line.audio_url = p.audio.voices[1].audio_url = 'stale.wav';
+  app.act.syncSubtitlesFromShots();
+  assert.equal(p.audio.voices[1].audio_url,undefined);
+});
+
+test('镜头的场景视角可展示和保存，按时长拆镜传入明确整数参数', async () => {
+  const app = harness(), p = app.project(), shot = p.shots[0];
+  const scene = p.assets.scenes[0], index = p.assets.characters.length+p.assets.props.length;
+  let modal;
+  app.openModal = options => { modal = options; };
+  shot.referenceNeeds = [{assetId:scene.id,view:'全景',look:'夜景'}];
+  shot.referencePlan = [{...shot.referenceNeeds[0],type:'scenes',ref:'@场景:'+scene.name,status:'已确认'}];
+  assert.match(app.shotReferencePanel(shot),/夜景 · 全景/);
+  app.ACTIONS['shot-reference-needs'](null,{id:shot.id});
+  assert.ok(modal.body.includes(scene.name));
+  modal.onSubmit({['look'+index]:'夜景',['view'+index]:'全景'});
+  assert.equal(shot.referenceNeeds[0].assetId,scene.id);
+  app.DB.datasource = 'server';
+  app.remote.ready = true;
+  const calls = [];
+  app.remote.action = async (name,args) => { calls.push([name,args[0]]); return {result:{count:60}}; };
+  await app.ACTIONS['resplit-shots-v2'](null,{timed:'1'});
+  await assert.rejects(modal.onSubmit({shot_count:'60',total_seconds:'59'}),/每镜至少/);
+  await modal.onSubmit({shot_count:'60',total_seconds:'600'});
+  assert.equal(calls.length,1);
+  assert.equal(calls[0][1].shot_count,60);
+  assert.equal(calls[0][1].total_seconds,600);
+});
+
+test('同一页面字段 ID 稳定，批量关键帧和视频提交前先落库提示词', async () => {
+  for(const action of ['submit-tasks','submit-video-tasks']){
+    const nodes = new Map(), app = harness(nodes), p = app.project(), shot = p.shots[0];
+    for(const page of ['settings','audio','script','generate']){
+      assert.equal(app.renderPage(page,p), app.renderPage(page,p),page);
+    }
+    shot.state = 'locked';
+    shot.imageUrl = 'frame.png';
+    app.DB.datasource = 'server';
+    app.remote.ready = true;
+    app.DB.server.config = {prices:{'image-to-video':250}};
+    app.ensureTicker = app.render = app.toast = () => {};
+    nodes.set('bench-prompt',{value:'新提示词',dataset:{shotId:shot.id}});
+    const calls = [];
+    app.remote.action = async (name,args) => {
+      calls.push(name);
+      if(name==='updateShot') assert.equal(args[1].prompt,'新提示词');
+      return {result:{queued:1,reserve:1}};
+    };
+    let confirm;
+    app.confirmModal = (_,message,run) => { confirm = run; };
+    await app.ACTIONS[action]();
+    if(confirm) await confirm();
+    assert.deepEqual(calls,['updateShot',action==='submit-tasks'?'submitTasks':'submitVideoTasks']);
+  }
+});
+
+test('二期能力：动态图运镜、分镜同步字幕、一键配音、下载 SRT、移除 BGM、下一集与场景多视角', async () => {
+  const nodes = new Map();
+  const app = harness(nodes);
+  const p = app.project();
+  p.shots[0].imageUrl = 'k.png';
+  p.shots[0].videoUrl = '';
+  p.shots[0].line = '林砚：信到了。';
+  app.DB.ui.selectedShot = p.shots[0].id;
+  app.DB.ui.productionTab = 'video';
+  assert.match(app.pages.generate(p), /data-act="render-motion-clip"/);
+  await app.ACTIONS['render-motion-clip'](null, {id: p.shots[0].id});
+  assert.equal(p.shots[0].videoUrl, '', '静态离线时不可把图片写成视频');
+  assert.match(nodes.get('toast').textContent, /连接本机工作台/);
+
+  p.audio.voices = [{id: 'v1', character: '林砚', voice: '男声'}];
+  await app.ACTIONS['sync-subtitles-from-shots']();
+  assert.equal(p.audio.subtitles[0].text, '林砚：信到了。');
+  assert.equal(p.audio.subtitles[0].voiceId, 'v1');
+  p.audio.bgm = {name: '雨夜', voiceLevel: 100, bgmLevel: 25, url: 'bgm.mp3', uploadId: 'u1'};
+  const audioHtml = app.pages.audio(p);
+  assert.match(audioHtml, /data-act="batch-tts"/);
+  assert.match(audioHtml, /data-act="download-srt"/);
+  assert.match(audioHtml, /data-act="clear-bgm"/);
+  await app.ACTIONS['clear-bgm'](null);
+  assert.equal(p.audio.bgm.url, '');
+
+  // 场景打开完整多视角参考卡
+  let modal;
+  app.openModal = cfg => { modal = cfg; };
+  p.assets.scenes = [{id: 'sc1', name: '码头', imageUrl: 'sc.png', referenceViews: []}];
+  app.ACTIONS['reference-card'](null, {type: 'scenes', id: 'sc1'});
+  assert.match(modal.body, /时段或状态/);
+  assert.match(modal.body, /data-act="upload-view"/);
+
+  // 新建下一集继承资产与音色，清空分镜
+  assert.match(app.pages.projects(p), /data-act="next-episode"/);
+  assert.match(app.pages.settings(p), /name="season"[\s\S]*name="episode"/);
+  await app.ACTIONS['next-episode'](null, {id: p.id});
+  const ep2 = app.project();
+  assert.equal(ep2.episode, 2);
+  assert.equal(ep2.shots.length, 0);
+  assert.equal(ep2.assets.scenes[0].name, '码头');
+  assert.equal(ep2.audio.voices[0].character, '林砚');
+});
+
+test('三期改造：管理导航折叠、7 步流程、生成页直接改提示词、结构化镜头表单、一键选片与焦点恢复', async () => {
+  const nodes = new Map();
+  const focusCalls = [];
+  const nextBtn = element('btn-next');
+  nextBtn.dataset = {act: 'production-tab', tab: 'video'};
+  nextBtn.focus = () => focusCalls.push('refocused');
+  let customQsa = () => [];
+  const app = harness(nodes, {
+    document: {
+      getElementById: id => {
+        if (!nodes.has(id)) nodes.set(id, element(id));
+        return nodes.get(id);
+      },
+      querySelector: () => element('__q'),
+      querySelectorAll: (...args) => customQsa(...args),
+      addEventListener() {},
+      createElement: () => element(),
+      body: element('body'),
+      activeElement: nextBtn,
+      documentElement: element('html'),
+    },
+  });
+  const p = app.project();
+
+  // 1. 左侧导航：管理组默认折叠（创作页），切到管理页自动展开，含在途计数
+  app.DB.ui.page = 'script';
+  app.DB.tasks = [{id: 'T1', projectId: p.id, shotId: p.shots[0].id, state: 'running'}];
+  app.renderNav();
+  const creativeNav = nodes.get('nav').innerHTML;
+  assert.match(creativeNav, /<details class="work-nav-group nav-manage"><summary><span>管理与设置<\/span><small>1<\/small><\/summary>/);
+  app.DB.ui.page = 'tasks';
+  app.renderNav();
+  assert.match(nodes.get('nav').innerHTML, /<details class="work-nav-group nav-manage" open>/);
+  app.DB.tasks = [];
+
+  // 2. 7 步主流程覆盖创作全链路
+  assert.deepEqual(Array.from(app.STEPS, s => s.page), ['script', 'assets', 'storyboard', 'generate', 'audio', 'timeline', 'qa']);
+  p.audio.done = true;
+  assert.equal(app.stepStates(p)[4], 'done');
+  p.film = {videoUrl: '/film.mp4', stale: false};
+  assert.equal(app.stepStates(p)[5], 'done');
+  p.exports = [{id: 'EX1', filmUrl: '/film.mp4'}];
+  assert.equal(app.stepStates(p)[6], 'done');
+
+  // 3. 分镜页快捷生成入口 + 生成页内联提示词 textarea 保存
+  const s0 = p.shots[0];
+  s0.state = 'locked';
+  s0.imageUrl = '';
+  s0.videoUrl = '';
+  app.DB.ui.selectedShot = s0.id;
+  assert.match(app.pages.storyboard(p), /data-act="generate-single"/);
+  s0.imageUrl = '/api/v1/drama/assets/1111111111111111';
+  assert.match(app.pages.storyboard(p), /data-act="render-motion-clip"/);
+
+  const genHtml = app.pages.generate(p);
+  assert.match(genHtml, /<textarea id="bench-prompt" name="benchPrompt"/);
+  assert.match(genHtml, /data-act="save-inline-prompt"/);
+  const benchBox = element('bench-prompt');
+  benchBox.value = '雨夜码头逆光特写';
+  benchBox.dataset = {shotId: s0.id};
+  nodes.set('bench-prompt', benchBox);
+  await app.ACTIONS['save-inline-prompt'](null, {id: s0.id});
+  assert.equal(s0.prompt, '雨夜码头逆光特写');
+
+  // 4. 结构化镜头编辑表单：出镜资产复选 + 道具行（不含 propText 管道输入）
+  let modalCfg;
+  app.openModal = cfg => { modalCfg = cfg; };
+  p.assets.characters = [{id: 'C1', name: '林砚', imageUrl: ''}];
+  p.assets.props = [{id: 'PR1', name: '黑伞', imageUrl: ''}];
+  s0.refs = ['@角色:林砚'];
+  s0.propBeats = [{prop: '黑伞', location: '林砚右手', state: '收拢', visibility: '可见', change: ''}];
+  app.ACTIONS['edit-shot'](null, {id: s0.id});
+  assert.match(modalCfg.body, /class="ref-picker"/);
+  assert.match(modalCfg.body, /data-ref-token="@角色:林砚" checked/);
+  assert.match(modalCfg.body, /id="prop-beat-list"/);
+  assert.match(modalCfg.body, /data-act="add-prop-beat"/);
+  assert.doesNotMatch(modalCfg.body, /name="propText"/);
+
+  const checkedCb = {getAttribute: k => k === 'data-ref-token' ? '@角色:林砚' : null};
+  const fakeRow = {
+    querySelectorAll: () => [
+      {getAttribute: () => 'prop', value: '黑伞'},
+      {getAttribute: () => 'location', value: '林砚左手'},
+      {getAttribute: () => 'state', value: '撑开'},
+      {getAttribute: () => 'visibility', value: '可见'},
+      {getAttribute: () => 'change', value: '雨势变大'},
+      {getAttribute: () => 'endLocation', value: ''},
+      {getAttribute: () => 'endState', value: ''},
+      {getAttribute: () => 'transition', value: ''},
+    ],
+  };
+  customQsa = sel => (sel === '#modal [data-ref-token]:checked' ? [checkedCb] : sel === '#modal .prop-beat-row' ? [fakeRow] : []);
+  await modalCfg.onSubmit({desc: s0.desc, line: '', dur: 3, size: '中景', move: '固定镜头', prompt: '', extraRefs: '@场景:码头'});
+  assert.deepEqual(Array.from(s0.refs), ['@角色:林砚', '@场景:码头']);
+  assert.equal(s0.propBeats[0].location, '林砚左手');
+  assert.equal(s0.propBeats[0].change, '雨势变大');
+
+  // 5. 选片允许留空备注直接采用/弃用/撤回
+  s0.videoUrl = '';
+  s0.videoTakes = [{url: '/api/v1/drama/assets/2222222222222222'}, {url: '/api/v1/drama/assets/3333333333333333'}];
+  app.act.decideVideoTake(s0.id, {action: 'adopt', url: s0.videoTakes[0].url, current: '', reason: ''});
+  assert.equal(s0.videoUrl, s0.videoTakes[0].url);
+  assert.equal(s0.videoSelections.slice(-1)[0].reason, '采用此版');
+
+  // 6. 表单控件生成匹配的 <label for> 与 id
+  const f1 = app.fInput('片名', 'name', '雾港');
+  const m1 = /<label for="([^"]+)">片名<\/label><input id="\1"/.exec(f1);
+  assert.ok(m1, 'fInput 缺少匹配 label for / id');
+  const f2 = app.fSelect('景别', 'size', ['全景', '特写'], '全景');
+  assert.match(f2, /<label for="([^"]+)">景别<\/label><select id="\1"/);
+  const f3 = app.fTextarea('描述', 'desc', '', 2);
+  assert.match(f3, /<label for="([^"]+)">描述<\/label><textarea id="\1"/);
+
+  // 7. 同页重绘保留按钮焦点，且任务类型不再露 i2v
+  const view = nodes.get('view') || element('view');
+  nodes.set('view', view);
+  view.contains = n => n === nextBtn;
+  view.querySelectorAll = sel => (sel === '[data-act]' ? [nextBtn] : []);
+  app.DB.ui.page = 'generate';
+  app.render();
+  app.DB.ui.productionTab = 'video';
+  app.render();
+  assert.equal(focusCalls.length, 1);
+
+  s0.state = 'locked';
+  app.act.submitVideoTasks([s0.id]);
+  const videoTask = app.DB.tasks.find(t => t.shotId === s0.id && t.kind === 'video');
+  assert.equal(videoTask.type, '图生视频');
+  assert.equal(nodes.has('drawer'), false);
 });

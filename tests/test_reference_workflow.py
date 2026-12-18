@@ -44,13 +44,18 @@ def test_model_storyboard_views_are_scoped_to_visible_assets():
         "prompt": "俯拍",
         "refs": ["P", "S"],
         "framing": "道具特写",
-        "referenceNeeds": [{"assetId": "@道具:罗盘", "view": "刻度", "look": "打开"}],
+        "referenceNeeds": [
+            {"assetId": "@道具:罗盘", "view": "刻度", "look": "打开"},
+            {"assetId": "@场景:营地", "view": "全景", "look": "雨夜"},
+        ],
         "propBeats": [beat()],
     }
     shot = storyboard({"shots": [row]}, req)[0]
     assert shot["referenceNeeds"][0]["assetId"] == "P"
     plan = reference_plan(assets, shot)
     assert {v["assetId"] for v in plan} == {"P", "S"}
+    scene = next(v for v in plan if v["assetId"] == "S")
+    assert (scene["look"], scene["view"]) == ("雨夜", "全景")
     shot["propBeats"][0]["visibility"] = "画外"
     assert [r["assetId"] for r in reference_plan(assets, shot)] == ["S"]
     assets["props"][0]["referenceViews"] = [

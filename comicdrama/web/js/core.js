@@ -106,7 +106,8 @@ App.ACTION_LABELS = {
   /* 批量视频提交、产物回退、版本对比同样会点亮顶部的忙碌条，
      漏了这三条就会把 diffScriptVersions 这种内部动作名印在页面上。 */
   "submitVideoTasks":"批量生成视频", "restoreShotMedia":"切换产物版本",
-  "diffScriptVersions":"版本对比", "reviewShotTake":"保存审看结论", "decideVideoTake":"更新视频候选"
+  "diffScriptVersions":"版本对比", "reviewShotTake":"保存审看结论", "decideVideoTake":"更新视频候选",
+  "createNextEpisode":"新建下一集", "syncSubtitlesFromShots":"同步分镜台词", "renderMotionClip":"动态图运镜"
 };
 App.actionLabel = function(name){ return App.ACTION_LABELS[name] || name; };
 /* 关键帧单价：以服务端下发为准（自带 Liblib 密钥时为 0），离线态回落本地定价。 */
@@ -261,12 +262,13 @@ App.friendlyError = function(code, fallback){
 };
 
 App.STEPS = [
-  {n:1,name:"写故事",       page:"script"},
-  {n:2,name:"定剧本",       page:"script"},
-  {n:3,name:"建角色和场景", page:"assets"},
-  {n:4,name:"画分镜",       page:"storyboard"},
-  {n:5,name:"生成镜头",     page:"generate"},
-  {n:6,name:"剪辑与导出",   page:"timeline"}
+  {n:1,name:"写剧本并定稿", page:"script"},
+  {n:2,name:"建角色和场景", page:"assets"},
+  {n:3,name:"画分镜",       page:"storyboard"},
+  {n:4,name:"生成画面",     page:"generate"},
+  {n:5,name:"配音与字幕",   page:"audio"},
+  {n:6,name:"剪辑合成",     page:"timeline"},
+  {n:7,name:"审片与导出",   page:"qa"}
 ];
 
 App.ASSET_TYPES = [
@@ -286,7 +288,7 @@ App.QA_ITEMS = [
    assetTab）是纯 UI 状态，保留在前端本地。新增的 kebab-case 动作对应后端
    mock 生成能力，名字与 DramaService._dispatch 的分支一一对应。 */
 App.REMOTE_ACTS = [
-  "createProject","copyProject","archiveProject","unarchiveProject","deleteProject",
+  "createProject","copyProject","createNextEpisode","archiveProject","unarchiveProject","deleteProject",
   "saveSettings","restoreDefaults",
   "saveScript","newScriptVersion","freezeScript","rollbackScript","markDirtyByScript",
   "resplitShots",
@@ -304,8 +306,8 @@ App.REMOTE_ACTS = [
   /* 剧本版本对比：纯读、不写库，但 hunks 只存在于服务端，本地无从编造。 */
   "diffScriptVersions",
   "adminCredit","savePricing","purgeMedia","resolveCharge","saveCreditLimits",
-  "addVoice","deleteVoice","addSubtitle","updateSubtitle","toggleSubtitle","deleteSubtitle","saveBgm",
-  "moveClip","addNote","toggleQA","exportFilm","returnForReshoot",
+  "addVoice","deleteVoice","addSubtitle","updateSubtitle","toggleSubtitle","deleteSubtitle","syncSubtitlesFromShots","saveBgm",
+  "moveClip","addNote","toggleQA","exportFilm","returnForReshoot","renderMotionClip",
   "script-doctor","creative-start","extract-assets","resplit-shots-v2",
   "tts-preview","change-voice","mark-audio-done","preview-film","image-to-video"
 ];
@@ -324,7 +326,7 @@ App.REMOTE_ACTS = [
 App.GEN_ACTS = [
   "script-doctor","creative-start","extract-assets","resplit-shots-v2",
   "tts-preview","change-voice","generateAssetCandidates","image-to-video",
-  "preview-film","mark-audio-done",
+  "preview-film","mark-audio-done","renderMotionClip",
   /* 这三条不产出素材，但**返回体只存在于服务端**，按同一条判据归到这里：
      - submitVideoTasks：queued / reserve / skipped[] 决定提示文案与预占金额，
        本地乐观执行会先编一个「已提交 N 个镜头」，服务端可能一个都没收；
@@ -342,7 +344,7 @@ App.ACT_TIMEOUT = {
   "resplit-shots-v2":120000, "change-voice":120000,
   "tts-preview":180000,
   "generateAssetCandidates":960000, "image-to-video":960000,
-  "preview-film":960000
+  "preview-film":960000, "renderMotionClip":660000
 };
 App.timeoutFor = function(name){
   var fallback = App.ACT_TIMEOUT[name] || 20000;
@@ -653,6 +655,13 @@ App.assetGenerationLabel = function(charge){
 };
 App.isBusy = function(pid, kind, id){
   return App.busyTargets(pid, kind).indexOf(kind + ":" + id) >= 0;
+};
+App.canRenderMotion = function(p, shot){
+  return !!shot.imageUrl && !App.isBusy(p.id, "shot", shot.id)
+    && !App.pendingChargesAll().some(function(c){ return c.projectId === p.id && c.target === "shot:" + shot.id; })
+    && !App.DB.tasks.some(function(t){
+      return t.projectId === p.id && t.shotId === shot.id && ["queued","running","in_flight","held"].includes(t.state);
+    });
 };
 /* 删除守卫：上游可能已经在执行的对象不能删。
    判据与服务端 `service._blocking_work` 完全一致，这里只负责提前给一句人话：
